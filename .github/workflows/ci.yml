@@ -38,16 +38,15 @@ jobs:
           unzip -q /tmp/libtorch.zip -d ~
           rm -f /tmp/libtorch.zip
 
+      - name: Export LibTorch env paths
+        run: |
+          echo "QUIRKY_TORCH_DIR=$HOME/libtorch" >> "$GITHUB_ENV"
+          echo "QUIRKY_TORCH_LIB=$HOME/libtorch/lib" >> "$GITHUB_ENV"
+
       - name: Build native JNI bridge & plugins
-        env:
-          QUIRKY_TORCH_DIR: ${{ env.HOME }}/libtorch
-          QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
         run: ./gradlew :buildNative :quirky-plugins:installPlugins --no-daemon
 
       - name: Run test suite & package CPU archive
-        env:
-          QUIRKY_TORCH_DIR: ${{ env.HOME }}/libtorch
-          QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
         run: >
           ./gradlew
           :quirky-torch:test

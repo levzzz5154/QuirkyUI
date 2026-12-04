@@ -47,19 +47,20 @@ jobs:
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           rm -f cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 libcublas-dev-12-8
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "$GITHUB_ENV"
 
       - name: Download pinned LibTorch (${{ matrix.flavor }})
         run: |
           curl -fSL "${{ matrix.libtorch_url }}" -o /tmp/libtorch.zip
           unzip -q /tmp/libtorch.zip -d "$HOME"
           rm -f /tmp/libtorch.zip
+          echo "QUIRKY_TORCH_DIR=$HOME/libtorch" >> "$GITHUB_ENV"
+          echo "QUIRKY_TORCH_LIB=$HOME/libtorch/lib" >> "$GITHUB_ENV"
 
       - name: Build native library & package Linux tarball (${{ matrix.tag }})
-        env:
-          QUIRKY_TORCH_DIR: ${{ env.HOME }}/libtorch
-          QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
         run: >
           ./gradlew :quirky-app:packageLinuxTar
           -PruntimeFlavor=${{ matrix.flavor }}
