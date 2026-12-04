@@ -36,19 +36,33 @@ object NativeLibraryLoader {
         }
 
         val nativeLib = findNativeLib()
-        if (nativeLib != null) {
-            logger.info("Loading QuirkyUI native bridge: {}", nativeLib.absolutePath)
-            System.load(nativeLib.absolutePath)
-        } else {
-            System.loadLibrary("quirky_native")
+        try {
+            if (nativeLib != null) {
+                logger.info("Loading QuirkyUI native bridge: {}", nativeLib.absolutePath)
+                System.load(nativeLib.absolutePath)
+            } else {
+                System.loadLibrary("quirky_native")
+            }
+        } catch (e: UnsatisfiedLinkError) {
+            val hint = if (torchLibDir == null) {
+                "LibTorch (libtorch.so) was not found. Run `./bin/setup-runtime.sh` to install the matching LibTorch runtime, " +
+                    "or set QUIRKY_TORCH_DIR=/path/to/libtorch, or launch with `--connect http://127.0.0.1:8188` to use a remote ComfyUI server."
+            } else {
+                "Failed to load libquirky_native.so against LibTorch at ${torchLibDir.absolutePath}. " +
+                    "If your LibTorch/PyTorch version differs from the prebuilt binary, run `./bin/setup-runtime.sh` or `./bin/rebuild-native.sh`."
+            }
+            throw UnsatisfiedLinkError("${e.message}\n$hint").apply { initCause(e) }
         }
         loaded = true
     }
 
     fun findTorchLibDir(): File? {
+        val rootDir = System.getProperty("quirky.root.dir") ?: System.getenv("QUIRKY_ROOT_DIR")
         val explicit = listOfNotNull(
             System.getProperty("quirky.torch.lib"),
             System.getenv("QUIRKY_TORCH_LIB"),
+            rootDir?.let { "$it/runtime/libtorch/lib" },
+            "runtime/libtorch/lib",
             System.getenv("QUIRKY_TORCH_DIR")?.let { "$it/lib" },
             System.getenv("LIBTORCH_HOME")?.let { "$it/lib" },
             System.getenv("LIBTORCH")?.let { "$it/lib" },
@@ -67,9 +81,12 @@ object NativeLibraryLoader {
     }
 
     fun findAimdoLib(): File? {
+        val rootDir = System.getProperty("quirky.root.dir") ?: System.getenv("QUIRKY_ROOT_DIR")
         val explicit = listOfNotNull(
             System.getProperty("quirky.aimdo.dir"),
             System.getenv("QUIRKY_AIMDO_DIR"),
+            rootDir?.let { "$it/runtime/comfy_aimdo" },
+            "runtime/comfy_aimdo",
         ).map(::File)
         for (dir in explicit) {
             val so = File(dir, "aimdo.so")

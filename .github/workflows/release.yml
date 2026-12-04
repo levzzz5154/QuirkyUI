@@ -1,0 +1,90 @@
+name: Release Linux Archives
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: "2.10.0+cu128"
+            tag: "cu128"
+            libtorch_url: "https://download.pytorch.org/libtorch/cu128/libtorch-shared-with-deps-2.10.0%2Bcu128.zip"
+            install_cuda: true
+            portable_cuda: true
+          - flavor: "2.10.0+cpu"
+            tag: "cpu"
+            libtorch_url: "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.10.0%2Bcpu.zip"
+            install_cuda: false
+            portable_cuda: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ unzip curl
+
+      - name: Install CUDA Toolkit 12.8 (for multi-GPU fatbin build)
+        if: matrix.install_cuda
+        run: |
+          curl -fSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+
+      - name: Download pinned LibTorch (${{ matrix.flavor }})
+        run: |
+          curl -fSL "${{ matrix.libtorch_url }}" -o /tmp/libtorch.zip
+          unzip -q /tmp/libtorch.zip -d "$HOME"
+          rm -f /tmp/libtorch.zip
+
+      - name: Build native library & package Linux tarball (${{ matrix.tag }})
+        env:
+          QUIRKY_TORCH_DIR: ${{ env.HOME }}/libtorch
+          QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
+        run: >
+          ./gradlew :quirky-app:packageLinuxTar
+          -PruntimeFlavor=${{ matrix.flavor }}
+          -PportableCuda=${{ matrix.portable_cuda }}
+          --no-daemon
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quirkyui-linux-${{ matrix.tag }}
+          path: quirky-app/build/distributions/quirkyui-*.tar.gz
+
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: dist/quirkyui-*.tar.gz

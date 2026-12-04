@@ -61,33 +61,47 @@ QuirkyUI works in **two modes**:
 
 ## Quick Start
 
-### 1. Run Desktop App (embedded native server)
+### Option 1: From a Release Tarball (Recommended)
+1. Download the Linux release archive (`cu128` for NVIDIA GPUs RTX 20xx–50xx, or `cpu` for CPU / pure ComfyUI frontend):
+   ```bash
+   tar -xzf quirkyui-0.1.0-alpha-linux-x86_64-cu128.tar.gz
+   cd quirkyui-0.1.0-alpha-linux-x86_64-cu128
+   ```
+2. **Using QuirkyUI as a native frontend for an existing ComfyUI server** (zero LibTorch/CUDA install needed!):
+   ```bash
+   ./bin/quirkyui --connect http://127.0.0.1:8188
+   ```
+3. **Using QuirkyUI standalone (local GPU/CPU engine)**:
+   - Install the matching official **LibTorch** + **`comfy-aimdo`** (VBAR VRAM streaming) + **`comfy-kitchen`** (INT8 attention) into `./runtime/` with one command:
+     ```bash
+     ./bin/setup-runtime.sh
+     ./bin/quirkyui
+     ```
+   - *(Optional)* Already have a local PyTorch / ComfyUI install and want to reuse it instead of downloading LibTorch? Rebuild just the JNI bridge against your local PyTorch (~10s):
+     ```bash
+     ./bin/rebuild-native.sh
+     ./bin/setup-runtime.sh --only-extras   # optional: installs aimdo.so & kitchen if missing
+     ./bin/quirkyui
+     ```
+
+### Option 2: Build & Run From Source
 ```bash
+# Desktop app with embedded native server
 ./quirkyui.sh
-# or directly via Gradle:
-./gradlew :quirky-app:run
-```
 
-### 2. Connect Native Desktop UI to Vanilla ComfyUI (or remote server)
-```bash
+# Pure ComfyUI desktop frontend (no LibTorch required)
 ./quirkyui.sh --connect http://127.0.0.1:8188
-```
 
-### 3. Run Headless ComfyUI-Compatible Server
-```bash
+# Headless ComfyUI-compatible server
 ./quirkyui.sh --headless --host 127.0.0.1 --port 8189
+
+# Build a distributable Linux release tarball (pass -PportableCuda=true for multi-GPU fatbin)
+./gradlew :quirky-app:packageLinuxTar -PruntimeFlavor=2.10.0+cu128 -PportableCuda=true
 ```
 
-### 4. Build a Distributable Linux Release Archive
+### Run Verification Test Suite
 ```bash
-./gradlew :quirky-app:packageLinuxTar
-# Produces: quirky-app/build/distributions/quirkyui-0.1.0-alpha-linux-x86_64.tar.gz
-```
-Extract and run `bin/quirkyui` (set `QUIRKY_TORCH_DIR=/path/to/libtorch` if LibTorch is not in a standard Python/Conda/system path).
-
-### 5. Run Verification Test Suite
-```bash
-./gradlew :quirky-torch:test :quirky-core:test :quirky-models:test --tests "ai.quirkyui.models.QuantLoraTiTest" :quirky-nodes:test :quirky-server:test :quirky-plugins:test :quirky-ui:test
+./gradlew :quirky-torch:test :quirky-core:test :quirky-models:test --tests "ai.quirkyui.models.QuantLoraTiTest" :quirky-nodes:test :quirky-server:test :quirky-plugins:test --tests "ai.quirkyui.plugins.CustomPluginsSuiteTest" :quirky-ui:test
 ```
 
 ---

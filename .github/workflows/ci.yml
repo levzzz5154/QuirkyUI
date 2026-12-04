@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      LIBTORCH_URL: https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.6.0%2Bcpu.zip
+      LIBTORCH_URL: https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.10.0%2Bcpu.zip
     steps:
       - uses: actions/checkout@v4
 
@@ -24,12 +24,12 @@ jobs:
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y cmake g++ unzip curl
 
-      - name: Cache & download LibTorch (CPU)
+      - name: Cache & download LibTorch (CPU 2.10.0)
         id: cache-libtorch
         uses: actions/cache@v4
         with:
           path: ~/libtorch
-          key: libtorch-cpu-2.6.0-cxx11
+          key: libtorch-cpu-2.10.0
 
       - name: Fetch LibTorch if not cached
         if: steps.cache-libtorch.outputs.cache-hit != 'true'
@@ -44,7 +44,7 @@ jobs:
           QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
         run: ./gradlew :buildNative :quirky-plugins:installPlugins --no-daemon
 
-      - name: Run test suite
+      - name: Run test suite & package CPU archive
         env:
           QUIRKY_TORCH_DIR: ${{ env.HOME }}/libtorch
           QUIRKY_TORCH_LIB: ${{ env.HOME }}/libtorch/lib
@@ -55,7 +55,7 @@ jobs:
           :quirky-models:test --tests "ai.quirkyui.models.QuantLoraTiTest"
           :quirky-nodes:test
           :quirky-server:test
-          :quirky-plugins:test
+          :quirky-plugins:test --tests "ai.quirkyui.plugins.CustomPluginsSuiteTest"
           :quirky-ui:test
-          :quirky-app:packageLinuxTar
+          :quirky-app:packageLinuxTar -PruntimeFlavor=2.10.0+cpu
           --no-daemon

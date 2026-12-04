@@ -1114,7 +1114,12 @@ bool ensureComfyKitchenInt8AttnLoaded() {
     }
     if (const char* envDir = std::getenv("QUIRKY_KITCHEN_DIR"); envDir && *envDir) {
         candidates.emplace_back(std::string(envDir) + "/backends/cuda/_C.abi3.so");
+        candidates.emplace_back(std::string(envDir) + "/_C.abi3.so");
     }
+    if (const char* rootDir = std::getenv("QUIRKY_ROOT_DIR"); rootDir && *rootDir) {
+        candidates.emplace_back(std::string(rootDir) + "/runtime/comfy_kitchen/backends/cuda/_C.abi3.so");
+    }
+    candidates.emplace_back("runtime/comfy_kitchen/backends/cuda/_C.abi3.so");
     if (const char* torchDir = std::getenv("QUIRKY_TORCH_DIR"); torchDir && *torchDir) {
         candidates.emplace_back(std::string(torchDir) + "/../comfy_kitchen/backends/cuda/_C.abi3.so");
     }
@@ -1149,7 +1154,11 @@ bool ensureComfyKitchenInt8AttnLoaded() {
                 pyLibs.push_back(envLibDir + "/libpython3.11.so.1.0");
                 pyLibs.push_back(envLibDir + "/libpython3.so");
             }
+            pyLibs.emplace_back("libpython3.14.so.1.0");
+            pyLibs.emplace_back("libpython3.13.so.1.0");
             pyLibs.emplace_back("libpython3.12.so.1.0");
+            pyLibs.emplace_back("libpython3.11.so.1.0");
+            pyLibs.emplace_back("libpython3.10.so.1.0");
             pyLibs.emplace_back("libpython3.so");
             for (const auto& pyLib : pyLibs) {
                 if (dlopen(pyLib.c_str(), RTLD_LAZY | RTLD_GLOBAL)) break;

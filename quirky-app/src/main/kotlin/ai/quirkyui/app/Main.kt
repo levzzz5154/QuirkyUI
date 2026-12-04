@@ -29,6 +29,21 @@ fun main(args: Array<String>) {
         i++
     }
 
+    // Pure remote/ComfyUI frontend mode (--connect): zero LibTorch / CUDA / aimdo required!
+    if (connectUrl != null && !headless) {
+        logger.info("Launching QuirkyUI Desktop UI connected to remote server {} (embedded engine skipped)", connectUrl)
+        application {
+            Window(
+                onCloseRequest = { exitApplication() },
+                title = "QuirkyUI — Kotlin + Skia Nodes 1.0",
+                state = rememberWindowState(size = DpSize(1520.dp, 920.dp)),
+            ) {
+                QuirkyMainScreen(serverUrl = connectUrl)
+            }
+        }
+        return
+    }
+
     if (TorchRuntime.cudaAvailable) {
         logger.info("CUDA GPU detected: {}", TorchRuntime.deviceName(0))
         AimdoManager.init(0)
@@ -47,18 +62,14 @@ fun main(args: Array<String>) {
         return
     }
 
-    // Embedded server by default unless --connect URL was specified
-    val embeddedServer = if (connectUrl == null) {
-        QuirkyServer(host = host, port = port).also { it.start(wait = false) }
-    } else null
-
-    val targetUrl = connectUrl ?: "http://$host:$port"
+    val embeddedServer = QuirkyServer(host = host, port = port).also { it.start(wait = false) }
+    val targetUrl = "http://$host:$port"
     logger.info("Launching QuirkyUI Compose+Skia Desktop UI connected to {}", targetUrl)
 
     application {
         Window(
             onCloseRequest = {
-                embeddedServer?.close()
+                embeddedServer.close()
                 AimdoManager.shutdown()
                 exitApplication()
             },

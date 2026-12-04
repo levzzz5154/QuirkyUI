@@ -15,8 +15,12 @@ val buildNative by tasks.registering(Exec::class) {
     description = "Configures and builds libquirky_native.so (LibTorch + comfy-aimdo JNI bridge)"
     val nativeDir = layout.projectDirectory.dir("native").asFile
     val outDir = nativeBuildDir.asFile
+    val portableCuda = (project.findProperty("portableCuda")?.toString()?.equals("true", true) == true) ||
+        System.getenv("QUIRKY_PORTABLE_CUDA") == "1"
+    val portableFlag = if (portableCuda) "-DQUIRKY_PORTABLE_CUDA=ON" else ""
     inputs.dir(nativeDir.resolve("src"))
     inputs.file(nativeDir.resolve("CMakeLists.txt"))
+    inputs.property("portableCuda", portableCuda)
     outputs.file(outDir.resolve("libquirky_native.so"))
     doFirst {
         outDir.mkdirs()
@@ -24,7 +28,7 @@ val buildNative by tasks.registering(Exec::class) {
     commandLine(
         "bash", "-lc",
         """
-        cmake -S "${nativeDir.absolutePath}" -B "${outDir.absolutePath}" -DCMAKE_BUILD_TYPE=Release && \
+        cmake -S "${nativeDir.absolutePath}" -B "${outDir.absolutePath}" -DCMAKE_BUILD_TYPE=Release $portableFlag && \
         cmake --build "${outDir.absolutePath}" -j$(nproc)
         """.trimIndent()
     )
@@ -37,6 +41,13 @@ fun resolveSitePackageSubdir(explicitEnvVars: List<String>, subPath: String, mar
         if (f.resolve(markerFile).isFile) return f.absolutePath
         if (f.resolve("lib").resolve(markerFile).isFile) return f.resolve("lib").absolutePath
     }
+    // Check bundled local runtime/ directory first
+    val localRuntime = when (markerFile) {
+        "libtorch.so" -> file("runtime/libtorch/lib")
+        "aimdo.so" -> file("runtime/comfy_aimdo")
+        else -> null
+    }
+    if (localRuntime != null && localRuntime.resolve(markerFile).isFile) return localRuntime.absolutePath
     val home = System.getProperty("user.home").orEmpty()
     val roots = buildList {
         System.getenv("CONDA_PREFIX")?.takeIf { it.isNotBlank() }?.let { add(file(it)) }

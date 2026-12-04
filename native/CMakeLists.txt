@@ -50,6 +50,8 @@ else()
     endif()
     if("${TORCH_ROOT}" STREQUAL "")
         set(_TORCH_GLOBS
+            "$ENV{QUIRKY_ROOT_DIR}/runtime/libtorch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/libtorch"
             "$ENV{CONDA_PREFIX}/lib/python*/site-packages/torch"
             "$ENV{HOME}/miniconda3/envs/*/lib/python*/site-packages/torch"
             "$ENV{HOME}/miniforge3/envs/*/lib/python*/site-packages/torch"
@@ -112,8 +114,17 @@ if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
                 set(CMAKE_CUDA_HOST_COMPILER "${QUIRKY_GCC14}" CACHE FILEPATH "" FORCE)
             endif()
         endif()
+        option(QUIRKY_PORTABLE_CUDA "Build multi-architecture CUDA fatbin for release distribution (SM 75..120)" OFF)
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "" FORCE)
+            if(QUIRKY_PORTABLE_CUDA)
+                if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+                    set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120-virtual" CACHE STRING "" FORCE)
+                else()
+                    set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90-virtual" CACHE STRING "" FORCE)
+                endif()
+            else()
+                set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "" FORCE)
+            endif()
         endif()
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 17)

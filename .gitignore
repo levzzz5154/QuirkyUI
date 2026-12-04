@@ -8,6 +8,7 @@ native/build/
 output/
 temp/
 user/
+runtime/
 custom_nodes/*.jar
 *.png
 *.jpg
