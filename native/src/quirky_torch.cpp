@@ -153,7 +153,11 @@ extern "C" {
 
 JNIEXPORT jboolean JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaIsAvailable(JNIEnv* env, jclass) {
     QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
     return at::hasCUDA() && at::cuda::is_available() ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
     QUIRKY_CATCH(JNI_FALSE)
 }
 
