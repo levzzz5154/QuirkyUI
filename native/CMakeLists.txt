@@ -129,6 +129,7 @@ if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 17)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
         set(QUIRKY_CUDA_SOURCES src/quirky_int8_cuda.cu)
         set(QUIRKY_HAS_CUDA_KERNELS TRUE)
     endif()
@@ -170,9 +171,10 @@ if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
         -Wl,--no-as-needed
         ${TORCH_CUDA_LIB}
         ${C10_CUDA_LIB}
-        CUDA::cudart
         -Wl,--as-needed
+        CUDA::cudart_static
     )
+    set_target_properties(quirky_native PROPERTIES CUDA_RUNTIME_LIBRARY Static)
 endif()
 
 set_target_properties(quirky_native PROPERTIES

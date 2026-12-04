@@ -50,7 +50,7 @@ QuirkyUI works in **two modes**:
 
 ## Requirements (Linux x86_64)
 
-- **JDK 21+**
+- **Java 21+** — auto-downloaded (Eclipse Temurin 21 JRE) into `./runtime/jre/` on first launch when using a release tarball; required manually when building from source
 - **CMake 3.22+** & **C++20 compiler** (`g++` / `clang++`) when building from source
 - **LibTorch (C++11 ABI)** — either standalone [LibTorch](https://pytorch.org/get-started/locally/) or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`)
 - **Optional**: NVIDIA CUDA Toolkit (`nvcc`) for fused INT8 CUDA kernels + `comfy-aimdo` (`aimdo.so`) for virtual VRAM streaming

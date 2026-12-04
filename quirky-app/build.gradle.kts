@@ -228,7 +228,33 @@ val stageLinuxDist by tasks.registering(Sync::class) {
             [[ -n "${'$'}TORCH_LIB" ]] && JVM_OPTS+=("-Dquirky.torch.lib=${'$'}TORCH_LIB")
             [[ -n "${'$'}AIMDO_DIR" ]] && JVM_OPTS+=("-Dquirky.aimdo.dir=${'$'}AIMDO_DIR")
 
-            exec java "${'$'}{JVM_OPTS[@]}" -cp "${'$'}APP_DIR/lib/*" ai.quirkyui.app.MainKt "${'$'}@"
+            # Locate Java 21+ (or auto-download Eclipse Temurin 21 JRE into runtime/jre/)
+            JAVA_BIN=""
+            for cand in "${'$'}APP_DIR/runtime/jre/bin/java" "${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
+                [[ -n "${'$'}cand" && -x "${'$'}cand" ]] || continue
+                JAVA_MAJ="$("${'$'}cand" -version 2>&1 | sed -nE 's/.*version "([0-9]+)(\.[0-9]+)?.*".*/\1/p' | head -n 1)"
+                if [[ -n "${'$'}JAVA_MAJ" && "${'$'}JAVA_MAJ" -ge 21 ]]; then
+                    JAVA_BIN="${'$'}cand"
+                    break
+                fi
+            done
+            if [[ -z "${'$'}JAVA_BIN" ]]; then
+                if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+                    echo "QuirkyUI: Java 21+ is required (install openjdk-21-jre or install curl + tar for auto-download)." >&2
+                    exit 1
+                fi
+                echo "QuirkyUI: Java 21+ not found. Downloading Eclipse Temurin 21 JRE (~50 MB)..." >&2
+                TMP_JRE="$(mktemp -d)"
+                curl -fL --progress-bar "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse" -o "${'$'}TMP_JRE/jre21.tar.gz"
+                rm -rf "${'$'}APP_DIR/runtime/jre"
+                mkdir -p "${'$'}APP_DIR/runtime/jre"
+                tar -xzf "${'$'}TMP_JRE/jre21.tar.gz" --strip-components=1 -C "${'$'}APP_DIR/runtime/jre"
+                rm -rf "${'$'}TMP_JRE"
+                JAVA_BIN="${'$'}APP_DIR/runtime/jre/bin/java"
+                echo "QuirkyUI: Installed Java 21 JRE -> ${'$'}APP_DIR/runtime/jre" >&2
+            fi
+
+            exec "${'$'}JAVA_BIN" "${'$'}{JVM_OPTS[@]}" -cp "${'$'}APP_DIR/lib/*" ai.quirkyui.app.MainKt "${'$'}@"
             """.trimIndent() + "\n"
         )
         launcher.setExecutable(true)

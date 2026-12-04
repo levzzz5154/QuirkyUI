@@ -19,7 +19,8 @@ usage() {
 Usage: setup-runtime.sh [options]
 
 Downloads and extracts QuirkyUI's native runtime into ./runtime/:
-  - LibTorch (matched to this build's ABI)
+  - Java 21 JRE  (auto-downloaded only if Java 21+ is not already installed)
+  - LibTorch     (matched to this build's ABI)
   - comfy-aimdo  (aimdo.so — virtual VRAM streaming on NVIDIA GPUs)
   - comfy-kitchen (_C.abi3.so — optional INT8 attention CUDA kernel)
 
@@ -52,6 +53,29 @@ require_cmd() {
 }
 require_cmd curl
 require_cmd unzip
+require_cmd tar
+
+java_major_version() {
+    local bin="$1"
+    [[ -x "$bin" ]] || return 1
+    local ver
+    ver="$("$bin" -version 2>&1 | sed -nE 's/.*version "([0-9]+)(\.[0-9]+)?.*".*/\1/p' | head -n 1)"
+    [[ -n "$ver" ]] && echo "$ver" || return 1
+}
+
+find_java21() {
+    local cand
+    for cand in "$RUNTIME_DIR/jre/bin/java" "${JAVA_HOME:+$JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
+        [[ -n "$cand" && -x "$cand" ]] || continue
+        local maj
+        maj="$(java_major_version "$cand" || true)"
+        if [[ -n "$maj" && "$maj" -ge 21 ]]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # Determine target LibTorch flavor:
 # 1. Explicit --flavor flag
@@ -116,13 +140,28 @@ mkdir -p "$RUNTIME_DIR"
 TMP_DL="$(mktemp -d)"
 trap 'rm -rf "$TMP_DL"' EXIT
 
-# 1. Install LibTorch
+# 1. Ensure Java 21+ JRE (auto-download Eclipse Temurin 21 JRE if not already installed)
+JAVA_BIN="$(find_java21 || true)"
+if [[ -n "$JAVA_BIN" && "$FORCE" -eq 0 ]]; then
+    echo "[1/4] Java 21+ already available: $JAVA_BIN"
+else
+    JRE_URL="https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse"
+    echo "[1/4] Downloading Eclipse Temurin 21 JRE (~50 MB)..."
+    curl -fL --progress-bar "$JRE_URL" -o "$TMP_DL/jre21.tar.gz"
+    rm -rf "$RUNTIME_DIR/jre"
+    mkdir -p "$RUNTIME_DIR/jre"
+    tar -xzf "$TMP_DL/jre21.tar.gz" --strip-components=1 -C "$RUNTIME_DIR/jre"
+    JAVA_BIN="$RUNTIME_DIR/jre/bin/java"
+    echo "      Installed Java 21 JRE -> $RUNTIME_DIR/jre"
+fi
+
+# 2. Install LibTorch
 if [[ "$ONLY_EXTRAS" -eq 0 ]]; then
     if [[ -f "$RUNTIME_DIR/libtorch/lib/libtorch.so" && "$FORCE" -eq 0 ]]; then
-        echo "[1/3] LibTorch already installed at $RUNTIME_DIR/libtorch (use --force to reinstall)"
+        echo "[2/4] LibTorch already installed at $RUNTIME_DIR/libtorch (use --force to reinstall)"
     else
         TORCH_URL="$(libtorch_url_for "$FLAVOR")"
-        echo "[1/3] Downloading official LibTorch ($FLAVOR)..."
+        echo "[2/4] Downloading official LibTorch ($FLAVOR)..."
         echo "      $TORCH_URL"
         curl -fL --progress-bar "$TORCH_URL" -o "$TMP_DL/libtorch.zip"
         rm -rf "$RUNTIME_DIR/libtorch"
@@ -132,18 +171,18 @@ if [[ "$ONLY_EXTRAS" -eq 0 ]]; then
         echo "      Installed LibTorch ($FLAVOR) -> $RUNTIME_DIR/libtorch"
     fi
 else
-    echo "[1/3] Skipping LibTorch (--only-extras)"
+    echo "[2/4] Skipping LibTorch (--only-extras)"
 fi
 
 IS_CPU=0
 [[ "$FLAVOR" == *"+cpu" ]] && IS_CPU=1
 
-# 2. Install comfy-aimdo (aimdo.so — pure C/CUDA, zero Python needed)
+# 3. Install comfy-aimdo (aimdo.so — pure C/CUDA, zero Python needed)
 if [[ "$SKIP_EXTRAS" -eq 0 && ( "$IS_CPU" -eq 0 || "$ONLY_EXTRAS" -eq 1 ) ]]; then
     if [[ -f "$RUNTIME_DIR/comfy_aimdo/aimdo.so" && "$FORCE" -eq 0 ]]; then
-        echo "[2/3] comfy-aimdo already installed at $RUNTIME_DIR/comfy_aimdo/aimdo.so"
+        echo "[3/4] comfy-aimdo already installed at $RUNTIME_DIR/comfy_aimdo/aimdo.so"
     else
-        echo "[2/3] Fetching comfy-aimdo Linux x86_64 wheel from PyPI..."
+        echo "[3/4] Fetching comfy-aimdo Linux x86_64 wheel from PyPI..."
         AIMDO_URL="$(pypi_wheel_url "comfy-aimdo" 'manylinux.*x86_64.*\.whl$' || true)"
         if [[ -n "$AIMDO_URL" ]]; then
             curl -fL --progress-bar "$AIMDO_URL" -o "$TMP_DL/comfy_aimdo.whl"
@@ -155,11 +194,11 @@ if [[ "$SKIP_EXTRAS" -eq 0 && ( "$IS_CPU" -eq 0 || "$ONLY_EXTRAS" -eq 1 ) ]]; th
         fi
     fi
 
-    # 3. Install comfy-kitchen (_C.abi3.so — optional INT8 SageAttention CUDA kernel)
+    # 4. Install comfy-kitchen (_C.abi3.so — optional INT8 SageAttention CUDA kernel)
     if [[ -f "$RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so" && "$FORCE" -eq 0 ]]; then
-        echo "[3/3] comfy-kitchen already installed at $RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so"
+        echo "[4/4] comfy-kitchen already installed at $RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so"
     else
-        echo "[3/3] Fetching comfy-kitchen Linux x86_64 wheel from PyPI..."
+        echo "[4/4] Fetching comfy-kitchen Linux x86_64 wheel from PyPI..."
         KITCHEN_URL="$(pypi_wheel_url "comfy-kitchen" 'cp312-abi3-manylinux.*x86_64\.whl$' || true)"
         if [[ -z "$KITCHEN_URL" ]]; then
             KITCHEN_URL="$(pypi_wheel_url "comfy-kitchen" 'manylinux.*x86_64\.whl$' || true)"
@@ -177,11 +216,12 @@ if [[ "$SKIP_EXTRAS" -eq 0 && ( "$IS_CPU" -eq 0 || "$ONLY_EXTRAS" -eq 1 ) ]]; th
         fi
     fi
 else
-    echo "[2/3] Skipping comfy-aimdo & comfy-kitchen (CPU flavor or --skip-extras)"
+    echo "[3/4] Skipping comfy-aimdo & comfy-kitchen (CPU flavor or --skip-extras)"
 fi
 
 echo ""
 echo "QuirkyUI runtime setup complete!"
+echo "  Java 21+:      READY (${JAVA_BIN:-unknown})"
 echo "  LibTorch:      $( [[ -f "$RUNTIME_DIR/libtorch/lib/libtorch.so" ]] && echo "READY ($RUNTIME_DIR/libtorch)" || echo "not installed (will auto-detect system/Python torch)" )"
 echo "  comfy-aimdo:   $( [[ -f "$RUNTIME_DIR/comfy_aimdo/aimdo.so" ]] && echo "READY ($RUNTIME_DIR/comfy_aimdo/aimdo.so)" || echo "not installed (optional)" )"
 echo "  comfy-kitchen: $( [[ -f "$RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so" ]] && echo "READY ($RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so)" || echo "not installed (optional)" )"
