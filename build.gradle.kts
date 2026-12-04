@@ -12,12 +12,12 @@ val nativeBuildDir = layout.projectDirectory.dir("native/build")
 
 val buildNative by tasks.registering(Exec::class) {
     group = "build"
-    description = "Configures and builds libkomfy_native.so (LibTorch + comfy-aimdo JNI bridge)"
+    description = "Configures and builds libquirky_native.so (LibTorch + comfy-aimdo JNI bridge)"
     val nativeDir = layout.projectDirectory.dir("native").asFile
     val outDir = nativeBuildDir.asFile
     inputs.dir(nativeDir.resolve("src"))
     inputs.file(nativeDir.resolve("CMakeLists.txt"))
-    outputs.file(outDir.resolve("libkomfy_native.so"))
+    outputs.file(outDir.resolve("libquirky_native.so"))
     doFirst {
         outDir.mkdirs()
     }
@@ -31,7 +31,7 @@ val buildNative by tasks.registering(Exec::class) {
 }
 
 subprojects {
-    group = "ai.komfyui"
+    group = "ai.quirkyui"
     version = "0.1.0"
 
     apply(plugin = "org.jetbrains.kotlin.jvm")
@@ -56,13 +56,13 @@ subprojects {
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
         maxHeapSize = "6g"
-        val torchLibDir = System.getenv("KOMFY_TORCH_LIB")
+        val torchLibDir = System.getenv("QUIRKY_TORCH_LIB")
             ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib"
-        val aimdoDir = System.getenv("KOMFY_AIMDO_DIR")
+        val aimdoDir = System.getenv("QUIRKY_AIMDO_DIR")
             ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo"
-        systemProperty("komfy.native.dir", nativeBuildDir.asFile.absolutePath)
-        systemProperty("komfy.torch.lib", torchLibDir)
-        systemProperty("komfy.aimdo.dir", aimdoDir)
+        systemProperty("quirky.native.dir", nativeBuildDir.asFile.absolutePath)
+        systemProperty("quirky.torch.lib", torchLibDir)
+        systemProperty("quirky.aimdo.dir", aimdoDir)
         environment("LD_LIBRARY_PATH", listOfNotNull(
             nativeBuildDir.asFile.absolutePath,
             torchLibDir,

@@ -21,15 +21,15 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "komfyui"
+rootProject.name = "quirkyui"
 
 include(
-    ":komfy-torch",
-    ":komfy-core",
-    ":komfy-models",
-    ":komfy-nodes",
-    ":komfy-server",
-    ":komfy-ui",
-    ":komfy-app",
-    ":komfy-plugins",
+    ":quirky-torch",
+    ":quirky-core",
+    ":quirky-models",
+    ":quirky-nodes",
+    ":quirky-server",
+    ":quirky-ui",
+    ":quirky-app",
+    ":quirky-plugins",
 )

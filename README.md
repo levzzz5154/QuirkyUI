@@ -1,6 +1,6 @@
-# KomfyUI
+# QuirkyUI
 
-A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** clone of ComfyUI (frontend + backend) designed around **Nodes 1.0 (LiteGraph)** workflows, minimal Python dependency, hardware **INT8 W8A8 ConvRot** quantization, **`comfy-aimdo` VBAR offloading**, and hot-reloadable **Kotlin Script (`.komfy.kts`)** + **`.jar` SPI** custom nodes.
+A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** clone of ComfyUI (frontend + backend) designed around **Nodes 1.0 (LiteGraph)** workflows, minimal Python dependency, hardware **INT8 W8A8 ConvRot** quantization, **`comfy-aimdo` VBAR offloading**, and hot-reloadable **Kotlin Script (`.quirky.kts`)** + **`.jar` SPI** custom nodes.
 
 ## Supported Model Architectures & Quantization
 
@@ -27,30 +27,30 @@ A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** clone of ComfyUI (
 
 | Module | Responsibility |
 | --- | --- |
-| `native/` | Thin C++20 JNI bridge (`libkomfy_native.so`) linking directly against local LibTorch (`ATen` + CUDA + SDPA + `at::_int_mm` INT8 ConvRot + native `chunkGatedDeltaRule`) and `dlopen`ing `comfy-aimdo` (`aimdo.so`) with POSIX `mmap` safetensors loading and zero-copy `vbarStageTensor` staging |
-| `komfy-torch/` | Idiomatic Kotlin `Tensor`, `DType`, `Device`, deterministic RAII `tensorScope { ... }`, `SafetensorsFile`, `AimdoManager`, `ModelVbar`, and `VramCoordinator` |
-| `komfy-core/` | Content-addressed caching DAG `ExecutionEngine`, `NodeRegistry` + `komfyNode { ... }` DSL, `FolderPaths` (reusing `/home/levzzz/ComfyUI/models` + `extra_model_paths.yaml`), Nodes 1.0 LiteGraph JSON codec (with Reroute, Bypass, Mute), and ComfyUI PNG `prompt`/`workflow` metadata codec |
-| `komfy-models/` | Pure Kotlin + LibTorch inference stacks: CLIP BPE / Qwen BPE / Qwen3.5 (with `<think>` special tokens) / T5 Unigram tokenizers, `KSamplerEngine` (`Euler`, `EulerA`, `Heun`, `DPM++ 2M`, `LCM`; `EPS`, `V_PREDICTION` + `ZSNR`, `DiscreteFlow`), **SDXL**, **Anima**, and **MOSS-Image** |
-| `komfy-nodes/` | 22 standard ComfyUI-compatible nodes (`CheckpointLoaderSimple`, `UNETLoader`, `CLIPLoader`, `VAELoader`, `LoraLoader`, `CLIPTextEncode`, `CLIPTextEncodeSDXL`, `EmptyLatentImage`, `EmptySD3LatentImage`, `EmptyFlux2LatentImage`, `KSampler`, `ModelSamplingDiscrete`, `ModelSamplingAuraFlow`, `VAEDecode`, `VAEEncode`, `SaveImage`, `PreviewImage`, `LoadImage`, etc.) + hot-reloadable `.komfy.kts` & `.jar` SPI plugin loader |
-| `komfy-server/` | ComfyUI-compatible Ktor HTTP + WebSocket server (`/prompt`, `/object_info`, `/queue`, `/history`, `/view`, `/upload/image`, `/models`, `/system_stats`, `/interrupt`, `/free`, `/komfy/reload_custom_nodes`, `/ws` with binary JPEG latent previews) |
-| `komfy-ui/` | Compose Multiplatform + Skia **Nodes 1.0 (LiteGraph)** desktop frontend: infinite pan/zoom canvas, cubic Bezier wires, color-coded typed slots, inline widgets, groups, reroutes, double-click node search, right-click context menus, live image previews, built-in templates (MOSS-Image INT8, Anima, SDXL v-pred, SDXL + KTS), and classic floating queue/history panel |
-| `komfy-app/` | Unified desktop & headless launcher (runs embedded Ktor server by default, or connects to remote/vanilla ComfyUI) |
+| `native/` | Thin C++20 JNI bridge (`libquirky_native.so`) linking directly against local LibTorch (`ATen` + CUDA + SDPA + `at::_int_mm` INT8 ConvRot + native `chunkGatedDeltaRule`) and `dlopen`ing `comfy-aimdo` (`aimdo.so`) with POSIX `mmap` safetensors loading and zero-copy `vbarStageTensor` staging |
+| `quirky-torch/` | Idiomatic Kotlin `Tensor`, `DType`, `Device`, deterministic RAII `tensorScope { ... }`, `SafetensorsFile`, `AimdoManager`, `ModelVbar`, and `VramCoordinator` |
+| `quirky-core/` | Content-addressed caching DAG `ExecutionEngine`, `NodeRegistry` + `quirkyNode { ... }` DSL, `FolderPaths` (reusing `/home/levzzz/ComfyUI/models` + `extra_model_paths.yaml`), Nodes 1.0 LiteGraph JSON codec (with Reroute, Bypass, Mute), and ComfyUI PNG `prompt`/`workflow` metadata codec |
+| `quirky-models/` | Pure Kotlin + LibTorch inference stacks: CLIP BPE / Qwen BPE / Qwen3.5 (with `<think>` special tokens) / T5 Unigram tokenizers, `KSamplerEngine` (`Euler`, `EulerA`, `Heun`, `DPM++ 2M`, `LCM`; `EPS`, `V_PREDICTION` + `ZSNR`, `DiscreteFlow`), **SDXL**, **Anima**, and **MOSS-Image** |
+| `quirky-nodes/` | 22 standard ComfyUI-compatible nodes (`CheckpointLoaderSimple`, `UNETLoader`, `CLIPLoader`, `VAELoader`, `LoraLoader`, `CLIPTextEncode`, `CLIPTextEncodeSDXL`, `EmptyLatentImage`, `EmptySD3LatentImage`, `EmptyFlux2LatentImage`, `KSampler`, `ModelSamplingDiscrete`, `ModelSamplingAuraFlow`, `VAEDecode`, `VAEEncode`, `SaveImage`, `PreviewImage`, `LoadImage`, etc.) + hot-reloadable `.quirky.kts` & `.jar` SPI plugin loader |
+| `quirky-server/` | ComfyUI-compatible Ktor HTTP + WebSocket server (`/prompt`, `/object_info`, `/queue`, `/history`, `/view`, `/upload/image`, `/models`, `/system_stats`, `/interrupt`, `/free`, `/quirky/reload_custom_nodes`, `/ws` with binary JPEG latent previews) |
+| `quirky-ui/` | Compose Multiplatform + Skia **Nodes 1.0 (LiteGraph)** desktop frontend: infinite pan/zoom canvas, cubic Bezier wires, color-coded typed slots, inline widgets, groups, reroutes, double-click node search, right-click context menus, live image previews, built-in templates (MOSS-Image INT8, Anima, SDXL v-pred, SDXL + KTS), and classic floating queue/history panel |
+| `quirky-app/` | Unified desktop & headless launcher (runs embedded Ktor server by default, or connects to remote/vanilla ComfyUI) |
 
 ## Quick Start
 
 ### 1. Run Desktop App (with embedded Kotlin + LibTorch + `aimdo` backend)
 ```bash
-./gradlew :komfy-app:run
+./gradlew :quirky-app:run
 ```
 
-### 2. Connect Compose+Skia UI to Vanilla ComfyUI (or a remote KomfyUI server)
+### 2. Connect Compose+Skia UI to Vanilla ComfyUI (or a remote QuirkyUI server)
 ```bash
-./gradlew :komfy-app:run --args="--connect http://127.0.0.1:8188"
+./gradlew :quirky-app:run --args="--connect http://127.0.0.1:8188"
 ```
 
 ### 3. Run Headless ComfyUI-Compatible Server
 ```bash
-./gradlew :komfy-app:run --args="--headless --host 127.0.0.1 --port 8189"
+./gradlew :quirky-app:run --args="--headless --host 127.0.0.1 --port 8189"
 ```
 
 ### 4. Run Full Build & Verification Suite (native C++, Kotlin unit/server/UI tests, and real GPU pipelines)
@@ -58,9 +58,9 @@ A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** clone of ComfyUI (
 ./gradlew build --no-daemon
 ```
 
-## Hot-Reloadable Custom Nodes (`.komfy.kts` & `.jar` SPI)
+## Hot-Reloadable Custom Nodes (`.quirky.kts` & `.jar` SPI)
 
-Drop any `*.komfy.kts` file in `custom_nodes/` (see `custom_nodes/color_grade.komfy.kts`) — KomfyUI watches the folder via `WatchService` and hot-reloads nodes automatically on save:
+Drop any `*.quirky.kts` file in `custom_nodes/` (see `custom_nodes/color_grade.quirky.kts`) — QuirkyUI watches the folder via `WatchService` and hot-reloads nodes automatically on save:
 
 ```kotlin
 node("MyCustomNode") {
@@ -78,10 +78,10 @@ node("MyCustomNode") {
 }
 ```
 
-Compiled `.jar` plugins implementing `ai.komfyui.nodes.scripting.KomfyPlugin` (via `META-INF/services/ai.komfyui.nodes.scripting.KomfyPlugin`) dropped into `custom_nodes/` are also automatically loaded.
+Compiled `.jar` plugins implementing `ai.quirkyui.nodes.scripting.QuirkyPlugin` (via `META-INF/services/ai.quirkyui.nodes.scripting.QuirkyPlugin`) dropped into `custom_nodes/` are also automatically loaded.
 
 ## Environment Overrides
 
-- `KOMFY_COMFYUI_DIR` — Path to existing ComfyUI install (defaults to `~/ComfyUI`)
-- `KOMFY_TORCH_DIR` / `KOMFY_TORCH_LIB` — Path to local PyTorch / LibTorch libraries
-- `KOMFY_AIMDO_DIR` — Path to `comfy_aimdo` directory containing `aimdo.so`
+- `QUIRKY_COMFYUI_DIR` — Path to existing ComfyUI install (defaults to `~/ComfyUI`)
+- `QUIRKY_TORCH_DIR` / `QUIRKY_TORCH_LIB` — Path to local PyTorch / LibTorch libraries
+- `QUIRKY_AIMDO_DIR` — Path to `comfy_aimdo` directory containing `aimdo.so`
