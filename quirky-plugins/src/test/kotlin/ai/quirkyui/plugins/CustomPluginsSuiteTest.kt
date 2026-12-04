@@ -50,7 +50,7 @@ class CustomPluginsSuiteTest {
     private fun dummyCtx(id: String = "1") = NodeExecutionContext("test-prompt", id)
 
     @Test
-    fun `all 19 installed custom_nodes plugin JARs load cleanly and execute core nodes`() = runBlocking {
+    fun `all 18 installed custom_nodes plugin JARs load cleanly and execute core nodes`() = runBlocking {
         val root = rootDir()
         val customDir = File(root, "custom_nodes")
         val registry = NodeRegistry()
@@ -59,20 +59,20 @@ class CustomPluginsSuiteTest {
         val reports = mgr.loadAll()
 
         val jarReports = reports.filter { it.source.startsWith("jar:") }
-        assertTrue(jarReports.size >= 19, "Expected >=19 plugin JARs, got ${jarReports.size}")
+        assertTrue(jarReports.size >= 18, "Expected >=18 plugin JARs, got ${jarReports.size}")
         for (r in jarReports) {
             assertTrue(r.errors.isEmpty(), "Plugin ${r.source} failed to load: ${r.errors}")
         }
 
         val totalNodes = registry.all().size
         println("Loaded ${jarReports.size} plugin JARs -> $totalNodes total registered nodes!")
-        assertTrue(totalNodes >= 200, "Expected >=200 total nodes (built-in + 19 packs), got $totalNodes")
+        assertTrue(totalNodes >= 200, "Expected >=200 total nodes (built-in + 18 packs), got $totalNodes")
 
         // Verify custom samplers & schedulers registered dynamically into KSampler / BasicScheduler!
         val samplers = SamplerRegistry.allNames()
         val schedulers = SchedulerRegistry.allNames()
-        assertTrue("res_2s" in samplers && "res_3m" in samplers && "rk4" in samplers && "ipndm" in samplers)
-        assertTrue("bong_tangent" in schedulers && "beta57" in schedulers && "sigmoid_offset" in schedulers)
+        assertTrue("ipndm" in samplers && "gradient_estimation" in samplers)
+        assertTrue("sigmoid_offset" in schedulers)
 
         val dummyModel = DummyFlowModel()
         val condPos: Conditioning = listOf(ConditioningEntry(Tensor.ones(1, 4, 16)))
@@ -81,22 +81,11 @@ class CustomPluginsSuiteTest {
         val testImg = ImageBatch(Tensor.randn(longArrayOf(1, 32, 32, 3), seed = 42L).abs().clamp(0.0, 1.0))
         val testMask = Tensor.ones(1, 32, 32) * 0.5
 
-        // 1. RES4LYF: BongTangent, Beta57, SigmasRescale/Split/Concat + res_2s / res_2m / res_3s / res_3m / rk4 / ipndm
-        val bongSigmas = registry["BongTangentScheduler"]!!.execute(
-            dummyCtx(), NodeInputs(mapOf("model" to dummyModel, "steps" to 4))
+        // 1. BasicScheduler + Detail Daemon & Lying Sigma Sampler & Graph Sigmas
+        val baseSigmas = registry["BasicScheduler"]!!.execute(
+            dummyCtx(), NodeInputs(mapOf("model" to dummyModel, "scheduler" to "sigmoid_offset", "steps" to 4, "denoise" to 1.0))
         ).outputs[0] as SigmasSpec
-        assertTrue(bongSigmas.sigmas.size >= 5)
-        for (sname in listOf("res_2s", "res_2m", "res_3s", "res_3m", "rk4", "ipndm", "gradient_estimation")) {
-            val out = KSamplerEngine.sample(
-                dummyModel, emptyLat, condPos, condNeg, seed = 1L, steps = 3, cfg = 2.0f,
-                samplerName = sname, scheduler = "bong_tangent", device = Device.CPU,
-            )
-            assertArrayEquals(longArrayOf(1, 4, 16, 16), out.samples.shape)
-            out.samples.close()
-        }
-        assertTrue(dummyModel.seenNegFlags.contains(true) && dummyModel.seenNegFlags.contains(false))
-
-        // 2. Detail Daemon & Lying Sigma Sampler & Graph Sigmas
+        assertTrue(baseSigmas.sigmas.size >= 5)
         val baseEuler = SamplerSpec("euler")
         val ddSampler = registry["DetailDaemonSamplerNode"]!!.execute(
             dummyCtx(), NodeInputs(mapOf("sampler" to baseEuler, "detail_amount" to 0.5, "cfg_scale_override" to 2.0))
@@ -105,12 +94,13 @@ class CustomPluginsSuiteTest {
             dummyCtx(), NodeInputs(mapOf("sampler" to ddSampler, "dishonesty_factor" to -0.1, "start_percent" to 0.0, "end_percent" to 1.0))
         ).outputs[0] as SamplerSpec
         val ddOut = KSamplerEngine.sampleWithSampler(
-            dummyModel, emptyLat, condPos, condNeg, bongSigmas.sigmas, 1L, 2.0f, lssSampler, device = Device.CPU
+            dummyModel, emptyLat, condPos, condNeg, baseSigmas.sigmas, 1L, 2.0f, lssSampler, device = Device.CPU
         )
         assertArrayEquals(longArrayOf(1, 4, 16, 16), ddOut.samples.shape)
         ddOut.samples.close()
+        assertTrue(dummyModel.seenNegFlags.contains(true) && dummyModel.seenNegFlags.contains(false))
         val ddGraph = registry["DetailDaemonGraphSigmasNode"]!!.execute(
-            dummyCtx(), NodeInputs(mapOf("sigmas" to bongSigmas, "detail_amount" to 0.25))
+            dummyCtx(), NodeInputs(mapOf("sigmas" to baseSigmas, "detail_amount" to 0.25))
         )
         assertNotNull(ddGraph.ui)
 

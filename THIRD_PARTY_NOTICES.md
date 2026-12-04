@@ -34,7 +34,6 @@ Each bundled plugin pack is built as an independent JAR under `custom_nodes/` an
 | `steudio.jar` | `comfyui_steudio` | GPL-3.0 |
 | `moss-prompt-weight.jar` | `ComfyUI-MOSS-PromptWeight` | GPL-3.0 |
 | `utils-collection.jar` | `ComfyUI-UtilsCollection` (Silveroxides) | AGPL-3.0 (see GPL-3.0 §13 compatibility) |
-| `res4lyf.jar` | `RES4LYF` (ClownsharkBatwing) | Custom upstream license (restricts commercial SaaS/API hosting; remove `res4lyf.jar` if commercial hosting is required) |
 | `hdr-nodes.jar` | `ComfyUI-HDR` (`levzzz5154/ComfyUI-HDR`) | Open-source |
 | `sampling-utils.jar` | `ComfyUI_SamplingUtils` (Silveroxides) | Open-source |
 | `adaptive-sampler.jar` | `ComfyUI-Sampler-Adaptive` | Open-source |

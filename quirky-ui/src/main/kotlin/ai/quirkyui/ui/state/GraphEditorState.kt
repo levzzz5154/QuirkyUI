@@ -2997,6 +2997,27 @@ class GraphEditorState(
         }
     }
 
+    fun installCustomNodeUrl(url: String, onInstalled: () -> Unit = {}) {
+        scope.launch {
+            customNodesBusy = true
+            statusMessage = "Installing from $url..."
+            try {
+                client.installCustomNodeUrl(url).onSuccess { inv ->
+                    customNodesInventory = inv
+                    runCatching { schemas = client.fetchObjectInfo() }
+                    runCatching { extensionManager.reloadExternalExtensions() }
+                    statusMessage = "Installed from URL (${inv.totalRegisteredNodes} nodes)"
+                    onInstalled()
+                }.onFailure { err ->
+                    lastError = err.message
+                    statusMessage = "Install failed: ${err.message}"
+                }
+            } finally {
+                customNodesBusy = false
+            }
+        }
+    }
+
     fun deleteCustomNodePack(id: String) {
         scope.launch {
             customNodesBusy = true

@@ -332,6 +332,20 @@ class QuirkyServer(
                             )
                         }
                     }
+                    post("/quirky/custom_nodes/install_url") {
+                        val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
+                        val url = req["url"]?.jsonPrimitive?.contentOrNull?.trim()
+                            ?: return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Missing url"}""")
+                        val res = quirky.customNodeManager.installFromUrl(url)
+                        if (res.isFailure) {
+                            call.respond(HttpStatusCode.BadRequest, buildJsonObject { put("error", res.exceptionOrNull()?.message ?: "Install from URL failed") }.toString())
+                        } else {
+                            call.respondText(
+                                WorkflowJson.json.encodeToString(quirky.customNodeManager.listInventory()),
+                                ContentType.Application.Json,
+                            )
+                        }
+                    }
                     post("/quirky/custom_nodes/delete") {
                         val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
                         val id = req["id"]?.jsonPrimitive?.contentOrNull

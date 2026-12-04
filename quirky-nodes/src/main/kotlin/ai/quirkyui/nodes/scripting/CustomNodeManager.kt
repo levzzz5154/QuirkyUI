@@ -8,10 +8,20 @@ import ai.quirkyui.core.NodeRegistry
 import ai.quirkyui.models.samplers.ModelLoaderRegistry
 import ai.quirkyui.models.samplers.SamplerRegistry
 import ai.quirkyui.models.samplers.SchedulerRegistry
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.net.URI
 import java.net.URLClassLoader
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.file.*
+import java.time.Duration
 import java.util.ServiceLoader
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -527,6 +537,149 @@ class CustomNodeManager(
             val normId = packIdFor(target)
             listInventory().packs.firstOrNull { it.id == normId }
                 ?: error("Installed file did not appear in inventory: $normId")
+        }
+    }
+
+    /**
+     * Installs a custom node pack from a direct `.jar` / `.quirky.kts` URL or a Git / GitHub repository URL.
+     * - Direct `.jar` / `.quirky.kts` URLs are downloaded into `custom_nodes/` and hot-loaded immediately.
+     * - GitHub repo URLs (`https://github.com/owner/repo`) first check the latest GitHub Release for `.jar` /
+     *   `.quirky.kts` assets, falling back to `git clone --depth 1` into `custom_nodes/<repo>/`.
+     * - Any other Git URL (`https://...`, `file://...`, `git@...`) is cloned (or `git pull`ed if already present)
+     *   into `custom_nodes/<repo>/` and all discovered `.jar` / `.quirky.kts` packs inside are hot-loaded.
+     */
+    fun installFromUrl(rawUrl: String): Result<List<CustomNodePackDto>> = synchronized(opLock) {
+        runCatching {
+            val url = rawUrl.trim()
+            if (url.isBlank()) error("URL must not be empty")
+            val lower = url.lowercase()
+            val allowedScheme = lower.startsWith("https://") || lower.startsWith("http://") ||
+                lower.startsWith("file:/") || lower.startsWith("git@")
+            if (!allowedScheme) {
+                error("Unsupported URL scheme (expected https://, http://, git@, or file://): $url")
+            }
+
+            val http = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .connectTimeout(Duration.ofSeconds(15))
+                .build()
+
+            fun downloadBytes(downloadUrl: String): ByteArray {
+                val req = HttpRequest.newBuilder(URI.create(downloadUrl))
+                    .header("User-Agent", "QuirkyUI-PluginInstaller/0.1")
+                    .timeout(Duration.ofSeconds(60))
+                    .GET()
+                    .build()
+                val resp = http.send(req, HttpResponse.BodyHandlers.ofByteArray())
+                if (resp.statusCode() !in 200..299) {
+                    error("HTTP ${resp.statusCode()} downloading $downloadUrl")
+                }
+                return resp.body()
+            }
+
+            // 1. Direct .jar or .quirky.kts URL
+            val pathNoQuery = url.substringBefore('?').substringBefore('#')
+            if ((lower.startsWith("https://") || lower.startsWith("http://")) &&
+                (pathNoQuery.endsWith(".jar", ignoreCase = true) || pathNoQuery.endsWith(".quirky.kts", ignoreCase = true))
+            ) {
+                val fileName = pathNoQuery.substringAfterLast('/').ifBlank { error("Could not determine filename from URL") }
+                val bytes = downloadBytes(url)
+                val installed = installPackFile(fileName, bytes).getOrThrow()
+                return@runCatching listOf(installed)
+            }
+
+            // 2. GitHub repo URL -> try latest release .jar / .quirky.kts assets first (no git/gradle needed)
+            val ghMatch = Regex("^https?://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?/?$").matchEntire(pathNoQuery)
+            if (ghMatch != null) {
+                val owner = ghMatch.groupValues[1]
+                val repo = ghMatch.groupValues[2]
+                val releaseInstalled = runCatching {
+                    val apiReq = HttpRequest.newBuilder(URI.create("https://api.github.com/repos/$owner/$repo/releases/latest"))
+                        .header("User-Agent", "QuirkyUI-PluginInstaller/0.1")
+                        .header("Accept", "application/vnd.github+json")
+                        .timeout(Duration.ofSeconds(10))
+                        .GET()
+                        .build()
+                    val apiResp = http.send(apiReq, HttpResponse.BodyHandlers.ofString())
+                    if (apiResp.statusCode() in 200..299) {
+                        val rootObj = Json.parseToJsonElement(apiResp.body()).jsonObject
+                        val assets = rootObj["assets"]?.jsonArray.orEmpty()
+                        val installed = mutableListOf<CustomNodePackDto>()
+                        for (assetEl in assets) {
+                            val obj = assetEl.jsonObject
+                            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                            val dl = obj["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: continue
+                            if (name.endsWith(".jar", ignoreCase = true) || name.endsWith(".quirky.kts", ignoreCase = true)) {
+                                logger.info("Downloading GitHub release asset '{}' from {}/{}", name, owner, repo)
+                                val bytes = downloadBytes(dl)
+                                installed.add(installPackFile(name, bytes).getOrThrow())
+                            }
+                        }
+                        installed
+                    } else emptyList()
+                }.getOrDefault(emptyList())
+                if (releaseInstalled.isNotEmpty()) {
+                    return@runCatching releaseInstalled
+                }
+            }
+
+            // 3. Fallback: git clone / git pull into custom_nodes/<repo>/
+            val rawRepoName = pathNoQuery.trimEnd('/').substringAfterLast('/').removeSuffix(".git")
+            val repoDirName = rawRepoName.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.')
+                .ifBlank { "git_plugin_${System.currentTimeMillis()}" }
+            customNodesDir.mkdirs()
+            val targetDir = File(customNodesDir, repoDirName).canonicalFile
+            if (!targetDir.toPath().startsWith(customNodesDir.canonicalFile.toPath())) {
+                error("Invalid repository directory name: $repoDirName")
+            }
+
+            val cmd = if (File(targetDir, ".git").isDirectory) {
+                listOf("git", "-C", targetDir.absolutePath, "pull", "--ff-only")
+            } else {
+                if (targetDir.exists()) targetDir.deleteRecursively()
+                listOf("git", "clone", "--depth", "1", url, targetDir.absolutePath)
+            }
+            val proc = ProcessBuilder(cmd)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val finished = proc.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                error("git timed out while installing $url")
+            }
+            if (proc.exitValue() != 0) {
+                error("git failed (exit ${proc.exitValue()}): ${out.trim().take(400)}")
+            }
+
+            // Load any .jar / .quirky.kts files in the cloned repo (also checking dist/ if top-level has none)
+            var found = targetDir.listFiles()?.filter { isSupportedActiveFile(it) }?.sortedBy { it.name.lowercase() }.orEmpty()
+            if (found.isEmpty()) {
+                val distDir = File(targetDir, "dist")
+                val distFiles = distDir.listFiles()?.filter { isSupportedActiveFile(it) }.orEmpty()
+                for (df in distFiles) {
+                    val dest = File(targetDir, df.name)
+                    df.copyTo(dest, overwrite = true)
+                }
+                found = targetDir.listFiles()?.filter { isSupportedActiveFile(it) }?.sortedBy { it.name.lowercase() }.orEmpty()
+            }
+            if (found.isEmpty()) {
+                error(
+                    "Cloned '$repoDirName' but found no .jar plugin or .quirky.kts script in it. " +
+                        "QuirkyUI loads compiled .jar plugins and .quirky.kts scripts (Python .py nodes require --connect to a ComfyUI server)."
+                )
+            }
+
+            val loadedIds = mutableListOf<String>()
+            for (f in found) {
+                suppressWatcherFor(f)
+                if (f.name.endsWith(".quirky.kts")) reloadScriptInternal(f)
+                else loadJarPluginInternal(f)
+                loadedIds.add(packIdFor(f))
+            }
+            onNodesChanged()
+            val inv = listInventory().packs.associateBy { it.id }
+            loadedIds.mapNotNull { inv[it] }
         }
     }
 

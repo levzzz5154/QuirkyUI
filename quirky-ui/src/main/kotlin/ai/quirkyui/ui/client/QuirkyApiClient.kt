@@ -340,6 +340,16 @@ class QuirkyApiClient(
         WorkflowJson.json.decodeFromString<CustomNodesInventoryDto>(text)
     }
 
+    suspend fun installCustomNodeUrl(url: String): Result<CustomNodesInventoryDto> = runCatching {
+        val resp = http.post("${cleanBase()}/quirky/custom_nodes/install_url") {
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject { put("url", url) }.toString())
+        }
+        val text = resp.bodyAsText()
+        if (!resp.status.isSuccess()) error(extractErrorMessage(text))
+        WorkflowJson.json.decodeFromString<CustomNodesInventoryDto>(text)
+    }
+
     suspend fun deleteCustomNodePack(id: String): Result<CustomNodesInventoryDto> = runCatching {
         val resp = http.post("${cleanBase()}/quirky/custom_nodes/delete") {
             contentType(ContentType.Application.Json)

@@ -115,7 +115,7 @@ QuirkyUI works in **two modes**:
 | `quirky-core/` | Execution Engine v2, `NodeRegistry`, `FolderPaths`, `QuirkyRuntimeSettings`, LiteGraph JSON & PNG metadata codecs |
 | `quirky-models/` | Tokenizers, 37 samplers / 13 schedulers, `LycorisCodec`, `TextualInversion`, `TaesdPreviewDecoder`, SDXL, Anima, MOSS-Image, Krea 2 |
 | `quirky-nodes/` | 130+ built-in ComfyUI nodes + `.quirky.kts` / `.jar` SPI `CustomNodeManager` |
-| `quirky-plugins/` | 19 modular `QuirkyPlugin` / `QuirkyUiExtension` packs compiled to `custom_nodes/*.jar` |
+| `quirky-plugins/` | 18 modular `QuirkyPlugin` / `QuirkyUiExtension` packs compiled to `custom_nodes/*.jar` |
 | `quirky-server/` | Ktor HTTP + WebSocket server with `/` and `/api/*` ComfyUI API parity |
 | `quirky-ui/` | Compose Multiplatform + Skia Nodes 1.0 canvas, overlays, MaskEditor, and `QuirkyUiExtension` registry |
 | `quirky-app/` | Desktop + headless launcher and Linux release packager |

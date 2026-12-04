@@ -55,6 +55,8 @@ fun CustomNodesSidebarPanel(
     var filter by remember { mutableStateOf(PackFilter.ALL) }
     var showCreateBox by remember { mutableStateOf(false) }
     var newScriptName by remember { mutableStateOf("") }
+    var showUrlBox by remember { mutableStateOf(false) }
+    var installUrlText by remember { mutableStateOf("") }
     val expandedPackIds = remember { mutableStateMapOf<String, Boolean>() }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
@@ -123,23 +125,31 @@ fun CustomNodesSidebarPanel(
         }
 
         // ---- Action Toolbar ----
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
             SidebarActionChip(
-                label = if (state.customNodesBusy) "Working..." else "Reload All",
+                label = if (state.customNodesBusy) "Working..." else "Reload",
                 accent = true,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.9f),
             ) {
                 if (!state.customNodesBusy) state.reloadCustomNodePack(null)
             }
             SidebarActionChip(
-                label = "+ New KTS",
-                modifier = Modifier.weight(0.95f),
+                label = "+ KTS",
+                modifier = Modifier.weight(0.75f),
             ) {
                 showCreateBox = !showCreateBox
+                if (showCreateBox) showUrlBox = false
             }
             SidebarActionChip(
-                label = "Install...",
-                modifier = Modifier.weight(0.85f),
+                label = "Git/URL",
+                modifier = Modifier.weight(0.9f),
+            ) {
+                showUrlBox = !showUrlBox
+                if (showUrlBox) showCreateBox = false
+            }
+            SidebarActionChip(
+                label = "File...",
+                modifier = Modifier.weight(0.75f),
             ) {
                 scope.launch {
                     choosePluginFile()?.let { file ->
@@ -209,6 +219,65 @@ fun CustomNodesSidebarPanel(
                         state.createCustomNodeScript(name) {
                             newScriptName = ""
                             showCreateBox = false
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Inline Install from Git Repo or Direct .jar / .quirky.kts URL ----
+        if (showUrlBox) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF1D2430))
+                    .border(1.dp, LiteGraphTheme.AccentBlue.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                    .padding(8.dp),
+            ) {
+                Text(
+                    "Install from Git Repo or .jar / .quirky.kts URL",
+                    color = LiteGraphTheme.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(26.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(LiteGraphTheme.WidgetBg)
+                            .border(1.dp, LiteGraphTheme.WidgetBorder, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 7.dp),
+                    ) {
+                        if (installUrlText.isEmpty()) {
+                            Text("https://github.com/user/quirky-plugin", color = LiteGraphTheme.TextSecondary.copy(alpha = 0.6f), fontSize = 10.5.sp)
+                        }
+                        BasicTextField(
+                            value = installUrlText,
+                            onValueChange = { installUrlText = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = LiteGraphTheme.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                            cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { state.isTextInputFocused = it.isFocused },
+                        )
+                    }
+                    SidebarActionChip(if (state.customNodesBusy) "..." else "Install", accent = true) {
+                        val url = installUrlText.trim()
+                        if (url.isNotEmpty() && !state.customNodesBusy) {
+                            state.installCustomNodeUrl(url) {
+                                installUrlText = ""
+                                showUrlBox = false
+                            }
                         }
                     }
                 }

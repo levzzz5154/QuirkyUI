@@ -1259,8 +1259,6 @@ class Nodes10UiRenderTest {
             assertEquals(listOf(ksReloaded.id), state.selectedNodeIds.toList())
 
             // Verify newly ported high-demand nodes exist in /object_info
-            assertTrue("SigmasPreview" in state.schemas, "SigmasPreview (RES4LYF) must be registered")
-            assertTrue("Sigmas Rescale" in state.schemas, "Sigmas Rescale (RES4LYF) must be registered")
             assertTrue("DetailDaemonGraphSigmasNode" in state.schemas, "DetailDaemonGraphSigmasNode must be registered")
             assertTrue("ComfySwitchInverseNode" in state.schemas, "ComfySwitchInverseNode must be registered")
             assertTrue("PrimitiveStringMultiline" in state.schemas, "PrimitiveStringMultiline must be registered")

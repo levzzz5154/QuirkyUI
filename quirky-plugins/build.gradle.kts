@@ -28,7 +28,6 @@ dependencies {
 // Each legitimate ported pack is packaged into its own standalone QuirkyPlugin JAR in custom_nodes/
 val pluginPacks: Map<String, Pair<String, String>> = linkedMapOf(
     "microraptor" to ("ai/quirkyui/plugins/microraptor/**" to "ai.quirkyui.plugins.microraptor.MicroraptorPlugin"),
-    "res4lyf" to ("ai/quirkyui/plugins/res4lyf/**" to "ai.quirkyui.plugins.res4lyf.Res4LyfPlugin"),
     "detail-daemon" to ("ai/quirkyui/plugins/detaildaemon/**" to "ai.quirkyui.plugins.detaildaemon.DetailDaemonPlugin"),
     "fdg-guidance" to ("ai/quirkyui/plugins/fdg/**" to "ai.quirkyui.plugins.fdg.FdgGuidancePlugin"),
     "blur-guidance" to ("ai/quirkyui/plugins/blurguidance/**" to "ai.quirkyui.plugins.blurguidance.BlurGuidancePlugin"),
