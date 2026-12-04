@@ -1,0 +1,17 @@
+.gradle/
+.kotlin/
+build/
+**/build/
+native/build/
+.idea/
+*.iml
+output/
+temp/
+user/
+custom_nodes/*.jar
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.log
+.DS_Store

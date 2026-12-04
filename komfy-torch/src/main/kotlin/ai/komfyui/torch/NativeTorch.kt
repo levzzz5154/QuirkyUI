@@ -1,0 +1,333 @@
+package ai.komfyui.torch
+
+import org.slf4j.LoggerFactory
+import java.io.File
+
+object NativeLibraryLoader {
+    private val logger = LoggerFactory.getLogger(NativeLibraryLoader::class.java)
+
+    @Volatile
+    private var loaded = false
+
+    @Synchronized
+    fun ensureLoaded() {
+        if (loaded) return
+
+        val torchLibDir = findTorchLibDir()
+        if (torchLibDir != null) {
+            // Preload CUDA/LibTorch shared libraries in dependency order if present
+            listOf(
+                "libtorch_global_deps.so",
+                "libc10.so",
+                "libc10_cuda.so",
+                "libtorch_cpu.so",
+                "libtorch_cuda.so",
+                "libtorch.so",
+            ).forEach { name ->
+                val f = File(torchLibDir, name)
+                if (f.isFile) {
+                    try {
+                        System.load(f.absolutePath)
+                    } catch (e: UnsatisfiedLinkError) {
+                        logger.debug("Preload note for {}: {}", name, e.message)
+                    }
+                }
+            }
+        }
+
+        val nativeLib = findNativeLib()
+        if (nativeLib != null) {
+            logger.info("Loading KomfyUI native bridge: {}", nativeLib.absolutePath)
+            System.load(nativeLib.absolutePath)
+        } else {
+            System.loadLibrary("komfy_native")
+        }
+        loaded = true
+    }
+
+    fun findTorchLibDir(): File? {
+        val candidates = listOfNotNull(
+            System.getProperty("komfy.torch.lib"),
+            System.getenv("KOMFY_TORCH_LIB"),
+            "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib",
+            "${System.getProperty("user.home")}/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib",
+        )
+        return candidates.map(::File).firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }
+    }
+
+    fun findAimdoLib(): File? {
+        val candidates = listOfNotNull(
+            System.getProperty("komfy.aimdo.dir"),
+            System.getenv("KOMFY_AIMDO_DIR"),
+            "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo",
+            "${System.getProperty("user.home")}/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo",
+        )
+        for (dir in candidates.map(::File)) {
+            val so = File(dir, "aimdo.so")
+            if (so.isFile) return so
+        }
+        return null
+    }
+
+    private fun findNativeLib(): File? {
+        val candidates = listOfNotNull(
+            System.getProperty("komfy.native.dir")?.let { File(it, "libkomfy_native.so") },
+            System.getenv("KOMFY_NATIVE_DIR")?.let { File(it, "libkomfy_native.so") },
+            File("native/build/libkomfy_native.so"),
+            File("../native/build/libkomfy_native.so"),
+        )
+        return candidates.firstOrNull { it.isFile }
+    }
+}
+
+object NativeTorch {
+    init {
+        NativeLibraryLoader.ensureLoaded()
+    }
+
+    @JvmStatic external fun cudaIsAvailable(): Boolean
+    @JvmStatic external fun cudaDeviceCount(): Int
+    @JvmStatic external fun cudaDeviceName(deviceIdx: Int): String
+    @JvmStatic external fun cudaMemoryInfo(deviceIdx: Int): LongArray
+    @JvmStatic external fun cudaEmptyCache()
+    @JvmStatic external fun cudaSynchronize(deviceIdx: Int)
+    @JvmStatic external fun setNumThreads(threads: Int)
+    @JvmStatic external fun trimCpuMemory()
+
+    @JvmStatic external fun deleteTensor(handle: Long)
+
+    @JvmStatic external fun zeros(shape: LongArray, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun ones(shape: LongArray, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun full(shape: LongArray, fillVal: Double, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun arange(start: Double, end: Double, step: Double, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun linspace(start: Double, end: Double, steps: Long, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun randn(shape: LongArray, seed: Long, hasSeed: Boolean, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun fromFloatArray(data: FloatArray, shape: LongArray): Long
+    @JvmStatic external fun fromIntArray(data: IntArray, shape: LongArray): Long
+    @JvmStatic external fun fromLongArray(data: LongArray, shape: LongArray): Long
+
+    @JvmStatic external fun mmapOpen(path: String): Long
+    @JvmStatic external fun mmapRetain(mmapHandle: Long): Long
+    @JvmStatic external fun mmapClose(mmapHandle: Long)
+    @JvmStatic external fun tensorFromMmapSlice(
+        mmapHandle: Long,
+        byteOffset: Long,
+        byteLength: Long,
+        shape: LongArray,
+        dtype: Int,
+        targetDtype: Int,
+        targetDevType: Int,
+        targetDevIdx: Int,
+        copyZeroCopyCpu: Boolean,
+    ): Long
+
+    @JvmStatic external fun shape(handle: Long): LongArray
+    @JvmStatic external fun dtype(handle: Long): Int
+    @JvmStatic external fun deviceType(handle: Long): Int
+    @JvmStatic external fun deviceIndex(handle: Long): Int
+    @JvmStatic external fun numel(handle: Long): Long
+    @JvmStatic external fun nbytes(handle: Long): Long
+    @JvmStatic external fun toFloatArray(handle: Long): FloatArray
+    @JvmStatic external fun toByteArray(handle: Long): ByteArray
+    @JvmStatic external fun toLongArray(handle: Long): LongArray
+    @JvmStatic external fun itemDouble(handle: Long): Double
+    @JvmStatic external fun itemLong(handle: Long): Long
+
+    @JvmStatic external fun to(handle: Long, dtype: Int, devType: Int, devIdx: Int): Long
+    @JvmStatic external fun clone(handle: Long): Long
+    @JvmStatic external fun contiguous(handle: Long): Long
+
+    @JvmStatic external fun reshape(handle: Long, shape: LongArray): Long
+    @JvmStatic external fun permute(handle: Long, dims: LongArray): Long
+    @JvmStatic external fun transpose(handle: Long, dim0: Long, dim1: Long): Long
+    @JvmStatic external fun unsqueeze(handle: Long, dim: Long): Long
+    @JvmStatic external fun squeeze(handle: Long, dim: Long): Long
+    @JvmStatic external fun expand(handle: Long, shape: LongArray): Long
+    @JvmStatic external fun repeat(handle: Long, repeats: LongArray): Long
+    @JvmStatic external fun repeatInterleave(handle: Long, repeats: Long, dim: Long): Long
+    @JvmStatic external fun slice(handle: Long, dim: Long, start: Long, end: Long, step: Long): Long
+    @JvmStatic external fun select(handle: Long, dim: Long, index: Long): Long
+    @JvmStatic external fun indexSelect(handle: Long, dim: Long, indexHandle: Long): Long
+    @JvmStatic external fun cat(handles: LongArray, dim: Long): Long
+    @JvmStatic external fun stack(handles: LongArray, dim: Long): Long
+    @JvmStatic external fun chunk(handle: Long, chunks: Long, dim: Long): LongArray
+    @JvmStatic external fun pad(handle: Long, pads: LongArray, mode: String, value: Double): Long
+
+    @JvmStatic external fun add(a: Long, b: Long, alpha: Double): Long
+    @JvmStatic external fun sub(a: Long, b: Long, alpha: Double): Long
+    @JvmStatic external fun mul(a: Long, b: Long): Long
+    @JvmStatic external fun div(a: Long, b: Long): Long
+    @JvmStatic external fun addcmul(self: Long, t1: Long, t2: Long, value: Double): Long
+    @JvmStatic external fun addcmulInplace(self: Long, t1: Long, t2: Long, value: Double)
+    @JvmStatic external fun siluInplace(self: Long)
+    @JvmStatic external fun addScalar(a: Long, s: Double): Long
+    @JvmStatic external fun mulScalar(a: Long, s: Double): Long
+    @JvmStatic external fun powScalar(a: Long, exp: Double): Long
+    @JvmStatic external fun unaryOp(a: Long, op: Int): Long
+    @JvmStatic external fun clamp(a: Long, minVal: Double, hasMin: Boolean, maxVal: Double, hasMax: Boolean): Long
+    @JvmStatic external fun softmax(a: Long, dim: Long): Long
+    @JvmStatic external fun mean(a: Long, dims: LongArray, keepDim: Boolean): Long
+    @JvmStatic external fun sum(a: Long, dims: LongArray, keepDim: Boolean): Long
+    @JvmStatic external fun argmax(a: Long, dim: Long, keepDim: Boolean): Long
+    @JvmStatic external fun where(cond: Long, x: Long, y: Long): Long
+    @JvmStatic external fun tril(a: Long, diagonal: Long): Long
+    @JvmStatic external fun triu(a: Long, diagonal: Long): Long
+
+    @JvmStatic external fun matmul(a: Long, b: Long): Long
+    @JvmStatic external fun outer(a: Long, b: Long): Long
+    @JvmStatic external fun linear(input: Long, weight: Long, bias: Long): Long
+    @JvmStatic external fun conv2d(
+        input: Long, weight: Long, bias: Long,
+        strideH: Long, strideW: Long,
+        padH: Long, padW: Long,
+        dilH: Long, dilW: Long,
+        groups: Long,
+    ): Long
+    @JvmStatic external fun convTranspose2d(
+        input: Long, weight: Long, bias: Long,
+        strideH: Long, strideW: Long,
+        padH: Long, padW: Long,
+        outPadH: Long, outPadW: Long,
+        dilH: Long, dilW: Long,
+        groups: Long,
+    ): Long
+    @JvmStatic external fun maxPool2d(
+        input: Long, kH: Long, kW: Long, sH: Long, sW: Long, pH: Long, pW: Long,
+    ): Long
+    @JvmStatic external fun fftLowPass2d(input: Long, cutoff: Double): Long
+    @JvmStatic external fun conv3d(
+        input: Long, weight: Long, bias: Long,
+        sT: Long, sH: Long, sW: Long,
+        pT: Long, pH: Long, pW: Long,
+        dT: Long, dH: Long, dW: Long,
+        groups: Long,
+    ): Long
+    @JvmStatic external fun groupNorm(input: Long, numGroups: Long, weight: Long, bias: Long, eps: Double): Long
+    @JvmStatic external fun layerNorm(input: Long, normalizedShape: LongArray, weight: Long, bias: Long, eps: Double): Long
+    @JvmStatic external fun rmsNorm(input: Long, weight: Long, eps: Double): Long
+    @JvmStatic external fun l2Normalize(input: Long, dim: Long, eps: Double): Long
+    @JvmStatic external fun embedding(weight: Long, indices: Long): Long
+    @JvmStatic external fun scaledDotProductAttention(
+        q: Long, k: Long, v: Long, mask: Long, isCausal: Boolean, scale: Double, hasScale: Boolean,
+    ): Long
+    @JvmStatic external fun int8AttentionAvailable(): Boolean
+    @JvmStatic external fun int8Sdpa(
+        q: Long, k: Long, v: Long, mask: Long, isCausal: Boolean, scale: Double, hasScale: Boolean,
+    ): Long
+    @JvmStatic external fun interpolate2d(input: Long, outH: Long, outW: Long, mode: String, alignCorners: Boolean): Long
+    @JvmStatic external fun avgPool2d(input: Long, kH: Long, kW: Long, sH: Long, sW: Long): Long
+    @JvmStatic external fun applyRopeSplitHalf(x: Long, freqsCis: Long): Long
+    @JvmStatic external fun rmsRopeSplitHalfQK(
+        q: Long,
+        k: Long,
+        qWeight: Long,
+        kWeight: Long,
+        freqsCis: Long,
+        eps: Double,
+    ): LongArray
+    @JvmStatic external fun adaLayerNorm(
+        x: Long,
+        scale: Long,
+        shift: Long,
+        eps: Double,
+    ): Long
+    @JvmStatic external fun adaRmsNorm(
+        x: Long,
+        weight: Long,
+        scale: Long,
+        shift: Long,
+        eps: Double,
+    ): Long
+
+    @JvmStatic external fun int8Linear(
+        input: Long,
+        qWeight: Long,
+        weightScale: Long,
+        bias: Long,
+        convrot: Boolean,
+        convrotGroupSize: Long,
+        outDtype: Int,
+    ): Long
+
+    @JvmStatic external fun int8LinearAct(
+        input: Long,
+        qWeight: Long,
+        weightScale: Long,
+        bias: Long,
+        convrot: Boolean,
+        convrotGroupSize: Long,
+        outDtype: Int,
+        inputAct: Int,
+    ): Long
+
+    @JvmStatic external fun int8LinearMulti(
+        input: Long,
+        qWeights: LongArray,
+        weightScales: LongArray,
+        biases: LongArray,
+        convrot: Boolean,
+        convrotGroupSize: Long,
+        outDtype: Int,
+        inputAct: Int,
+    ): LongArray
+
+    @JvmStatic external fun int8Embedding(
+        qWeight: Long,
+        weightScale: Long,
+        indices: Long,
+        convrotGroupSize: Long,
+        outDtype: Int,
+    ): Long
+
+    @JvmStatic external fun conv1d(
+        input: Long,
+        weight: Long,
+        bias: Long,
+        stride: Long,
+        padding: Long,
+        dilation: Long,
+        groups: Long,
+    ): Long
+
+    @JvmStatic external fun softplus(a: Long): Long
+    @JvmStatic external fun situ(hidden: Long, gate: Long): Long
+    @JvmStatic external fun chunkGatedDeltaRule(
+        q: Long,
+        k: Long,
+        v: Long,
+        g: Long,
+        beta: Long,
+        chunkSize: Long,
+    ): Long
+}
+
+object NativeAimdo {
+    init {
+        NativeLibraryLoader.ensureLoaded()
+    }
+
+    @JvmStatic external fun loadLibrary(path: String): Boolean
+    @JvmStatic external fun initDevice(deviceId: Int, extraVramHeadroom: Long, simpleVramHeadroom: Long): Boolean
+    @JvmStatic external fun deinit()
+    @JvmStatic external fun getDevCtx(deviceId: Int): Long
+    @JvmStatic external fun getTotalVramUsage(devCtx: Long): Long
+    @JvmStatic external fun setSimpleVramHeadroom(headroomBytes: Long)
+    @JvmStatic external fun vbarAllocate(devCtx: Long, sizeBytes: Long, deviceId: Int): Long
+    @JvmStatic external fun vbarGetBaseAddr(devCtx: Long, vbarPtr: Long): Long
+    @JvmStatic external fun vbarPrioritize(devCtx: Long, vbarPtr: Long)
+    @JvmStatic external fun vbarDeprioritize(devCtx: Long, vbarPtr: Long)
+    @JvmStatic external fun vbarFault(devCtx: Long, vbarPtr: Long, offset: Long, sizeBytes: Long): Int
+    @JvmStatic external fun vbarUnpin(devCtx: Long, vbarPtr: Long, offset: Long, sizeBytes: Long): Boolean
+    @JvmStatic external fun vbarLoadedSize(devCtx: Long, vbarPtr: Long): Long
+    @JvmStatic external fun vbarFreeMemory(devCtx: Long, vbarPtr: Long, sizeBytes: Long): Long
+    @JvmStatic external fun vbarFree(devCtx: Long, vbarPtr: Long)
+    @JvmStatic external fun vbarsAnalyze(devCtx: Long): Long
+    @JvmStatic external fun vbarStageTensor(
+        devCtx: Long,
+        vbarPtr: Long,
+        baseAddr: Long,
+        offset: Long,
+        deviceId: Int,
+        srcTensorHandle: Long,
+    ): Long
+}

@@ -1,0 +1,294 @@
+package ai.komfyui.models.moss
+
+import ai.komfyui.models.anima.AnimaLoader
+import ai.komfyui.models.anima.AnimaModel
+import ai.komfyui.models.krea2.Krea2Loader
+import ai.komfyui.models.krea2.Krea2Model
+import ai.komfyui.models.krea2.Qwen3VLKrea2TextEncoder
+import ai.komfyui.models.samplers.*
+import ai.komfyui.models.sdxl.SdxlLoader
+import ai.komfyui.models.sdxl.SdxlUnet
+import ai.komfyui.torch.*
+import org.slf4j.LoggerFactory
+import java.io.File
+
+/**
+ * Unified auto-detecting model loaders for Krea 2, MOSS-Image, Anima (BF16 + INT8-ConvRot),
+ * Qwen3-VL-4B, Qwen3.5-9B, Qwen3-0.6B, Flux2 VAE, Wan2.1 VAE, and SDXL VAE!
+ */
+object MossLoader {
+    private val logger = LoggerFactory.getLogger(MossLoader::class.java)
+
+    fun loadDiffusionModelAuto(file: File, weightDtype: String = "default"): DiffusionModel {
+        val (_, entries) = SafetensorsFile.inspectKeys(file)
+        ModelLoaderRegistry.tryLoadDiffusion(file, entries, weightDtype)?.let { return it }
+        return when {
+            Krea2Loader.isKrea2Diffusion(entries) -> Krea2Loader.loadKrea2Model(file)
+            "shared_block_modulation.weight" in entries && "layers.0.proj.ffn_up_gate.weight" in entries -> loadMossImage(file)
+            else -> AnimaLoader.loadDiffusionModel(file, weightDtype)
+        }
+    }
+
+    fun loadMossImage(file: File): MossImageModel {
+        logger.info("Loading MOSS-Image diffusion model: {}", file.name)
+        SafetensorsFile(file).use { st ->
+            val layerIndices = st.keys
+                .filter { it.startsWith("layers.") }
+                .mapNotNull { it.removePrefix("layers.").substringBefore('.').toIntOrNull() }
+            val numLayers = (layerIndices.maxOrNull() ?: 41) + 1
+            val fusedQkv = "layers.0.proj.qkv.weight" in st.keys
+            val dim = st.entries["video_embedder.weight"]?.shape?.getOrNull(0)?.toInt() ?: 3072
+            val latentCh = st.entries["video_embedder.weight"]?.shape?.getOrNull(1)?.toInt() ?: 128
+            val ffnDim = (st.entries["layers.0.proj.ffn_down.weight"]?.shape?.getOrNull(1)?.toInt()) ?: 8192
+            val numHeads = dim / 128
+
+            val weights = WeightStore.loadFromSafetensors(
+                st = st,
+                name = file.name,
+                keyFilter = { it != "rope.bands" },
+                floatTargetDtype = DType.BFLOAT16,
+            )
+
+            logger.info(
+                "Detected MOSS-Image '{}': layers={}, dim={}, ffn={}, heads={}, fusedQkv={}, quantized={} ({} MB)",
+                file.name, numLayers, dim, ffnDim, numHeads, fusedQkv, weights.isQuantized,
+                weights.estimatedVramBytes / (1024 * 1024),
+            )
+
+            return MossImageModel(
+                weights = weights,
+                dim = dim,
+                ffnDim = ffnDim,
+                numHeads = numHeads,
+                numLayers = numLayers,
+                latentChannels = latentCh,
+                fusedQkv = fusedQkv,
+                modelSampling = ModelSamplingDiscreteFlow(shift = 5.0f, multiplier = 1.0f),
+                computeDtype = DType.BFLOAT16,
+                name = "${file.name} (MOSS-Image${if (weights.isQuantized) " INT8-ConvRot" else ""})",
+            )
+        }
+    }
+
+    fun loadTextEncoderAuto(file: File, clipType: String = "auto"): TextEncoderModel {
+        val (_, entries) = SafetensorsFile.inspectKeys(file)
+        ModelLoaderRegistry.tryLoadTextEncoder(file, entries, clipType)?.let { return it }
+        val isQwen35 = clipType.equals("moss_image", ignoreCase = true) ||
+            entries.keys.any { it.contains("linear_attn.A_log") }
+        return when {
+            isQwen35 -> loadQwen35TextEncoder(file)
+            Krea2Loader.isQwen3VL4B(entries, clipType) -> Krea2Loader.loadQwen3VL4BTextEncoder(file)
+            else -> AnimaLoader.loadQwen3TextEncoder(file)
+        }
+    }
+
+    fun loadQwen35TextEncoder(file: File): Qwen35MossTextEncoder {
+        logger.info("Loading Qwen3.5-9B text encoder: {}", file.name)
+        SafetensorsFile(file).use { st ->
+            // Skip vision encoder, lm_head, and MTP speculative layers to save ~2 GB RAM
+            val weights = WeightStore.loadFromSafetensors(
+                st = st,
+                name = file.name,
+                keyFilter = { k ->
+                    !k.startsWith("model.visual.") && !k.startsWith("mtp.") && !k.startsWith("lm_head.")
+                },
+                keyRename = { k ->
+                    when {
+                        k.startsWith("model.language_model.") -> "model." + k.removePrefix("model.language_model.")
+                        k.startsWith("model.") -> k
+                        else -> "model.$k"
+                    }
+                },
+                floatTargetDtype = DType.BFLOAT16,
+            )
+            val layerIndices = weights.keys
+                .filter { it.startsWith("model.layers.") }
+                .mapNotNull { it.removePrefix("model.layers.").substringBefore('.').toIntOrNull() }
+            val numLayers = (layerIndices.maxOrNull() ?: 31) + 1
+            val hiddenSize = weights.opt("model.norm.weight")?.size(0)?.toInt() ?: 4096
+
+            logger.info(
+                "Loaded Qwen3.5 text encoder '{}': layers={}, hidden={}, quantized={} ({} MB)",
+                file.name, numLayers, hiddenSize, weights.isQuantized,
+                weights.estimatedVramBytes / (1024 * 1024),
+            )
+            return Qwen35MossTextEncoder(
+                weights = weights,
+                numLayers = numLayers,
+                hiddenSize = hiddenSize,
+                computeDtype = DType.BFLOAT16,
+                name = "${file.name} (Qwen3.5-9B${if (weights.isQuantized) " INT8" else ""})",
+            )
+        }
+    }
+
+    fun loadVaeAuto(file: File): VaeModel {
+        val (_, entries) = SafetensorsFile.inspectKeys(file)
+        ModelLoaderRegistry.tryLoadVae(file, entries)?.let { return it }
+        return when {
+            "bn.running_mean" in entries -> {
+                logger.info("Loading Flux 2 VAE: {}", file.name)
+                SafetensorsFile(file).use { st ->
+                    val weights = WeightStore.loadFromSafetensors(st, file.name, floatTargetDtype = DType.BFLOAT16)
+                    Flux2Vae(weights, DType.BFLOAT16, file.name)
+                }
+            }
+            "decoder.middle.0.residual.0.gamma" in entries -> AnimaLoader.loadVaeAuto(file)
+            else -> SdxlLoader.loadStandaloneVae(file)
+        }
+    }
+
+    /**
+     * Unified LoRA loader supporting SDXL (merged delta) AND DiT/LLM models (Krea 2, MOSS-Image, Anima, Qwen3-VL-4B)
+     * via zero-dequant runtime low-rank [LoraAdapter]s!
+     */
+    fun applyLoraAuto(
+        model: DiffusionModel?,
+        clip: TextEncoderModel?,
+        loraFile: File,
+        strengthModel: Float,
+        strengthClip: Float,
+    ): Pair<DiffusionModel?, TextEncoderModel?> {
+        ModelLoaderRegistry.tryApplyLora(model, clip, loraFile, strengthModel, strengthClip)?.let { return it }
+
+        val baseModel = model?.unwrapBaseModel()
+        if (baseModel is SdxlUnet) {
+            return SdxlLoader.applyLora(baseModel, clip, loraFile, strengthModel, strengthClip)
+        }
+
+        val modelStore: WeightStore? = when (baseModel) {
+            is Krea2Model -> baseModel.weights
+            is MossImageModel -> baseModel.weights
+            is AnimaModel -> baseModel.weights
+            else -> model?.weightStore
+        }
+        val clipStore: WeightStore? = when (clip) {
+            is Qwen3VLKrea2TextEncoder -> clip.weights
+            is Qwen35MossTextEncoder -> clip.weights
+            else -> clip?.weightStore
+        }
+
+        val modelAdapters = LinkedHashMap<String, MutableList<LoraAdapter>>()
+        val clipAdapters = LinkedHashMap<String, MutableList<LoraAdapter>>()
+
+        fun lookupPrefix(store: WeightStore, rawLayer: String): String? {
+            val candidates = listOf(
+                rawLayer,
+                rawLayer.removePrefix("diffusion_model."),
+                rawLayer.removePrefix("model.diffusion_model."),
+                rawLayer.removePrefix("base_model.model."),
+                rawLayer.removePrefix("transformer."),
+                "model." + rawLayer.removePrefix("model.language_model.").removePrefix("language_model.").removePrefix("model."),
+            )
+            for (c in candidates) {
+                if (store.contains("$c.weight")) return c
+            }
+            // Kohya underscore-flattened fallback
+            val normalized = rawLayer.removePrefix("lora_unet_").removePrefix("lora_te_").replace('.', '_')
+            return store.keys.firstOrNull {
+                it.endsWith(".weight") && it.removeSuffix(".weight").replace('.', '_') == normalized
+            }?.removeSuffix(".weight")
+        }
+
+        SafetensorsFile(loraFile).use { st ->
+            val pairs = mutableListOf<Triple<String, String, String>>() // (layerBase, downKey, upKey)
+            for (k in st.keys) {
+                when {
+                    k.endsWith(".lora_A.weight") -> {
+                        val base = k.removeSuffix(".lora_A.weight")
+                        val up = "$base.lora_B.weight"
+                        if (up in st.keys) pairs.add(Triple(base, k, up))
+                    }
+                    k.endsWith(".lora_down.weight") -> {
+                        val base = k.removeSuffix(".lora_down.weight")
+                        val up = "$base.lora_up.weight"
+                        if (up in st.keys) pairs.add(Triple(base, k, up))
+                    }
+                }
+            }
+
+            var appliedModel = 0
+            var appliedClip = 0
+            for ((base, downKey, upKey) in pairs) {
+                val targetModel = if (modelStore != null && strengthModel != 0f) lookupPrefix(modelStore, base) else null
+                val targetClip = if (targetModel == null && clipStore != null && strengthClip != 0f) lookupPrefix(clipStore, base) else null
+                if (targetModel == null && targetClip == null) continue
+
+                val alphaKey = "$base.alpha"
+                val down = st.loadTensor(downKey, device = Device.CPU, dtype = DType.BFLOAT16, autoTrack = false)
+                val up = st.loadTensor(upKey, device = Device.CPU, dtype = DType.BFLOAT16, autoTrack = false)
+                if (down.ndim != 2 || up.ndim != 2) {
+                    down.close(); up.close()
+                    continue
+                }
+                val rank = down.size(0).toDouble()
+                val alpha = if (alphaKey in st.keys) {
+                    st.loadTensor(alphaKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false).use { it.itemDouble() }
+                } else rank
+                val strength = if (targetModel != null) strengthModel else strengthClip
+                val scale = ((alpha / rank) * strength).toFloat()
+                val adapter = LoraAdapter(down = down, up = up, scale = scale)
+
+                if (targetModel != null) {
+                    modelAdapters.getOrPut(targetModel) { mutableListOf() }.add(adapter)
+                    appliedModel++
+                } else if (targetClip != null) {
+                    clipAdapters.getOrPut(targetClip) { mutableListOf() }.add(adapter)
+                    appliedClip++
+                }
+            }
+            logger.info("Applied runtime LoRA '{}': {} model layers, {} clip layers", loraFile.name, appliedModel, appliedClip)
+        }
+
+        val outModel: DiffusionModel? = if (modelAdapters.isNotEmpty() && model != null) {
+            val suffix = "+${loraFile.nameWithoutExtension}"
+            model.withWeightStore(modelStore!!.withLoraAdapters(modelAdapters, suffix), suffix) ?: when (baseModel) {
+                is Krea2Model -> Krea2Model(
+                    weights = baseModel.weights.withLoraAdapters(modelAdapters, suffix),
+                    features = baseModel.features, tdim = baseModel.tdim, txtdim = baseModel.txtdim,
+                    heads = baseModel.heads, kvheads = baseModel.kvheads, layers = baseModel.layers,
+                    patch = baseModel.patch, channels = baseModel.channels, theta = baseModel.theta,
+                    txtlayers = baseModel.txtlayers, txtheads = baseModel.txtheads, txtkvheads = baseModel.txtkvheads,
+                    defaultRefMethod = baseModel.defaultRefMethod, modelSampling = model.modelSampling,
+                    computeDtype = baseModel.computeDtype, name = "${model.name}$suffix",
+                )
+                is MossImageModel -> MossImageModel(
+                    weights = baseModel.weights.withLoraAdapters(modelAdapters, suffix),
+                    dim = baseModel.dim, ffnDim = baseModel.ffnDim, numHeads = baseModel.numHeads,
+                    numLayers = baseModel.numLayers, latentChannels = baseModel.latentChannels,
+                    fusedQkv = baseModel.fusedQkv, modelSampling = model.modelSampling,
+                    computeDtype = baseModel.computeDtype, name = "${model.name}$suffix",
+                )
+                is AnimaModel -> AnimaModel(
+                    weights = baseModel.weights.withLoraAdapters(modelAdapters, suffix),
+                    modelSampling = model.modelSampling, computeDtype = baseModel.computeDtype,
+                    name = "${model.name}$suffix",
+                )
+                else -> model
+            }
+        } else model
+
+        val outClip: TextEncoderModel? = if (clipAdapters.isNotEmpty() && clip != null) {
+            val suffix = "+${loraFile.nameWithoutExtension}"
+            clip.withWeightStore(clipStore!!.withLoraAdapters(clipAdapters, suffix), suffix) ?: when (clip) {
+                is Qwen3VLKrea2TextEncoder -> Qwen3VLKrea2TextEncoder(
+                    weights = clip.weights.withLoraAdapters(clipAdapters, suffix),
+                    tokenizer = clip.tokenizer, numLayers = clip.numLayers, hiddenSize = clip.hiddenSize,
+                    numHeads = clip.numHeads, numKvHeads = clip.numKvHeads, headDim = clip.headDim,
+                    computeDtype = clip.computeDtype, name = "${clip.name}$suffix",
+                )
+                is Qwen35MossTextEncoder -> Qwen35MossTextEncoder(
+                    weights = clip.weights.withLoraAdapters(clipAdapters, suffix),
+                    tokenizer = clip.tokenizer, numLayers = clip.numLayers, hiddenSize = clip.hiddenSize,
+                    numHeads = clip.numHeads, numKvHeads = clip.numKvHeads, headDim = clip.headDim,
+                    rotaryDim = clip.rotaryDim, linearNumKeyHeads = clip.linearNumKeyHeads,
+                    linearNumValueHeads = clip.linearNumValueHeads, linearHeadDim = clip.linearHeadDim,
+                    computeDtype = clip.computeDtype, name = "${clip.name}$suffix",
+                )
+                else -> clip
+            }
+        } else clip
+
+        return outModel to outClip
+    }
+}

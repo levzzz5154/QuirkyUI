@@ -1,0 +1,2315 @@
+#include <jni.h>
+#include <ATen/ATen.h>
+#include <ATen/CPUGeneratorImpl.h>
+#include <ATen/Parallel.h>
+#include <ATen/ops/rms_norm.h>
+#include <c10/core/GradMode.h>
+
+#ifdef KOMFY_HAS_CUDA
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <cuda_runtime_api.h>
+#endif
+
+#ifdef KOMFY_HAS_CUDA_KERNELS
+#include "komfy_int8_cuda.h"
+#endif
+
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+inline void throwJava(JNIEnv* env, const char* msg) {
+    if (env->ExceptionCheck()) return;
+    jclass exClass = env->FindClass("ai/komfyui/torch/TorchException");
+    if (!exClass) {
+        exClass = env->FindClass("java/lang/RuntimeException");
+    }
+    if (exClass) {
+        env->ThrowNew(exClass, msg ? msg : "Unknown native LibTorch error");
+    }
+}
+
+#define KOMFY_TRY try { c10::NoGradGuard _komfy_no_grad;
+#define KOMFY_CATCH(ret) } catch (const std::exception& e) { throwJava(env, e.what()); return ret; } catch (...) { throwJava(env, "Unknown C++ exception in LibTorch"); return ret; }
+#define KOMFY_CATCH_VOID } catch (const std::exception& e) { throwJava(env, e.what()); } catch (...) { throwJava(env, "Unknown C++ exception in LibTorch"); }
+
+inline jlong boxTensor(at::Tensor t) {
+    return reinterpret_cast<jlong>(new at::Tensor(std::move(t)));
+}
+
+inline at::Tensor& unboxTensor(jlong handle) {
+    if (handle == 0) {
+        throw std::runtime_error("Attempted to use a closed or null Tensor handle");
+    }
+    return *reinterpret_cast<at::Tensor*>(handle);
+}
+
+// DType codes matching Kotlin DType enum ordinals:
+// 0=FLOAT32, 1=FLOAT16, 2=BFLOAT16, 3=FLOAT64, 4=INT8, 5=UINT8, 6=INT16, 7=INT32, 8=INT64, 9=BOOL, 10=FLOAT8_E4M3FN, 11=FLOAT8_E5M2
+inline c10::ScalarType toScalarType(jint code) {
+    switch (code) {
+        case 0: return at::kFloat;
+        case 1: return at::kHalf;
+        case 2: return at::kBFloat16;
+        case 3: return at::kDouble;
+        case 4: return at::kChar;
+        case 5: return at::kByte;
+        case 6: return at::kShort;
+        case 7: return at::kInt;
+        case 8: return at::kLong;
+        case 9: return at::kBool;
+        case 10: return at::kFloat8_e4m3fn;
+        case 11: return at::kFloat8_e5m2;
+        default: throw std::runtime_error("Unsupported DType code: " + std::to_string(code));
+    }
+}
+
+inline jint fromScalarType(c10::ScalarType st) {
+    switch (st) {
+        case at::kFloat: return 0;
+        case at::kHalf: return 1;
+        case at::kBFloat16: return 2;
+        case at::kDouble: return 3;
+        case at::kChar: return 4;
+        case at::kByte: return 5;
+        case at::kShort: return 6;
+        case at::kInt: return 7;
+        case at::kLong: return 8;
+        case at::kBool: return 9;
+        case at::kFloat8_e4m3fn: return 10;
+        case at::kFloat8_e5m2: return 11;
+        default: return 0;
+    }
+}
+
+// Device type codes: 0=CPU, 1=CUDA
+inline c10::Device toDevice(jint devType, jint devIdx) {
+    if (devType == 1) {
+        return c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(devIdx));
+    }
+    return c10::Device(c10::DeviceType::CPU);
+}
+
+inline std::vector<int64_t> toLongVec(JNIEnv* env, jlongArray arr) {
+    if (!arr) return {};
+    jsize len = env->GetArrayLength(arr);
+    std::vector<int64_t> out(len);
+    if (len > 0) {
+        env->GetLongArrayRegion(arr, 0, len, reinterpret_cast<jlong*>(out.data()));
+    }
+    return out;
+}
+
+inline std::string toStdString(JNIEnv* env, jstring s) {
+    if (!s) return {};
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    std::string out(chars ? chars : "");
+    if (chars) env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+// Keep mmap backing alive as long as any zero-copy CPU tensor references it
+struct MmapRegion {
+    void* addr = MAP_FAILED;
+    size_t size = 0;
+    int fd = -1;
+
+    ~MmapRegion() {
+        if (addr != MAP_FAILED && size > 0) {
+            munmap(addr, size);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+
+} // namespace
+
+extern "C" {
+
+// ===================== Runtime & CUDA =====================
+
+JNIEXPORT jboolean JNICALL Java_ai_komfyui_torch_NativeTorch_cudaIsAvailable(JNIEnv* env, jclass) {
+    KOMFY_TRY
+    return at::hasCUDA() && at::cuda::is_available() ? JNI_TRUE : JNI_FALSE;
+    KOMFY_CATCH(JNI_FALSE)
+}
+
+JNIEXPORT jint JNICALL Java_ai_komfyui_torch_NativeTorch_cudaDeviceCount(JNIEnv* env, jclass) {
+    KOMFY_TRY
+#ifdef KOMFY_HAS_CUDA
+    return static_cast<jint>(c10::cuda::device_count());
+#else
+    return 0;
+#endif
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jstring JNICALL Java_ai_komfyui_torch_NativeTorch_cudaDeviceName(JNIEnv* env, jclass, jint deviceIdx) {
+    KOMFY_TRY
+#ifdef KOMFY_HAS_CUDA
+    cudaDeviceProp prop{};
+    cudaError_t err = cudaGetDeviceProperties(&prop, deviceIdx);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(err));
+    }
+    return env->NewStringUTF(prop.name);
+#else
+    return env->NewStringUTF("CPU");
+#endif
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_cudaMemoryInfo(JNIEnv* env, jclass, jint deviceIdx) {
+    KOMFY_TRY
+    jlong info[4] = {0, 0, 0, 0}; // free, total, torch_allocated, torch_reserved
+#ifdef KOMFY_HAS_CUDA
+    int prevDev = 0;
+    cudaGetDevice(&prevDev);
+    cudaSetDevice(deviceIdx);
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess) {
+        info[0] = static_cast<jlong>(freeMem);
+        info[1] = static_cast<jlong>(totalMem);
+    }
+    try {
+        auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(deviceIdx);
+        info[2] = static_cast<jlong>(stats.allocated_bytes[0].current);
+        info[3] = static_cast<jlong>(stats.reserved_bytes[0].current);
+    } catch (...) {
+        // Allocator not yet lazily initialized; allocated/reserved remain 0
+    }
+    cudaSetDevice(prevDev);
+#endif
+    jlongArray out = env->NewLongArray(4);
+    env->SetLongArrayRegion(out, 0, 4, info);
+    return out;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_cudaEmptyCache(JNIEnv* env, jclass) {
+    KOMFY_TRY
+#ifdef KOMFY_HAS_CUDA
+    if (at::cuda::is_available()) {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+#endif
+    KOMFY_CATCH_VOID
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_cudaSynchronize(JNIEnv* env, jclass, jint deviceIdx) {
+    KOMFY_TRY
+#ifdef KOMFY_HAS_CUDA
+    if (at::cuda::is_available()) {
+        int prevDev = 0;
+        cudaGetDevice(&prevDev);
+        cudaSetDevice(deviceIdx);
+        cudaDeviceSynchronize();
+        cudaSetDevice(prevDev);
+    }
+#endif
+    KOMFY_CATCH_VOID
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_setNumThreads(JNIEnv* env, jclass, jint threads) {
+    KOMFY_TRY
+    at::set_num_threads(threads);
+    KOMFY_CATCH_VOID
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_trimCpuMemory(JNIEnv*, jclass) {
+#if defined(__linux__) && defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+// ===================== Lifecycle =====================
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_deleteTensor(JNIEnv*, jclass, jlong handle) {
+    if (handle != 0) {
+        delete reinterpret_cast<at::Tensor*>(handle);
+    }
+}
+
+// ===================== Creation =====================
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_zeros(
+    JNIEnv* env, jclass, jlongArray shapeArr, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(toDevice(devType, devIdx));
+    return boxTensor(at::zeros(shape, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_ones(
+    JNIEnv* env, jclass, jlongArray shapeArr, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(toDevice(devType, devIdx));
+    return boxTensor(at::ones(shape, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_full(
+    JNIEnv* env, jclass, jlongArray shapeArr, jdouble fillVal, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(toDevice(devType, devIdx));
+    return boxTensor(at::full(shape, fillVal, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_arange(
+    JNIEnv* env, jclass, jdouble start, jdouble end, jdouble step, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(toDevice(devType, devIdx));
+    return boxTensor(at::arange(start, end, step, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_linspace(
+    JNIEnv* env, jclass, jdouble start, jdouble end, jlong steps, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(toDevice(devType, devIdx));
+    return boxTensor(at::linspace(start, end, steps, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_randn(
+    JNIEnv* env, jclass, jlongArray shapeArr, jlong seed, jboolean hasSeed, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    auto dev = toDevice(devType, devIdx);
+    auto opts = at::TensorOptions().dtype(toScalarType(dtypeCode)).device(dev);
+    if (hasSeed == JNI_TRUE) {
+        at::Generator gen;
+        if (dev.is_cuda()) {
+#ifdef KOMFY_HAS_CUDA
+            gen = at::cuda::detail::createCUDAGenerator(dev.index());
+#else
+            gen = at::detail::createCPUGenerator();
+#endif
+        } else {
+            gen = at::detail::createCPUGenerator();
+        }
+        gen.set_current_seed(static_cast<uint64_t>(seed));
+        return boxTensor(at::randn(shape, gen, opts));
+    }
+    return boxTensor(at::randn(shape, opts));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fromFloatArray(
+    JNIEnv* env, jclass, jfloatArray data, jlongArray shapeArr
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    jsize len = env->GetArrayLength(data);
+    at::Tensor t = at::empty(shape, at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
+    if (t.numel() != len) {
+        throw std::runtime_error("Float array length does not match shape numel");
+    }
+    if (len > 0) {
+        env->GetFloatArrayRegion(data, 0, len, t.data_ptr<float>());
+    }
+    return boxTensor(std::move(t));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fromIntArray(
+    JNIEnv* env, jclass, jintArray data, jlongArray shapeArr
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    jsize len = env->GetArrayLength(data);
+    at::Tensor t = at::empty(shape, at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+    if (t.numel() != len) {
+        throw std::runtime_error("Int array length does not match shape numel");
+    }
+    if (len > 0) {
+        env->GetIntArrayRegion(data, 0, len, reinterpret_cast<jint*>(t.data_ptr<int32_t>()));
+    }
+    return boxTensor(std::move(t));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fromLongArray(
+    JNIEnv* env, jclass, jlongArray data, jlongArray shapeArr
+) {
+    KOMFY_TRY
+    auto shape = toLongVec(env, shapeArr);
+    jsize len = env->GetArrayLength(data);
+    at::Tensor t = at::empty(shape, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    if (t.numel() != len) {
+        throw std::runtime_error("Long array length does not match shape numel");
+    }
+    if (len > 0) {
+        env->GetLongArrayRegion(data, 0, len, reinterpret_cast<jlong*>(t.data_ptr<int64_t>()));
+    }
+    return boxTensor(std::move(t));
+    KOMFY_CATCH(0)
+}
+
+// Fast mmap slice loader for safetensors: opens file once or reuses mmap handle!
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_mmapOpen(JNIEnv* env, jclass, jstring pathStr) {
+    KOMFY_TRY
+    std::string path = toStdString(env, pathStr);
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open file for mmap: " + path);
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        throw std::runtime_error("fstat failed for: " + path);
+    }
+    size_t sz = static_cast<size_t>(st.st_size);
+    void* addr = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (addr == MAP_FAILED) {
+        close(fd);
+        throw std::runtime_error("mmap failed for: " + path);
+    }
+    // Let Linux page-fault slices on demand rather than eagerly pulling skipped tensors (e.g. Qwen3.5 vision/MTP) into RAM.
+    auto* holder = new std::shared_ptr<MmapRegion>(std::make_shared<MmapRegion>());
+    (*holder)->addr = addr;
+    (*holder)->size = sz;
+    (*holder)->fd = fd;
+    return reinterpret_cast<jlong>(holder);
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_mmapRetain(JNIEnv* env, jclass, jlong mmapHandle) {
+    KOMFY_TRY
+    if (mmapHandle == 0) return 0;
+    auto& orig = *reinterpret_cast<std::shared_ptr<MmapRegion>*>(mmapHandle);
+    return reinterpret_cast<jlong>(new std::shared_ptr<MmapRegion>(orig));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_mmapClose(JNIEnv*, jclass, jlong mmapHandle) {
+    if (mmapHandle != 0) {
+        delete reinterpret_cast<std::shared_ptr<MmapRegion>*>(mmapHandle);
+    }
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_tensorFromMmapSlice(
+    JNIEnv* env, jclass,
+    jlong mmapHandle, jlong byteOffset, jlong byteLength,
+    jlongArray shapeArr, jint dtypeCode,
+    jint targetDtypeCode, jint targetDevType, jint targetDevIdx, jboolean copyZeroCopyCpu
+) {
+    KOMFY_TRY
+    if (mmapHandle == 0) {
+        throw std::runtime_error("Null mmapHandle");
+    }
+    auto region = *reinterpret_cast<std::shared_ptr<MmapRegion>*>(mmapHandle);
+    if (byteOffset < 0 || byteLength < 0 || static_cast<size_t>(byteOffset + byteLength) > region->size) {
+        throw std::runtime_error("mmap slice out of bounds");
+    }
+    auto shape = toLongVec(env, shapeArr);
+    auto srcDtype = toScalarType(dtypeCode);
+    auto dstDtype = targetDtypeCode >= 0 ? toScalarType(targetDtypeCode) : srcDtype;
+    auto dstDev = toDevice(targetDevType, targetDevIdx);
+
+    void* ptr = static_cast<uint8_t*>(region->addr) + byteOffset;
+    // Keep region alive via deleter capturing shared_ptr
+    auto* regionRef = new std::shared_ptr<MmapRegion>(region);
+    at::Tensor cpuView = at::from_blob(
+        ptr,
+        shape,
+        [regionRef](void*) { delete regionRef; },
+        at::TensorOptions().dtype(srcDtype).device(at::kCPU)
+    );
+
+    if (dstDev.is_cpu() && dstDtype == srcDtype && copyZeroCopyCpu == JNI_FALSE) {
+        return boxTensor(std::move(cpuView));
+    }
+    at::Tensor out = cpuView.to(at::TensorOptions().device(dstDev).dtype(dstDtype), /*non_blocking=*/false, /*copy=*/true);
+    return boxTensor(std::move(out));
+    KOMFY_CATCH(0)
+}
+
+// ===================== Metadata & Data Extraction =====================
+
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_shape(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    const auto& t = unboxTensor(h);
+    auto sizes = t.sizes();
+    jlongArray out = env->NewLongArray(static_cast<jsize>(sizes.size()));
+    if (!sizes.empty()) {
+        std::vector<jlong> buf(sizes.begin(), sizes.end());
+        env->SetLongArrayRegion(out, 0, static_cast<jsize>(buf.size()), buf.data());
+    }
+    return out;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jint JNICALL Java_ai_komfyui_torch_NativeTorch_dtype(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return fromScalarType(unboxTensor(h).scalar_type());
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jint JNICALL Java_ai_komfyui_torch_NativeTorch_deviceType(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return unboxTensor(h).is_cuda() ? 1 : 0;
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jint JNICALL Java_ai_komfyui_torch_NativeTorch_deviceIndex(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    const auto& t = unboxTensor(h);
+    return t.is_cuda() ? static_cast<jint>(t.get_device()) : 0;
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_numel(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return static_cast<jlong>(unboxTensor(h).numel());
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_nbytes(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    const auto& t = unboxTensor(h);
+    return static_cast<jlong>(t.numel() * t.element_size());
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jfloatArray JNICALL Java_ai_komfyui_torch_NativeTorch_toFloatArray(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    at::Tensor cpu = unboxTensor(h).to(at::kCPU, at::kFloat).contiguous();
+    jsize n = static_cast<jsize>(cpu.numel());
+    jfloatArray out = env->NewFloatArray(n);
+    if (n > 0) {
+        env->SetFloatArrayRegion(out, 0, n, cpu.data_ptr<float>());
+    }
+    return out;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jbyteArray JNICALL Java_ai_komfyui_torch_NativeTorch_toByteArray(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    at::Tensor cpu = unboxTensor(h).to(at::kCPU, at::kByte).contiguous();
+    jsize n = static_cast<jsize>(cpu.numel());
+    jbyteArray out = env->NewByteArray(n);
+    if (n > 0) {
+        env->SetByteArrayRegion(out, 0, n, reinterpret_cast<const jbyte*>(cpu.data_ptr<uint8_t>()));
+    }
+    return out;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_toLongArray(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    at::Tensor cpu = unboxTensor(h).to(at::kCPU, at::kLong).contiguous();
+    jsize n = static_cast<jsize>(cpu.numel());
+    jlongArray out = env->NewLongArray(n);
+    if (n > 0) {
+        env->SetLongArrayRegion(out, 0, n, reinterpret_cast<const jlong*>(cpu.data_ptr<int64_t>()));
+    }
+    return out;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jdouble JNICALL Java_ai_komfyui_torch_NativeTorch_itemDouble(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return unboxTensor(h).item<double>();
+    KOMFY_CATCH(0.0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_itemLong(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return static_cast<jlong>(unboxTensor(h).item<int64_t>());
+    KOMFY_CATCH(0)
+}
+
+// ===================== Conversion & Clone =====================
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_to(
+    JNIEnv* env, jclass, jlong h, jint dtypeCode, jint devType, jint devIdx
+) {
+    KOMFY_TRY
+    const auto& t = unboxTensor(h);
+    auto st = dtypeCode >= 0 ? toScalarType(dtypeCode) : t.scalar_type();
+    auto dev = devType >= 0 ? toDevice(devType, devIdx) : t.device();
+    return boxTensor(t.to(at::TensorOptions().dtype(st).device(dev)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_clone(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).clone());
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_contiguous(JNIEnv* env, jclass, jlong h) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).contiguous());
+    KOMFY_CATCH(0)
+}
+
+// ===================== Shape & Indexing =====================
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_reshape(JNIEnv* env, jclass, jlong h, jlongArray shapeArr) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).reshape(toLongVec(env, shapeArr)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_permute(JNIEnv* env, jclass, jlong h, jlongArray dimsArr) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).permute(toLongVec(env, dimsArr)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_transpose(JNIEnv* env, jclass, jlong h, jlong dim0, jlong dim1) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).transpose(dim0, dim1));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_unsqueeze(JNIEnv* env, jclass, jlong h, jlong dim) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).unsqueeze(dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_squeeze(JNIEnv* env, jclass, jlong h, jlong dim) {
+    KOMFY_TRY
+    if (dim == -999) {
+        return boxTensor(unboxTensor(h).squeeze());
+    }
+    return boxTensor(unboxTensor(h).squeeze(dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_expand(JNIEnv* env, jclass, jlong h, jlongArray shapeArr) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).expand(toLongVec(env, shapeArr)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_repeat(JNIEnv* env, jclass, jlong h, jlongArray repeatsArr) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).repeat(toLongVec(env, repeatsArr)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_repeatInterleave(
+    JNIEnv* env, jclass, jlong h, jlong repeats, jlong dim
+) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).repeat_interleave(repeats, dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_slice(
+    JNIEnv* env, jclass, jlong h, jlong dim, jlong start, jlong end, jlong step
+) {
+    KOMFY_TRY
+    std::optional<int64_t> optStart = (start == INT64_MIN) ? std::nullopt : std::optional<int64_t>(start);
+    std::optional<int64_t> optEnd = (end == INT64_MAX) ? std::nullopt : std::optional<int64_t>(end);
+    return boxTensor(unboxTensor(h).slice(dim, optStart, optEnd, step));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_select(JNIEnv* env, jclass, jlong h, jlong dim, jlong index) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).select(dim, index));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_indexSelect(
+    JNIEnv* env, jclass, jlong h, jlong dim, jlong indexHandle
+) {
+    KOMFY_TRY
+    return boxTensor(unboxTensor(h).index_select(dim, unboxTensor(indexHandle)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_cat(JNIEnv* env, jclass, jlongArray handlesArr, jlong dim) {
+    KOMFY_TRY
+    auto handles = toLongVec(env, handlesArr);
+    std::vector<at::Tensor> tensors;
+    tensors.reserve(handles.size());
+    for (auto h : handles) {
+        tensors.push_back(unboxTensor(h));
+    }
+    return boxTensor(at::cat(tensors, dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_stack(JNIEnv* env, jclass, jlongArray handlesArr, jlong dim) {
+    KOMFY_TRY
+    auto handles = toLongVec(env, handlesArr);
+    std::vector<at::Tensor> tensors;
+    tensors.reserve(handles.size());
+    for (auto h : handles) {
+        tensors.push_back(unboxTensor(h));
+    }
+    return boxTensor(at::stack(tensors, dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_chunk(JNIEnv* env, jclass, jlong h, jlong chunks, jlong dim) {
+    KOMFY_TRY
+    auto parts = unboxTensor(h).chunk(chunks, dim);
+    std::vector<jlong> outHandles;
+    outHandles.reserve(parts.size());
+    for (auto& p : parts) {
+        outHandles.push_back(boxTensor(std::move(p)));
+    }
+    jlongArray arr = env->NewLongArray(static_cast<jsize>(outHandles.size()));
+    env->SetLongArrayRegion(arr, 0, static_cast<jsize>(outHandles.size()), outHandles.data());
+    return arr;
+    KOMFY_CATCH(nullptr)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_pad(
+    JNIEnv* env, jclass, jlong h, jlongArray padArr, jstring modeStr, jdouble value
+) {
+    KOMFY_TRY
+    auto pads = toLongVec(env, padArr);
+    std::string mode = toStdString(env, modeStr);
+    if (mode.empty() || mode == "constant") {
+        return boxTensor(at::constant_pad_nd(unboxTensor(h), pads, value));
+    }
+    return boxTensor(at::pad(unboxTensor(h), pads, mode, value));
+    KOMFY_CATCH(0)
+}
+
+// ===================== Elementwise & Math =====================
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_add(JNIEnv* env, jclass, jlong a, jlong b, jdouble alpha) {
+    KOMFY_TRY
+    return boxTensor(at::add(unboxTensor(a), unboxTensor(b), alpha));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_sub(JNIEnv* env, jclass, jlong a, jlong b, jdouble alpha) {
+    KOMFY_TRY
+    return boxTensor(at::sub(unboxTensor(a), unboxTensor(b), alpha));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_mul(JNIEnv* env, jclass, jlong a, jlong b) {
+    KOMFY_TRY
+    return boxTensor(at::mul(unboxTensor(a), unboxTensor(b)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_div(JNIEnv* env, jclass, jlong a, jlong b) {
+    KOMFY_TRY
+    return boxTensor(at::div(unboxTensor(a), unboxTensor(b)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_addcmul(
+    JNIEnv* env, jclass, jlong self, jlong t1, jlong t2, jdouble value
+) {
+    KOMFY_TRY
+    return boxTensor(at::addcmul(unboxTensor(self), unboxTensor(t1), unboxTensor(t2), value));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_addcmulInplace(
+    JNIEnv* env, jclass, jlong self, jlong t1, jlong t2, jdouble value
+) {
+    KOMFY_TRY
+    unboxTensor(self).addcmul_(unboxTensor(t1), unboxTensor(t2), value);
+    KOMFY_CATCH_VOID
+}
+
+JNIEXPORT void JNICALL Java_ai_komfyui_torch_NativeTorch_siluInplace(
+    JNIEnv* env, jclass, jlong self
+) {
+    KOMFY_TRY
+    at::silu_(unboxTensor(self));
+    KOMFY_CATCH_VOID
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_addScalar(JNIEnv* env, jclass, jlong a, jdouble s) {
+    KOMFY_TRY
+    return boxTensor(at::add(unboxTensor(a), s));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_mulScalar(JNIEnv* env, jclass, jlong a, jdouble s) {
+    KOMFY_TRY
+    return boxTensor(at::mul(unboxTensor(a), s));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_powScalar(JNIEnv* env, jclass, jlong a, jdouble exp) {
+    KOMFY_TRY
+    return boxTensor(at::pow(unboxTensor(a), exp));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_unaryOp(JNIEnv* env, jclass, jlong a, jint op) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(a);
+    switch (op) {
+        case 0: return boxTensor(at::neg(x));
+        case 1: return boxTensor(at::abs(x));
+        case 2: return boxTensor(at::sqrt(x));
+        case 3: return boxTensor(at::rsqrt(x));
+        case 4: return boxTensor(at::exp(x));
+        case 5: return boxTensor(at::log(x));
+        case 6: return boxTensor(at::sin(x));
+        case 7: return boxTensor(at::cos(x));
+        case 8: return boxTensor(at::tanh(x));
+        case 9: return boxTensor(at::silu(x));
+        case 10: return boxTensor(at::gelu(x, "none"));
+        case 11: return boxTensor(at::gelu(x, "tanh"));
+        case 12: return boxTensor(at::relu(x));
+        case 13: return boxTensor(at::sigmoid(x));
+        case 14: return boxTensor(at::erf(x));
+        case 15: return boxTensor(at::floor(x));
+        case 16: return boxTensor(at::ceil(x));
+        case 17: return boxTensor(at::round(x));
+        default: throw std::runtime_error("Unknown unaryOp code: " + std::to_string(op));
+    }
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_clamp(
+    JNIEnv* env, jclass, jlong a, jdouble minVal, jboolean hasMin, jdouble maxVal, jboolean hasMax
+) {
+    KOMFY_TRY
+    std::optional<at::Scalar> mn = (hasMin == JNI_TRUE) ? std::optional<at::Scalar>(minVal) : std::nullopt;
+    std::optional<at::Scalar> mx = (hasMax == JNI_TRUE) ? std::optional<at::Scalar>(maxVal) : std::nullopt;
+    return boxTensor(at::clamp(unboxTensor(a), mn, mx));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_softmax(JNIEnv* env, jclass, jlong a, jlong dim) {
+    KOMFY_TRY
+    return boxTensor(at::softmax(unboxTensor(a), dim));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_mean(
+    JNIEnv* env, jclass, jlong a, jlongArray dimsArr, jboolean keepDim
+) {
+    KOMFY_TRY
+    auto dims = toLongVec(env, dimsArr);
+    if (dims.empty()) {
+        return boxTensor(at::mean(unboxTensor(a)));
+    }
+    return boxTensor(at::mean(unboxTensor(a), dims, keepDim == JNI_TRUE));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_sum(
+    JNIEnv* env, jclass, jlong a, jlongArray dimsArr, jboolean keepDim
+) {
+    KOMFY_TRY
+    auto dims = toLongVec(env, dimsArr);
+    if (dims.empty()) {
+        return boxTensor(at::sum(unboxTensor(a)));
+    }
+    return boxTensor(at::sum(unboxTensor(a), dims, keepDim == JNI_TRUE));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_argmax(JNIEnv* env, jclass, jlong a, jlong dim, jboolean keepDim) {
+    KOMFY_TRY
+    return boxTensor(at::argmax(unboxTensor(a), dim, keepDim == JNI_TRUE));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_where(
+    JNIEnv* env, jclass, jlong cond, jlong x, jlong y
+) {
+    KOMFY_TRY
+    return boxTensor(at::where(unboxTensor(cond), unboxTensor(x), unboxTensor(y)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_tril(JNIEnv* env, jclass, jlong a, jlong diagonal) {
+    KOMFY_TRY
+    return boxTensor(at::tril(unboxTensor(a), diagonal));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_triu(JNIEnv* env, jclass, jlong a, jlong diagonal) {
+    KOMFY_TRY
+    return boxTensor(at::triu(unboxTensor(a), diagonal));
+    KOMFY_CATCH(0)
+}
+
+// ===================== Linear Algebra & NN Ops =====================
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_matmul(JNIEnv* env, jclass, jlong a, jlong b) {
+    KOMFY_TRY
+    return boxTensor(at::matmul(unboxTensor(a), unboxTensor(b)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_outer(JNIEnv* env, jclass, jlong a, jlong b) {
+    KOMFY_TRY
+    return boxTensor(at::outer(unboxTensor(a), unboxTensor(b)));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_linear(
+    JNIEnv* env, jclass, jlong input, jlong weight, jlong bias
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    const auto& w = unboxTensor(weight);
+    at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type())
+        ? w : w.to(x.options());
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        at::Tensor bCast = (b.device() == x.device() && b.scalar_type() == x.scalar_type())
+            ? b : b.to(x.options());
+        return boxTensor(at::linear(x, wCast, bCast));
+    }
+    return boxTensor(at::linear(x, wCast));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_conv2d(
+    JNIEnv* env, jclass,
+    jlong input, jlong weight, jlong bias,
+    jlong strideH, jlong strideW,
+    jlong padH, jlong padW,
+    jlong dilH, jlong dilW,
+    jlong groups
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    const auto& w = unboxTensor(weight);
+    at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type())
+        ? w : w.to(x.options());
+    std::optional<at::Tensor> bOpt;
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type())
+            ? b : b.to(x.options());
+    }
+    return boxTensor(at::conv2d(x, wCast, bOpt, {strideH, strideW}, {padH, padW}, {dilH, dilW}, groups));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_conv3d(
+    JNIEnv* env, jclass,
+    jlong input, jlong weight, jlong bias,
+    jlong sT, jlong sH, jlong sW,
+    jlong pT, jlong pH, jlong pW,
+    jlong dT, jlong dH, jlong dW,
+    jlong groups
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    const auto& w = unboxTensor(weight);
+    at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type())
+        ? w : w.to(x.options());
+    std::optional<at::Tensor> bOpt;
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type())
+            ? b : b.to(x.options());
+    }
+    return boxTensor(at::conv3d(x, wCast, bOpt, {sT, sH, sW}, {pT, pH, pW}, {dT, dH, dW}, groups));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_groupNorm(
+    JNIEnv* env, jclass, jlong input, jlong numGroups, jlong weight, jlong bias, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    std::optional<at::Tensor> wOpt;
+    std::optional<at::Tensor> bOpt;
+    if (weight != 0) {
+        const auto& w = unboxTensor(weight);
+        wOpt = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+    }
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type()) ? b : b.to(x.options());
+    }
+    return boxTensor(at::group_norm(x, numGroups, wOpt, bOpt, eps, /*cudnn_enabled=*/true));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_layerNorm(
+    JNIEnv* env, jclass, jlong input, jlongArray normalizedShapeArr, jlong weight, jlong bias, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    auto normShape = toLongVec(env, normalizedShapeArr);
+    std::optional<at::Tensor> wOpt;
+    std::optional<at::Tensor> bOpt;
+    if (weight != 0) {
+        const auto& w = unboxTensor(weight);
+        wOpt = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+    }
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type()) ? b : b.to(x.options());
+    }
+    return boxTensor(at::layer_norm(x, normShape, wOpt, bOpt, eps, /*cudnn_enable=*/true));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_rmsNorm(
+    JNIEnv* env, jclass, jlong input, jlong weight, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    std::vector<int64_t> normShape = {x.size(-1)};
+    std::optional<at::Tensor> wOpt;
+    if (weight != 0) {
+        const auto& w = unboxTensor(weight);
+        wOpt = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+    }
+    return boxTensor(at::rms_norm(x, normShape, wOpt, eps));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_l2Normalize(
+    JNIEnv* env, jclass, jlong input, jlong dim, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    at::Tensor x32 = x.to(at::kFloat);
+    at::Tensor denom = at::linalg_vector_norm(x32, 2.0, std::vector<int64_t>{dim}, true).clamp_min(eps);
+    return boxTensor((x32 / denom).to(x.scalar_type()));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_embedding(
+    JNIEnv* env, jclass, jlong weight, jlong indices
+) {
+    KOMFY_TRY
+    const auto& w = unboxTensor(weight);
+    const auto& idx = unboxTensor(indices);
+    at::Tensor idxDev = (idx.device() == w.device()) ? idx : idx.to(w.device());
+    return boxTensor(at::embedding(w, idxDev));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_scaledDotProductAttention(
+    JNIEnv* env, jclass, jlong qH, jlong kH, jlong vH, jlong maskH, jboolean isCausal, jdouble scale, jboolean hasScale
+) {
+    KOMFY_TRY
+    const auto& q = unboxTensor(qH);
+    const auto& k = unboxTensor(kH);
+    const auto& v = unboxTensor(vH);
+    std::optional<at::Tensor> maskOpt;
+    if (maskH != 0) {
+        const auto& m = unboxTensor(maskH);
+        maskOpt = (m.device() == q.device()) ? m : m.to(q.device());
+    }
+    std::optional<double> scaleOpt = (hasScale == JNI_TRUE) ? std::optional<double>(scale) : std::nullopt;
+    // Enable GQA automatically if num_heads(q) != num_heads(k)
+    bool enableGqa = (q.dim() == 4 && k.dim() == 4 && q.size(1) != k.size(1));
+    return boxTensor(at::scaled_dot_product_attention(
+        q, k, v, maskOpt, /*dropout_p=*/0.0, isCausal == JNI_TRUE, scaleOpt, enableGqa
+    ));
+    KOMFY_CATCH(0)
+}
+
+// ===================== Comfy Kitchen Native INT8 Attention (via dlopen) =====================
+namespace {
+
+#ifdef KOMFY_HAS_CUDA
+using LaunchQuantQkFn = void (*)(
+    const void*, void*, void*,
+    const void*, void*, void*,
+    int, int, int, int, int, int,
+    int, int, int, int,
+    int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t,
+    int, void*, cudaStream_t
+);
+
+using LaunchQuantVFn = void (*)(
+    const void*, void*, void*,
+    int, int, int, int, int,
+    int64_t, int64_t, int64_t,
+    int, cudaStream_t
+);
+
+using LaunchInt8AttnFn = void (*)(
+    const void*, const void*, const void*, void*,
+    const void*, const void*, const void*,
+    const void*, int64_t, int64_t, int64_t, int64_t, int,
+    int, int, int, int, int, int, int,
+    int64_t, int, int64_t,
+    int64_t, int, int64_t,
+    int64_t, int64_t, int,
+    int64_t, int, int64_t,
+    float, int, cudaStream_t, const float*
+);
+
+using LaunchCutlassInt8DeqFn = bool (*)(
+    const void*, const void*, const void*, const void*,
+    const void*, void*,
+    int64_t, int64_t, int64_t,
+    int, cudaStream_t
+);
+
+struct ComfyKitchenInt8AttnApi {
+    bool initialized = false;
+    bool available = false;
+    bool cutlassInt8Available = false;
+    void* handle = nullptr;
+    LaunchQuantQkFn launchQuantQk = nullptr;
+    LaunchQuantVFn launchQuantV = nullptr;
+    LaunchInt8AttnFn launchAttn = nullptr;
+    LaunchCutlassInt8DeqFn launchCutlassInt8 = nullptr;
+    std::mutex mu;
+};
+
+ComfyKitchenInt8AttnApi g_ckInt8Attn;
+
+bool ensureComfyKitchenInt8AttnLoaded() {
+    std::lock_guard<std::mutex> lock(g_ckInt8Attn.mu);
+    if (g_ckInt8Attn.initialized) return g_ckInt8Attn.available;
+    g_ckInt8Attn.initialized = true;
+
+    if (!at::cuda::is_available()) return false;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return false;
+    if (prop.major < 7 || (prop.major == 7 && prop.minor < 5)) return false;
+
+    std::vector<std::string> candidates;
+    if (const char* envLib = std::getenv("KOMFY_KITCHEN_LIB"); envLib && *envLib) {
+        candidates.emplace_back(envLib);
+    }
+    if (const char* envDir = std::getenv("KOMFY_KITCHEN_DIR"); envDir && *envDir) {
+        candidates.emplace_back(std::string(envDir) + "/backends/cuda/_C.abi3.so");
+    }
+    if (const char* torchDir = std::getenv("KOMFY_TORCH_DIR"); torchDir && *torchDir) {
+        candidates.emplace_back(std::string(torchDir) + "/../comfy_kitchen/backends/cuda/_C.abi3.so");
+    }
+    candidates.emplace_back("/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        candidates.emplace_back(std::string(home) + "/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+        candidates.emplace_back(std::string(home) + "/ComfyUI/venv/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+    }
+
+    for (const auto& path : candidates) {
+        if (access(path.c_str(), R_OK) != 0) continue;
+        // _C.abi3.so has a few nanobind data relocations (e.g. PyExc_ValueError) resolved at load time;
+        // if direct dlopen fails, map libpython's symbol table (WITHOUT initializing Python or GIL).
+        void* h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!h) {
+            std::vector<std::string> pyLibs;
+            auto pos = path.find("/lib/python");
+            if (pos != std::string::npos) {
+                std::string envLibDir = path.substr(0, pos + 4);
+                pyLibs.push_back(envLibDir + "/libpython3.12.so.1.0");
+                pyLibs.push_back(envLibDir + "/libpython3.12.so");
+                pyLibs.push_back(envLibDir + "/libpython3.11.so.1.0");
+                pyLibs.push_back(envLibDir + "/libpython3.so");
+            }
+            pyLibs.emplace_back("libpython3.12.so.1.0");
+            pyLibs.emplace_back("libpython3.so");
+            for (const auto& pyLib : pyLibs) {
+                if (dlopen(pyLib.c_str(), RTLD_LAZY | RTLD_GLOBAL)) break;
+            }
+            h = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (!h) continue;
+        auto fQk = reinterpret_cast<LaunchQuantQkFn>(dlsym(h, "launch_quant_qk_per_thread_int8"));
+        auto fV = reinterpret_cast<LaunchQuantVFn>(dlsym(h, "launch_quant_v_int8_kernel"));
+        auto fAttn = reinterpret_cast<LaunchInt8AttnFn>(dlsym(h, "launch_sage_attn_kernel"));
+        auto fCutlassInt8 = reinterpret_cast<LaunchCutlassInt8DeqFn>(dlsym(h, "launch_cutlass_int8_dequant"));
+        if (fQk && fV && fAttn) {
+            g_ckInt8Attn.handle = h;
+            g_ckInt8Attn.launchQuantQk = fQk;
+            g_ckInt8Attn.launchQuantV = fV;
+            g_ckInt8Attn.launchAttn = fAttn;
+            g_ckInt8Attn.launchCutlassInt8 = fCutlassInt8;
+            g_ckInt8Attn.cutlassInt8Available = (prop.major >= 8 && fCutlassInt8 != nullptr);
+            g_ckInt8Attn.available = true;
+            return true;
+        }
+        dlclose(h);
+    }
+    return false;
+}
+
+inline int ckAttnDtypeCode(c10::ScalarType st) {
+    if (st == at::kFloat) return 0;
+    if (st == at::kHalf) return 1;
+    if (st == at::kBFloat16) return 2;
+    if (st == at::kBool) return 3;
+    return -1;
+}
+#endif
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL Java_ai_komfyui_torch_NativeTorch_int8AttentionAvailable(JNIEnv*, jclass) {
+#ifdef KOMFY_HAS_CUDA
+    return ensureComfyKitchenInt8AttnLoaded() ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_int8Sdpa(
+    JNIEnv* env, jclass, jlong qH, jlong kH, jlong vH, jlong maskH, jboolean isCausal, jdouble scale, jboolean hasScale
+) {
+    KOMFY_TRY
+    const auto& qIn = unboxTensor(qH);
+    const auto& kIn = unboxTensor(kH);
+    const auto& vIn = unboxTensor(vH);
+
+#ifdef KOMFY_HAS_CUDA
+    const bool eligible =
+        (isCausal == JNI_FALSE) &&
+        qIn.is_cuda() && kIn.is_cuda() && vIn.is_cuda() &&
+        qIn.dim() == 4 && kIn.dim() == 4 && vIn.dim() == 4 &&
+        qIn.size(3) <= 256 && qIn.size(3) == kIn.size(3) && kIn.size(3) == vIn.size(3) &&
+        qIn.size(2) > 0 && kIn.size(2) > 0 &&
+        (qIn.size(1) % kIn.size(1) == 0) &&
+        ckAttnDtypeCode(qIn.scalar_type()) >= 0 && ckAttnDtypeCode(qIn.scalar_type()) <= 2 &&
+        qIn.scalar_type() == kIn.scalar_type() && qIn.scalar_type() == vIn.scalar_type() &&
+        ensureComfyKitchenInt8AttnLoaded();
+
+    if (eligible) {
+        const int64_t origD = qIn.size(3);
+        const int64_t kernelD = (origD <= 64) ? 64 : (origD <= 128 ? 128 : 256);
+
+        at::Tensor q = qIn;
+        at::Tensor k = kIn;
+        at::Tensor v = vIn;
+        if (kernelD != origD) {
+            std::vector<int64_t> pads = {0, kernelD - origD};
+            q = at::pad(q, pads);
+            k = at::pad(k, pads);
+            v = at::pad(v, pads);
+        }
+        if (q.stride(3) != 1) q = q.contiguous();
+        if (k.stride(3) != 1) k = k.contiguous();
+        if (v.stride(3) != 1) v = v.contiguous();
+
+        const int B = static_cast<int>(q.size(0));
+        const int H_q = static_cast<int>(q.size(1));
+        const int Lq = static_cast<int>(q.size(2));
+        const int H_kv = static_cast<int>(k.size(1));
+        const int Lk = static_cast<int>(k.size(2));
+        const int D = static_cast<int>(kernelD);
+
+        // Optional 4D attention mask expanded to [B, H_q, Lq, Lk]
+        at::Tensor mask4d;
+        const void* maskPtr = nullptr;
+        int64_t maskSb = 0, maskSh = 0, maskSq = 0, maskSk = 0;
+        int maskDtypeCode = -1;
+        bool maskOk = true;
+        if (maskH != 0) {
+            const auto& mRaw = unboxTensor(maskH);
+            at::Tensor mDev = (mRaw.device() == q.device()) ? mRaw : mRaw.to(q.device());
+            int mCode = ckAttnDtypeCode(mDev.scalar_type());
+            if (mCode >= 0 && mCode <= 3) {
+                while (mDev.dim() < 4) mDev = mDev.unsqueeze(0);
+                if (mDev.dim() == 4) {
+                    mask4d = mDev.expand({B, H_q, Lq, Lk});
+                    maskPtr = mask4d.data_ptr();
+                    maskSb = mask4d.stride(0);
+                    maskSh = mask4d.stride(1);
+                    maskSq = mask4d.stride(2);
+                    maskSk = mask4d.stride(3);
+                    maskDtypeCode = mCode;
+                } else {
+                    maskOk = false;
+                }
+            } else {
+                maskOk = false;
+            }
+        }
+
+        if (maskOk) {
+            const int cta_k = (maskPtr == nullptr && D >= 128 && Lk > 1024) ? 128 : 64;
+            const int paddedLk = ((Lk + cta_k - 1) / cta_k) * cta_k;
+            const int qScalesPerBlock = (D == 256) ? 64 : 32;
+            const int inputDtypeCode = ckAttnDtypeCode(q.scalar_type());
+            const c10::ScalarType outSt = (q.scalar_type() == at::kFloat) ? at::kBFloat16 : q.scalar_type();
+            const int outputDtypeCode = ckAttnDtypeCode(outSt);
+            const float smScale = (hasScale == JNI_TRUE)
+                ? static_cast<float>(scale)
+                : static_cast<float>(1.0 / std::sqrt(static_cast<double>(origD)));
+
+            auto devOpts = at::TensorOptions().device(q.device());
+            at::Tensor qInt8 = at::empty(q.sizes(), devOpts.dtype(at::kChar));
+            at::Tensor kInt8 = at::empty(k.sizes(), devOpts.dtype(at::kChar));
+            at::Tensor qScale = at::empty({B, H_q, ((Lq + 127) / 128) * qScalesPerBlock}, devOpts.dtype(at::kFloat));
+            at::Tensor kScale = at::empty({B, H_kv, ((Lk + cta_k - 1) / cta_k) * 4}, devOpts.dtype(at::kFloat));
+            at::Tensor vInt8 = at::empty({static_cast<int64_t>(B) * H_kv * D, paddedLk}, devOpts.dtype(at::kChar));
+            at::Tensor vScale = at::empty({static_cast<int64_t>(B) * H_kv * D}, devOpts.dtype(at::kFloat));
+            at::Tensor anchorIndices = at::empty({B, H_kv}, devOpts.dtype(at::kInt));
+            at::Tensor output = at::empty({B, H_q, Lq, D}, devOpts.dtype(outSt));
+
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index()).stream();
+            constexpr int BLKQ = 128;
+            const int WARPQ = (D == 256) ? 16 : 32;
+            const int BLKK = cta_k;
+            const int WARPK = cta_k;
+
+            g_ckInt8Attn.launchQuantQk(
+                q.data_ptr(), qInt8.data_ptr(), qScale.data_ptr(),
+                k.data_ptr(), kInt8.data_ptr(), kScale.data_ptr(),
+                B, H_q, Lq, H_kv, Lk, D,
+                BLKQ, WARPQ, BLKK, WARPK,
+                q.stride(0), q.stride(1), q.stride(2),
+                k.stride(0), k.stride(1), k.stride(2),
+                inputDtypeCode, anchorIndices.data_ptr(), stream
+            );
+
+            g_ckInt8Attn.launchQuantV(
+                v.data_ptr(), vInt8.data_ptr(), vScale.data_ptr(),
+                B, H_kv, Lk, D, paddedLk,
+                v.stride(0), v.stride(1), v.stride(2),
+                inputDtypeCode, stream
+            );
+
+            const int64_t qiStH = static_cast<int64_t>(Lq) * D;
+            const int64_t qiStBz = static_cast<int64_t>(H_q) * qiStH;
+            const int64_t kiStH = static_cast<int64_t>(Lk) * D;
+            const int64_t kiStBz = static_cast<int64_t>(H_kv) * kiStH;
+            const int64_t oStH = qiStH;
+            const int64_t oStBz = qiStBz;
+            const int vStD = paddedLk;
+            const int64_t vStH = static_cast<int64_t>(D) * paddedLk;
+            const int64_t vStBz = static_cast<int64_t>(H_kv) * vStH;
+
+            g_ckInt8Attn.launchAttn(
+                qInt8.data_ptr(), kInt8.data_ptr(), vInt8.data_ptr(), output.data_ptr(),
+                qScale.data_ptr(), kScale.data_ptr(), vScale.data_ptr(),
+                maskPtr, maskSb, maskSh, maskSq, maskSk, maskDtypeCode,
+                cta_k, B, Lq, Lk, H_q, H_kv, D,
+                qiStBz, D, qiStH,
+                kiStBz, D, kiStH,
+                vStBz, vStH, vStD,
+                oStBz, D, oStH,
+                smScale, outputDtypeCode, stream, nullptr
+            );
+
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("comfy_kitchen INT8 attention failed: ") + cudaGetErrorString(err));
+            }
+
+            if (kernelD != origD) {
+                output = output.slice(-1, 0, origD);
+            }
+            if (qIn.scalar_type() == at::kFloat) {
+                output = output.to(at::kFloat);
+            }
+            return boxTensor(output);
+        }
+    }
+#endif
+
+    // Fallback to standard PyTorch SDPA
+    std::optional<at::Tensor> maskOpt;
+    if (maskH != 0) {
+        const auto& m = unboxTensor(maskH);
+        maskOpt = (m.device() == qIn.device()) ? m : m.to(qIn.device());
+    }
+    std::optional<double> scaleOpt = (hasScale == JNI_TRUE) ? std::optional<double>(scale) : std::nullopt;
+    bool enableGqa = (qIn.dim() == 4 && kIn.dim() == 4 && qIn.size(1) != kIn.size(1));
+    return boxTensor(at::scaled_dot_product_attention(
+        qIn, kIn, vIn, maskOpt, /*dropout_p=*/0.0, isCausal == JNI_TRUE, scaleOpt, enableGqa
+    ));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_interpolate2d(
+    JNIEnv* env, jclass, jlong input, jlong outH, jlong outW, jstring modeStr, jboolean alignCorners
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    std::string mode = toStdString(env, modeStr);
+    std::vector<int64_t> sz = {outH, outW};
+    if (mode == "nearest") {
+        return boxTensor(at::upsample_nearest2d(x, sz, std::nullopt, std::nullopt));
+    } else if (mode == "nearest-exact") {
+        return boxTensor(at::_upsample_nearest_exact2d(x, sz, std::nullopt, std::nullopt));
+    } else if (mode == "bilinear") {
+        return boxTensor(at::upsample_bilinear2d(x, sz, alignCorners == JNI_TRUE, std::nullopt, std::nullopt));
+    } else if (mode == "bicubic") {
+        return boxTensor(at::upsample_bicubic2d(x, sz, alignCorners == JNI_TRUE, std::nullopt, std::nullopt));
+    } else if (mode == "area") {
+        return boxTensor(at::adaptive_avg_pool2d(x, sz));
+    }
+    throw std::runtime_error("Unsupported interpolate2d mode: " + mode);
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_avgPool2d(
+    JNIEnv* env, jclass, jlong input, jlong kH, jlong kW, jlong sH, jlong sW
+) {
+    KOMFY_TRY
+    return boxTensor(at::avg_pool2d(unboxTensor(input), {kH, kW}, {sH, sW}));
+    KOMFY_CATCH(0)
+}
+
+// Fused ComfyUI split-half RoPE: x [..., D], freqsCis [..., D/2, 2, 2] (row 0 = [cos, -sin], row 1 = [sin, cos])
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_applyRopeSplitHalf(
+    JNIEnv* env, jclass, jlong xH, jlong freqsH
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(xH);
+    const auto& freqs = unboxTensor(freqsH);
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    if (x.is_cuda() && x.dim() == 4 && freqs.dim() == 6) {
+        const int xCode = (x.scalar_type() == at::kBFloat16) ? 2 : (x.scalar_type() == at::kHalf ? 1 : (x.scalar_type() == at::kFloat ? 0 : -1));
+        const int64_t B = x.size(0);
+        const int64_t L = x.size(1);
+        const int64_t H = x.size(2);
+        const int64_t D = x.size(3);
+        const int64_t ropeB = freqs.size(0);
+        if (xCode >= 0 && D > 0 && D <= 256 && (D & 1) == 0 &&
+            (ropeB == 1 || ropeB == B) && freqs.size(1) == L && freqs.size(2) == 1 &&
+            freqs.size(3) == D / 2 && freqs.size(4) == 2 && freqs.size(5) == 2) {
+            at::Tensor xC = (x.stride(3) == 1 && x.stride(2) == D) ? x : x.contiguous();
+            at::Tensor f32 = (freqs.device() == x.device() && freqs.scalar_type() == at::kFloat && freqs.is_contiguous())
+                ? freqs : freqs.to(at::TensorOptions().device(x.device()).dtype(at::kFloat)).contiguous();
+            at::Tensor out = at::empty({B, L, H, D}, xC.options());
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+            komfy_rms_rope_split_half(
+                xC.data_ptr(), xC.stride(0), xC.stride(1),
+                nullptr, 0, 0,
+                nullptr, nullptr,
+                f32.data_ptr<float>(), out.data_ptr(), nullptr,
+                B, L, H, D, ropeB, xCode, xCode, 0.0f, stream
+            );
+            return boxTensor(out);
+        }
+    }
+#endif
+    at::Tensor x32 = x.to(at::kFloat);
+    at::Tensor f32 = (freqs.device() == x.device() && freqs.scalar_type() == at::kFloat)
+        ? freqs : freqs.to(at::TensorOptions().device(x.device()).dtype(at::kFloat));
+    int64_t half = x32.size(-1) / 2;
+    at::Tensor x0 = x32.slice(-1, 0, half);
+    at::Tensor x1 = x32.slice(-1, half, half * 2);
+    at::Tensor f00 = f32.select(-2, 0).select(-1, 0);
+    at::Tensor f01 = f32.select(-2, 0).select(-1, 1);
+    at::Tensor f10 = f32.select(-2, 1).select(-1, 0);
+    at::Tensor f11 = f32.select(-2, 1).select(-1, 1);
+    at::Tensor out0 = x0 * f00 + x1 * f01;
+    at::Tensor out1 = x0 * f10 + x1 * f11;
+    return boxTensor(at::cat({out0, out1}, -1).to(x.scalar_type()));
+    KOMFY_CATCH(0)
+}
+
+// Fused Q/K RMSNorm + Split-Half RoPE in ONE CUDA launch! Returns [outQ, outK].
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_rmsRopeSplitHalfQK(
+    JNIEnv* env, jclass,
+    jlong qH, jlong kH, jlong qWeightH, jlong kWeightH, jlong freqsH, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& q = unboxTensor(qH);
+    const auto& k = unboxTensor(kH);
+    const auto& freqs = unboxTensor(freqsH);
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    if (q.is_cuda() && k.is_cuda() && q.dim() == 4 && k.dim() == 4 && freqs.dim() == 6 &&
+        q.sizes() == k.sizes() && q.scalar_type() == k.scalar_type()) {
+        const int xCode = (q.scalar_type() == at::kBFloat16) ? 2 : (q.scalar_type() == at::kHalf ? 1 : (q.scalar_type() == at::kFloat ? 0 : -1));
+        const int64_t B = q.size(0);
+        const int64_t L = q.size(1);
+        const int64_t H = q.size(2);
+        const int64_t D = q.size(3);
+        const int64_t ropeB = freqs.size(0);
+        if (xCode >= 0 && D > 0 && D <= 256 && (D & 1) == 0 &&
+            (ropeB == 1 || ropeB == B) && freqs.size(1) == L && freqs.size(2) == 1 &&
+            freqs.size(3) == D / 2 && freqs.size(4) == 2 && freqs.size(5) == 2) {
+            // Zero-copy strided reads directly from packed [B, L, 3*H*D] QKV slices when stride(3)==1 && stride(2)==D!
+            at::Tensor qC = (q.stride(3) == 1 && q.stride(2) == D) ? q : q.contiguous();
+            at::Tensor kC = (k.stride(3) == 1 && k.stride(2) == D) ? k : k.contiguous();
+            at::Tensor f32 = (freqs.device() == q.device() && freqs.scalar_type() == at::kFloat && freqs.is_contiguous())
+                ? freqs : freqs.to(at::TensorOptions().device(q.device()).dtype(at::kFloat)).contiguous();
+
+            at::Tensor qwDev, kwDev;
+            const void* qwPtr = nullptr;
+            const void* kwPtr = nullptr;
+            int wCode = xCode;
+            if (qWeightH != 0) {
+                const auto& qwOrig = unboxTensor(qWeightH);
+                qwDev = (qwOrig.device() == q.device() && qwOrig.is_contiguous()) ? qwOrig : qwOrig.to(q.device()).contiguous();
+                wCode = (qwDev.scalar_type() == at::kBFloat16) ? 2 : (qwDev.scalar_type() == at::kHalf ? 1 : (qwDev.scalar_type() == at::kFloat ? 0 : -1));
+                if (wCode < 0) { qwDev = qwDev.to(at::kFloat).contiguous(); wCode = 0; }
+                qwPtr = qwDev.data_ptr();
+            }
+            if (kWeightH != 0) {
+                const auto& kwOrig = unboxTensor(kWeightH);
+                c10::ScalarType targetW = (wCode == 2) ? at::kBFloat16 : (wCode == 1 ? at::kHalf : at::kFloat);
+                kwDev = (kwOrig.device() == q.device() && kwOrig.scalar_type() == targetW && kwOrig.is_contiguous())
+                    ? kwOrig : kwOrig.to(at::TensorOptions().device(q.device()).dtype(targetW)).contiguous();
+                kwPtr = kwDev.data_ptr();
+            }
+
+            at::Tensor outQ = at::empty({B, L, H, D}, qC.options());
+            at::Tensor outK = at::empty({B, L, H, D}, kC.options());
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(q.device().index()).stream();
+            komfy_rms_rope_split_half(
+                qC.data_ptr(), qC.stride(0), qC.stride(1),
+                kC.data_ptr(), kC.stride(0), kC.stride(1),
+                qwPtr, kwPtr,
+                f32.data_ptr<float>(), outQ.data_ptr(), outK.data_ptr(),
+                B, L, H, D, ropeB, xCode, wCode, static_cast<float>(eps), stream
+            );
+            jlong res[2] = {boxTensor(outQ), boxTensor(outK)};
+            jlongArray arr = env->NewLongArray(2);
+            env->SetLongArrayRegion(arr, 0, 2, res);
+            return arr;
+        }
+    }
+#endif
+    auto runOne = [&](const at::Tensor& x, jlong wH) -> at::Tensor {
+        at::Tensor cur = x;
+        if (wH != 0) {
+            const auto& w = unboxTensor(wH);
+            at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+            cur = at::rms_norm(cur, {cur.size(-1)}, wCast, eps);
+        }
+        at::Tensor x32 = cur.to(at::kFloat);
+        at::Tensor f32 = (freqs.device() == cur.device() && freqs.scalar_type() == at::kFloat)
+            ? freqs : freqs.to(at::TensorOptions().device(cur.device()).dtype(at::kFloat));
+        int64_t half = x32.size(-1) / 2;
+        at::Tensor x0 = x32.slice(-1, 0, half);
+        at::Tensor x1 = x32.slice(-1, half, half * 2);
+        at::Tensor f00 = f32.select(-2, 0).select(-1, 0);
+        at::Tensor f01 = f32.select(-2, 0).select(-1, 1);
+        at::Tensor f10 = f32.select(-2, 1).select(-1, 0);
+        at::Tensor f11 = f32.select(-2, 1).select(-1, 1);
+        return at::cat({x0 * f00 + x1 * f01, x0 * f10 + x1 * f11}, -1).to(cur.scalar_type());
+    };
+    jlong res[2] = {boxTensor(runOne(q, qWeightH)), boxTensor(runOne(k, kWeightH))};
+    jlongArray arr = env->NewLongArray(2);
+    env->SetLongArrayRegion(arr, 0, 2, res);
+    return arr;
+    KOMFY_CATCH(nullptr)
+}
+
+// Fused LayerNorm(x, elementwise_affine=False, eps) * (1 + scale) + shift
+// x: [B, T, H, W, D] or [B, S, D]; scale, shift: broadcastable with [BT, ..., D] having BT*D elements.
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_adaLayerNorm(
+    JNIEnv* env, jclass, jlong xH, jlong scaleH, jlong shiftH, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(xH);
+    const auto& scale = unboxTensor(scaleH);
+    const auto& shift = unboxTensor(shiftH);
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    if (x.is_cuda() && x.dim() >= 2) {
+        const int xCode = (x.scalar_type() == at::kBFloat16) ? 2 : (x.scalar_type() == at::kHalf ? 1 : (x.scalar_type() == at::kFloat ? 0 : -1));
+        const int64_t D = x.size(-1);
+        const int64_t BT = (scale.numel() >= D && scale.numel() % D == 0) ? (scale.numel() / D) : 0;
+        const int64_t totalRows = x.numel() / std::max<int64_t>(1, D);
+        if (xCode >= 0 && BT > 0 && shift.numel() == scale.numel() && totalRows % BT == 0) {
+            const int64_t S = totalRows / BT;
+            at::Tensor xC = x.is_contiguous() ? x : x.contiguous();
+            at::Tensor scDev = (scale.device() == x.device() && scale.is_contiguous()) ? scale : scale.to(x.device()).contiguous();
+            int modCode = (scDev.scalar_type() == at::kBFloat16) ? 2 : (scDev.scalar_type() == at::kHalf ? 1 : (scDev.scalar_type() == at::kFloat ? 0 : -1));
+            if (modCode < 0) { scDev = scDev.to(at::kFloat).contiguous(); modCode = 0; }
+            c10::ScalarType modSt = (modCode == 2) ? at::kBFloat16 : (modCode == 1 ? at::kHalf : at::kFloat);
+            at::Tensor shDev = (shift.device() == x.device() && shift.scalar_type() == modSt && shift.is_contiguous())
+                ? shift : shift.to(at::TensorOptions().device(x.device()).dtype(modSt)).contiguous();
+            at::Tensor out = at::empty_like(xC);
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+            komfy_adaln(
+                xC.data_ptr(), scDev.data_ptr(), shDev.data_ptr(), out.data_ptr(),
+                BT, S, D, xCode, modCode, static_cast<float>(eps), stream
+            );
+            return boxTensor(out);
+        }
+    }
+#endif
+    at::Tensor normed = at::layer_norm(x, {x.size(-1)}, std::nullopt, std::nullopt, eps, /*cudnn_enable=*/true);
+    at::Tensor sc = (scale.device() == x.device() && scale.scalar_type() == x.scalar_type()) ? scale : scale.to(x.options());
+    at::Tensor sh = (shift.device() == x.device() && shift.scalar_type() == x.scalar_type()) ? shift : shift.to(x.options());
+    return boxTensor(normed * (sc + 1.0) + sh);
+    KOMFY_CATCH(0)
+}
+
+// Fused RMSNorm(x, weight, eps) * (1 + scale) + shift (used by MOSS-Image modulatedRmsNorm!)
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_adaRmsNorm(
+    JNIEnv* env, jclass, jlong xH, jlong weightH, jlong scaleH, jlong shiftH, jdouble eps
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(xH);
+    const auto& scale = unboxTensor(scaleH);
+    const auto& shift = unboxTensor(shiftH);
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    if (x.is_cuda() && x.dim() >= 2) {
+        const int xCode = (x.scalar_type() == at::kBFloat16) ? 2 : (x.scalar_type() == at::kHalf ? 1 : (x.scalar_type() == at::kFloat ? 0 : -1));
+        const int64_t D = x.size(-1);
+        const int64_t BT = (scale.numel() >= D && scale.numel() % D == 0) ? (scale.numel() / D) : 0;
+        const int64_t totalRows = x.numel() / std::max<int64_t>(1, D);
+        if (xCode >= 0 && BT > 0 && shift.numel() == scale.numel() && totalRows % BT == 0) {
+            const int64_t S = totalRows / BT;
+            at::Tensor xC = x.is_contiguous() ? x : x.contiguous();
+            at::Tensor wDev;
+            const void* wPtr = nullptr;
+            int wCode = xCode;
+            if (weightH != 0) {
+                const auto& wOrig = unboxTensor(weightH);
+                wDev = (wOrig.device() == x.device() && wOrig.is_contiguous()) ? wOrig : wOrig.to(x.device()).contiguous();
+                wCode = (wDev.scalar_type() == at::kBFloat16) ? 2 : (wDev.scalar_type() == at::kHalf ? 1 : (wDev.scalar_type() == at::kFloat ? 0 : -1));
+                if (wCode < 0) { wDev = wDev.to(at::kFloat).contiguous(); wCode = 0; }
+                wPtr = wDev.data_ptr();
+            }
+            at::Tensor scDev = (scale.device() == x.device() && scale.is_contiguous()) ? scale : scale.to(x.device()).contiguous();
+            int modCode = (scDev.scalar_type() == at::kBFloat16) ? 2 : (scDev.scalar_type() == at::kHalf ? 1 : (scDev.scalar_type() == at::kFloat ? 0 : -1));
+            if (modCode < 0) { scDev = scDev.to(at::kFloat).contiguous(); modCode = 0; }
+            c10::ScalarType modSt = (modCode == 2) ? at::kBFloat16 : (modCode == 1 ? at::kHalf : at::kFloat);
+            at::Tensor shDev = (shift.device() == x.device() && shift.scalar_type() == modSt && shift.is_contiguous())
+                ? shift : shift.to(at::TensorOptions().device(x.device()).dtype(modSt)).contiguous();
+            at::Tensor out = at::empty_like(xC);
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+            komfy_rms_adaln(
+                xC.data_ptr(), wPtr, scDev.data_ptr(), shDev.data_ptr(), out.data_ptr(),
+                BT, S, D, xCode, wCode, modCode, static_cast<float>(eps), stream
+            );
+            return boxTensor(out);
+        }
+    }
+#endif
+    std::optional<at::Tensor> wOpt;
+    if (weightH != 0) {
+        const auto& w = unboxTensor(weightH);
+        wOpt = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+    }
+    at::Tensor normed = at::rms_norm(x, {x.size(-1)}, wOpt, eps);
+    at::Tensor sc = (scale.device() == x.device() && scale.scalar_type() == x.scalar_type()) ? scale : scale.to(x.options());
+    at::Tensor sh = (shift.device() == x.device() && shift.scalar_type() == x.scalar_type()) ? shift : shift.to(x.options());
+    return boxTensor(normed * (sc + 1.0) + sh);
+    KOMFY_CATCH(0)
+}
+
+// ===================== INT8 W8A8 ConvRot, Conv1d, SiTU, GatedDeltaRule =====================
+
+namespace {
+
+std::mutex g_hadamardMutex;
+std::map<std::tuple<int64_t, int, int, int>, at::Tensor> g_hadamardCache;
+
+// Exact ComfyUI / comfy-kitchen Regular Hadamard H_G (power of 4, symmetric orthogonal, H^T = H)
+at::Tensor getHadamardMatrix(int64_t groupSize, const c10::Device& device, c10::ScalarType dtype) {
+    auto key = std::make_tuple(groupSize, static_cast<int>(device.type()), static_cast<int>(device.index()), static_cast<int>(dtype));
+    std::lock_guard<std::mutex> lock(g_hadamardMutex);
+    auto it = g_hadamardCache.find(key);
+    if (it != g_hadamardCache.end()) {
+        return it->second;
+    }
+
+    float h4Data[16] = {
+         1.f,  1.f,  1.f, -1.f,
+         1.f,  1.f, -1.f,  1.f,
+         1.f, -1.f,  1.f,  1.f,
+        -1.f,  1.f,  1.f,  1.f
+    };
+    at::Tensor h4 = at::from_blob(h4Data, {4, 4}, at::TensorOptions().dtype(at::kFloat)).clone();
+    at::Tensor h = h4;
+    int64_t cur = 4;
+    while (cur < groupSize) {
+        h = at::kron(h, h4);
+        cur *= 4;
+    }
+    h = (h / std::sqrt(static_cast<double>(groupSize))).to(at::TensorOptions().device(device).dtype(dtype)).contiguous();
+    g_hadamardCache.emplace(key, h);
+    return h;
+}
+
+at::Tensor rotateLastDim(const at::Tensor& x, int64_t groupSize) {
+    auto origSizes = x.sizes().vec();
+    int64_t feat = origSizes.back();
+    if (feat % groupSize != 0) {
+        throw std::runtime_error("ConvRot feature dim " + std::to_string(feat) + " not divisible by groupSize " + std::to_string(groupSize));
+    }
+    int64_t nGroups = feat / groupSize;
+    at::Tensor h = getHadamardMatrix(groupSize, x.device(), x.scalar_type());
+    at::Tensor grouped = x.reshape({-1, nGroups, groupSize});
+    at::Tensor rot = at::matmul(grouped, h);
+    return rot.reshape(origSizes);
+}
+
+inline int64_t roundUpInt64(int64_t v, int64_t align) {
+    return ((v + align - 1) / align) * align;
+}
+
+inline int scalarTypeToKernelCode(c10::ScalarType st) {
+    if (st == at::kBFloat16) return 2;
+    if (st == at::kHalf) return 1;
+    if (st == at::kFloat) return 0;
+    return -1;
+}
+
+// Hardware INT8 TensorCore GEMM: A [M, K] (int8 row-major) @ B [K, N] (int8 col-major qW.t()) -> INT32 [M, N]
+at::Tensor int8MatmulAccumulate(const at::Tensor& aIn, const at::Tensor& bIn) {
+    int64_t origM = aIn.size(0);
+    int64_t k = aIn.size(1);
+    int64_t origN = bIn.size(1);
+
+    if (!aIn.is_cuda()) {
+        return at::matmul(aIn.to(at::kFloat), bIn.to(at::kFloat));
+    }
+
+    at::Tensor a = aIn.is_contiguous() ? aIn : aIn.contiguous();
+    at::Tensor b = bIn;
+
+    // cuBLASLt at::_int_mm requires M > 16, K & N multiples of 8,
+    // row-major A [M, K], and prefers column-major B [K, N] (= qW.transpose(0, 1) with ZERO copy!).
+    int64_t paddedM = (origM <= 16 || (origM & 7) != 0) ? roundUpInt64(std::max<int64_t>(origM, 32), 8) : origM;
+    if (paddedM != origM) {
+        a = at::cat({a, at::zeros({paddedM - origM, k}, a.options())}, 0);
+    }
+    int64_t paddedK = roundUpInt64(k, 8);
+    if (paddedK != k) {
+        a = at::cat({a, at::zeros({a.size(0), paddedK - k}, a.options())}, 1);
+        b = at::cat({b, at::zeros({paddedK - k, b.size(1)}, b.options())}, 0);
+    }
+    int64_t paddedN = roundUpInt64(origN, 8);
+    if (paddedN != origN) {
+        b = at::cat({b, at::zeros({b.size(0), paddedN - origN}, b.options())}, 1);
+    }
+
+    // Preserve column-major layout (stride(0) == 1 && stride(1) == paddedK) with ZERO copy!
+    const bool bIsColMajor = (b.stride(0) == 1 && b.stride(1) == b.size(0));
+    const bool bIsRowMajor = b.is_contiguous();
+    if (!bIsColMajor && !bIsRowMajor) {
+        b = b.contiguous();
+    }
+
+    at::Tensor acc = at::_int_mm(a, b); // INT32 [paddedM, paddedN]
+    return acc;
+}
+
+} // namespace
+
+#ifdef KOMFY_HAS_CUDA_KERNELS
+namespace {
+
+// Executes a single INT8 GEMM + dequant/bias/cast epilogue given pre-quantized xQ [M, K] and xScale [M].
+// Prefers __dp4a GEMV for M <= 8, CUTLASS SM80+ fused INT8->BF16/FP16/FP32 GEMM (zero INT32 buffer!) for M > 8,
+// and seamlessly falls back to cuBLASLt at::_int_mm + komfy_int32_epilogue.
+at::Tensor int8GemmDequantCuda(
+    const at::Tensor& xQ,
+    const at::Tensor& xScale,
+    const at::Tensor& qW,
+    const at::Tensor& wScaleOrig,
+    jlong biasH,
+    c10::ScalarType outDtype,
+    int outCode,
+    int64_t m,
+    int64_t inFeatures,
+    cudaStream_t stream
+) {
+    const int64_t outFeatures = qW.size(0);
+    at::Tensor qWDev = (qW.device() == xQ.device()) ? qW : qW.to(xQ.device());
+    if (!qWDev.is_contiguous()) qWDev = qWDev.contiguous();
+
+    at::Tensor wScaleDev = (wScaleOrig.device() == xQ.device()) ? wScaleOrig : wScaleOrig.to(xQ.device());
+    int wsCode = scalarTypeToKernelCode(wScaleDev.scalar_type());
+    if (wsCode < 0) {
+        wScaleDev = wScaleDev.to(at::kFloat);
+        wsCode = 0;
+    }
+    if (!wScaleDev.is_contiguous()) wScaleDev = wScaleDev.contiguous();
+
+    at::Tensor biasDev;
+    const void* biasPtr = nullptr;
+    int biasCode = 0;
+    if (biasH != 0) {
+        const auto& bOrig = unboxTensor(biasH);
+        biasDev = (bOrig.device() == xQ.device()) ? bOrig : bOrig.to(xQ.device());
+        biasCode = scalarTypeToKernelCode(biasDev.scalar_type());
+        if (biasCode < 0) {
+            biasDev = biasDev.to(at::kFloat);
+            biasCode = 0;
+        }
+        if (!biasDev.is_contiguous()) biasDev = biasDev.contiguous();
+        biasPtr = biasDev.data_ptr();
+    }
+
+    at::Tensor out2d = at::empty({m, outFeatures}, at::TensorOptions().device(xQ.device()).dtype(outDtype));
+
+    if (m <= 8) {
+        komfy_int8_gemv(
+            xQ.data_ptr<int8_t>(),
+            qWDev.data_ptr<int8_t>(),
+            xScale.data_ptr<float>(),
+            wScaleDev.data_ptr(),
+            wScaleDev.numel(),
+            wsCode,
+            biasPtr,
+            biasCode,
+            out2d.data_ptr(),
+            m, outFeatures, inFeatures, outCode, stream
+        );
+        return out2d;
+    }
+
+    // Fast path: CUTLASS SM80+ INT8 TensorCore GEMM with fused scale + bias + cast epilogue (zero INT32 buffer!)
+    if (ensureComfyKitchenInt8AttnLoaded() && g_ckInt8Attn.cutlassInt8Available) {
+        at::Tensor wsF32 = (wsCode == 0) ? wScaleDev : wScaleDev.to(at::kFloat).contiguous();
+        if (wsF32.numel() != outFeatures) {
+            wsF32 = wsF32.reshape({-1}).expand({outFeatures}).contiguous();
+        }
+        at::Tensor biasCutlass;
+        const void* biasCutlassPtr = nullptr;
+        if (biasPtr != nullptr) {
+            if (biasDev.scalar_type() == outDtype && biasDev.is_contiguous()) {
+                biasCutlassPtr = biasDev.data_ptr();
+            } else {
+                biasCutlass = biasDev.to(outDtype).contiguous();
+                biasCutlassPtr = biasCutlass.data_ptr();
+            }
+        }
+        bool usedCutlass = g_ckInt8Attn.launchCutlassInt8(
+            xQ.data_ptr(),
+            qWDev.data_ptr(),
+            xScale.data_ptr<float>(),
+            wsF32.data_ptr<float>(),
+            biasCutlassPtr,
+            out2d.data_ptr(),
+            m, outFeatures, inFeatures,
+            outCode, stream
+        );
+        if (usedCutlass) {
+            return out2d;
+        }
+    }
+
+    // Fallback: cuBLASLt INT8 TensorCore GEMM -> INT32 + vectorized epilogue
+    at::Tensor acc = int8MatmulAccumulate(xQ, qWDev.transpose(0, 1));
+    komfy_int32_epilogue(
+        acc.data_ptr<int32_t>(),
+        acc.stride(0),
+        xScale.data_ptr<float>(),
+        wScaleDev.data_ptr(),
+        wScaleDev.numel(),
+        wsCode,
+        biasPtr,
+        biasCode,
+        out2d.data_ptr(),
+        m, outFeatures, outCode, stream
+    );
+    return out2d;
+}
+
+} // namespace
+#endif
+
+namespace {
+
+at::Tensor int8LinearImpl(
+    const at::Tensor& xOrig,
+    const at::Tensor& qW,
+    const at::Tensor& wScaleOrig,
+    jlong biasH,
+    jboolean convrot,
+    jlong convrotGroupSize,
+    jint outDtypeCode,
+    jint inputAct
+) {
+    c10::ScalarType outDtype = outDtypeCode >= 0 ? toScalarType(outDtypeCode) : xOrig.scalar_type();
+    auto origSizes = xOrig.sizes().vec();
+    const bool isSitu = (inputAct == 3);
+    int64_t rawFeatures = origSizes.back();
+    int64_t inFeatures = isSitu ? (rawFeatures / 2) : rawFeatures;
+    int64_t outFeatures = qW.size(0);
+    at::Tensor x2d = xOrig.reshape({-1, rawFeatures});
+    int64_t m = x2d.size(0);
+
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    const int xCode = scalarTypeToKernelCode(x2d.scalar_type());
+    const int outCode = scalarTypeToKernelCode(outDtype);
+    const bool canUseFusedConvrot = (convrot == JNI_TRUE && convrotGroupSize == 256 && (inFeatures % 256 == 0) && inFeatures <= 24576);
+    const bool canUseFusedQuant = (convrot == JNI_FALSE || convrotGroupSize <= 0);
+
+    if (x2d.is_cuda() && xCode >= 0 && outCode >= 0 && (canUseFusedConvrot || canUseFusedQuant)) {
+        if (!x2d.is_contiguous()) {
+            x2d = x2d.contiguous();
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x2d.device().index()).stream();
+
+        at::Tensor xQ = at::empty({m, inFeatures}, at::TensorOptions().device(x2d.device()).dtype(at::kChar));
+        at::Tensor xScale = at::empty({m}, at::TensorOptions().device(x2d.device()).dtype(at::kFloat));
+
+        if (isSitu) {
+            if (canUseFusedConvrot) {
+                komfy_convrot256_quant_int8_situ(
+                    x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                    m, inFeatures, xCode, stream
+                );
+            } else {
+                komfy_quant_int8_rowwise_situ(
+                    x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                    m, inFeatures, xCode, stream
+                );
+            }
+        } else if (canUseFusedConvrot) {
+            komfy_convrot256_quant_int8_act(
+                x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                m, inFeatures, xCode, inputAct, stream
+            );
+        } else {
+            komfy_quant_int8_rowwise_act(
+                x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                m, inFeatures, xCode, inputAct, stream
+            );
+        }
+
+        at::Tensor out2d = int8GemmDequantCuda(xQ, xScale, qW, wScaleOrig, biasH, outDtype, outCode, m, inFeatures, stream);
+        origSizes.back() = outFeatures;
+        return out2d.reshape(origSizes);
+    }
+#endif
+
+    // Generic fallback (CPU or non-256 ConvRot group size)
+    at::Tensor x = xOrig;
+    if (isSitu) {
+        auto halves = x.chunk(2, -1);
+        at::Tensor g = (4.0 * at::tanh(halves[1] / 4.0)) * at::sigmoid(halves[1]);
+        at::Tensor h = 25.0 * at::tanh(halves[0] / 25.0);
+        x = g * h;
+    } else if (inputAct == 1) {
+        x = at::gelu(x, "none");
+    } else if (inputAct == 2) {
+        x = at::silu(x);
+    }
+    if (convrot == JNI_TRUE && convrotGroupSize > 0) {
+        x = rotateLastDim(x, convrotGroupSize);
+    }
+    x2d = x.reshape({-1, inFeatures});
+
+    at::Tensor absMax = std::get<0>(x2d.abs().max(-1, /*keepdim=*/true));
+    at::Tensor xScale = (absMax.to(at::kFloat) / 127.0).clamp_min(1e-30);
+    at::Tensor xQ = (x2d.to(at::kFloat) / xScale).round().clamp(-128.0, 127.0).to(at::kChar);
+
+    at::Tensor qWDev = (qW.device() == xQ.device()) ? qW : qW.to(xQ.device());
+    at::Tensor wScale = wScaleOrig.to(at::TensorOptions().device(xQ.device()).dtype(at::kFloat)).reshape({1, -1});
+
+    at::Tensor acc = int8MatmulAccumulate(xQ, qWDev.transpose(0, 1));
+    if (acc.size(0) != m || acc.size(1) != outFeatures) {
+        acc = acc.slice(0, 0, m).slice(1, 0, outFeatures);
+    }
+
+    at::Tensor out2d = at::empty({m, outFeatures}, at::TensorOptions().device(xQ.device()).dtype(outDtype));
+    int64_t chunkRows = std::max<int64_t>(1, std::min<int64_t>(m, (64LL * 1024 * 1024) / std::max<int64_t>(1, outFeatures * 4)));
+
+    std::optional<at::Tensor> biasCast;
+    if (biasH != 0) {
+        const auto& b = unboxTensor(biasH);
+        biasCast = b.to(at::TensorOptions().device(xQ.device()).dtype(at::kFloat)).reshape({1, outFeatures});
+    }
+
+    for (int64_t start = 0; start < m; start += chunkRows) {
+        int64_t end = std::min(m, start + chunkRows);
+        at::Tensor chunk = acc.slice(0, start, end).to(at::kFloat);
+        at::Tensor xs = xScale.slice(0, start, end);
+        chunk.mul_(xs).mul_(wScale);
+        if (biasCast.has_value()) {
+            chunk.add_(biasCast.value());
+        }
+        out2d.slice(0, start, end).copy_(chunk.to(outDtype));
+    }
+
+    origSizes.back() = outFeatures;
+    return out2d.reshape(origSizes);
+}
+
+} // namespace
+
+// INT8 W8A8 Linear with optional online ConvRot Hadamard rotation!
+// Uses fused CUDA ConvRot-FWHT + INT8 quantization, CUTLASS SM80+ fused INT8 GEMM (zero INT32 buffer!)
+// or __dp4a GEMV for M<=8, with fallback to cuBLASLt at::_int_mm + vectorized epilogue.
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_int8Linear(
+    JNIEnv* env, jclass,
+    jlong inputH, jlong qWeightH, jlong weightScaleH, jlong biasH,
+    jboolean convrot, jlong convrotGroupSize, jint outDtypeCode
+) {
+    KOMFY_TRY
+    return boxTensor(int8LinearImpl(
+        unboxTensor(inputH), unboxTensor(qWeightH), unboxTensor(weightScaleH),
+        biasH, convrot, convrotGroupSize, outDtypeCode, /*inputAct=*/0
+    ));
+    KOMFY_CATCH(0)
+}
+
+// INT8 W8A8 Linear with fused input activation (inputAct: 0=none, 1=exact GELU, 2=SiLU)
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_int8LinearAct(
+    JNIEnv* env, jclass,
+    jlong inputH, jlong qWeightH, jlong weightScaleH, jlong biasH,
+    jboolean convrot, jlong convrotGroupSize, jint outDtypeCode, jint inputAct
+) {
+    KOMFY_TRY
+    return boxTensor(int8LinearImpl(
+        unboxTensor(inputH), unboxTensor(qWeightH), unboxTensor(weightScaleH),
+        biasH, convrot, convrotGroupSize, outDtypeCode, inputAct
+    ));
+    KOMFY_CATCH(0)
+}
+
+// Shared-input multi-output INT8 W8A8 Linear: quantizes (and ConvRot-rotates) x ONCE and computes K outputs!
+// Ideal for self-attention Q/K/V and cross-attention K/V sharing identical normalized input.
+JNIEXPORT jlongArray JNICALL Java_ai_komfyui_torch_NativeTorch_int8LinearMulti(
+    JNIEnv* env, jclass,
+    jlong inputH, jlongArray qWeightsArr, jlongArray weightScalesArr, jlongArray biasesArr,
+    jboolean convrot, jlong convrotGroupSize, jint outDtypeCode, jint inputAct
+) {
+    KOMFY_TRY
+    const auto& xOrig = unboxTensor(inputH);
+    auto qWeightHs = toLongVec(env, qWeightsArr);
+    auto wScaleHs = toLongVec(env, weightScalesArr);
+    auto biasHs = toLongVec(env, biasesArr);
+    const size_t count = qWeightHs.size();
+    c10::ScalarType outDtype = outDtypeCode >= 0 ? toScalarType(outDtypeCode) : xOrig.scalar_type();
+    auto origSizes = xOrig.sizes().vec();
+    int64_t inFeatures = origSizes.back();
+    at::Tensor x2d = xOrig.reshape({-1, inFeatures});
+    int64_t m = x2d.size(0);
+
+    std::vector<jlong> outHandles(count, 0);
+
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    const int xCode = scalarTypeToKernelCode(x2d.scalar_type());
+    const int outCode = scalarTypeToKernelCode(outDtype);
+    const bool canUseFusedConvrot = (convrot == JNI_TRUE && convrotGroupSize == 256 && (inFeatures % 256 == 0) && inFeatures <= 24576);
+    const bool canUseFusedQuant = (convrot == JNI_FALSE || convrotGroupSize <= 0);
+
+    if (x2d.is_cuda() && xCode >= 0 && outCode >= 0 && (canUseFusedConvrot || canUseFusedQuant)) {
+        if (!x2d.is_contiguous()) {
+            x2d = x2d.contiguous();
+        }
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(x2d.device().index()).stream();
+
+        at::Tensor xQ = at::empty({m, inFeatures}, at::TensorOptions().device(x2d.device()).dtype(at::kChar));
+        at::Tensor xScale = at::empty({m}, at::TensorOptions().device(x2d.device()).dtype(at::kFloat));
+
+        if (canUseFusedConvrot) {
+            komfy_convrot256_quant_int8_act(
+                x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                m, inFeatures, xCode, inputAct, stream
+            );
+        } else {
+            komfy_quant_int8_rowwise_act(
+                x2d.data_ptr(), xQ.data_ptr<int8_t>(), xScale.data_ptr<float>(),
+                m, inFeatures, xCode, inputAct, stream
+            );
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& qW = unboxTensor(qWeightHs[i]);
+            const auto& wS = unboxTensor(wScaleHs[i]);
+            jlong bH = (i < biasHs.size()) ? biasHs[i] : 0;
+            at::Tensor out2d = int8GemmDequantCuda(xQ, xScale, qW, wS, bH, outDtype, outCode, m, inFeatures, stream);
+            auto outSizes = origSizes;
+            outSizes.back() = qW.size(0);
+            outHandles[i] = boxTensor(out2d.reshape(outSizes));
+        }
+
+        jlongArray arr = env->NewLongArray(static_cast<jsize>(count));
+        env->SetLongArrayRegion(arr, 0, static_cast<jsize>(count), outHandles.data());
+        return arr;
+    }
+#endif
+
+    for (size_t i = 0; i < count; ++i) {
+        jlong bH = (i < biasHs.size()) ? biasHs[i] : 0;
+        outHandles[i] = boxTensor(int8LinearImpl(
+            xOrig, unboxTensor(qWeightHs[i]), unboxTensor(wScaleHs[i]),
+            bH, convrot, convrotGroupSize, outDtypeCode, inputAct
+        ));
+    }
+    jlongArray arr = env->NewLongArray(static_cast<jsize>(count));
+    env->SetLongArrayRegion(arr, 0, static_cast<jsize>(count), outHandles.data());
+    return arr;
+    KOMFY_CATCH(nullptr)
+}
+
+// INT8 ConvRot Embedding lookup: indexes ONLY requested token rows, scales, and un-rotates via H_G.
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_int8Embedding(
+    JNIEnv* env, jclass,
+    jlong qWeightH, jlong weightScaleH, jlong indicesH, jlong convrotGroupSize, jint outDtypeCode
+) {
+    KOMFY_TRY
+    const auto& qW = unboxTensor(qWeightH);
+    const auto& wScale = unboxTensor(weightScaleH);
+    const auto& idx = unboxTensor(indicesH);
+    c10::ScalarType outDtype = toScalarType(outDtypeCode);
+
+    at::Tensor idxDev = (idx.device() == qW.device()) ? idx : idx.to(qW.device());
+    at::Tensor x = at::embedding(qW, idxDev).to(at::kFloat);
+    if (wScale.dim() >= 2) {
+        at::Tensor sDev = (wScale.device() == qW.device()) ? wScale : wScale.to(qW.device());
+        x = x * at::embedding(sDev, idxDev).to(at::kFloat);
+    } else {
+        x = x * wScale.to(at::TensorOptions().device(qW.device()).dtype(at::kFloat));
+    }
+    if (convrotGroupSize > 0) {
+        x = rotateLastDim(x, convrotGroupSize);
+    }
+    return boxTensor(x.to(outDtype));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_conv1d(
+    JNIEnv* env, jclass,
+    jlong inputH, jlong weightH, jlong biasH,
+    jlong stride, jlong padding, jlong dilation, jlong groups
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(inputH);
+    const auto& w = unboxTensor(weightH);
+    at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type()) ? w : w.to(x.options());
+    std::optional<at::Tensor> bOpt;
+    if (biasH != 0) {
+        const auto& b = unboxTensor(biasH);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type()) ? b : b.to(x.options());
+    }
+    return boxTensor(at::conv1d(x, wCast, bOpt, {stride}, {padding}, {dilation}, groups));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_softplus(JNIEnv* env, jclass, jlong aH) {
+    KOMFY_TRY
+    return boxTensor(at::softplus(unboxTensor(aH)));
+    KOMFY_CATCH(0)
+}
+
+// MOSS-Image SiTU soft-capped gated activation: (4*tanh(gate/4)*sigmoid(gate)) * (25*tanh(hidden/25))
+// Uses single-kernel fused CUDA path (supporting strided chunk(2, -1) views with zero copy!).
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_situ(JNIEnv* env, jclass, jlong hiddenH, jlong gateH) {
+    KOMFY_TRY
+    const auto& hidden = unboxTensor(hiddenH);
+    const auto& gate = unboxTensor(gateH);
+#ifdef KOMFY_HAS_CUDA_KERNELS
+    if (hidden.is_cuda() && gate.is_cuda() && hidden.sizes() == gate.sizes() &&
+        hidden.scalar_type() == gate.scalar_type() && hidden.dim() >= 2) {
+        const int code = scalarTypeToKernelCode(hidden.scalar_type());
+        const int64_t K = hidden.size(-1);
+        const int64_t M = hidden.numel() / std::max<int64_t>(1, K);
+        // Check 2D-flattenable last-dim-contiguous layout (covers contiguous AND chunk(2, -1) on [B, L, 2K]!)
+        auto checkFlattenable = [&](const at::Tensor& t, int64_t& rowStride) -> bool {
+            if (t.stride(-1) != 1) return false;
+            int nd = t.dim();
+            rowStride = t.stride(nd - 2);
+            for (int d = nd - 3; d >= 0; --d) {
+                if (t.size(d) > 1 && t.stride(d) != t.stride(d + 1) * t.size(d + 1)) return false;
+            }
+            return true;
+        };
+        int64_t hRowStride = 0, gRowStride = 0;
+        if (code >= 0 && checkFlattenable(hidden, hRowStride) && checkFlattenable(gate, gRowStride)) {
+            at::Tensor out = at::empty(hidden.sizes(), hidden.options());
+            cudaStream_t stream = at::cuda::getCurrentCUDAStream(hidden.device().index()).stream();
+            komfy_situ(hidden.data_ptr(), hRowStride, gate.data_ptr(), gRowStride, out.data_ptr(), M, K, code, stream);
+            return boxTensor(out);
+        }
+    }
+#endif
+    at::Tensor g = (4.0 * at::tanh(gate / 4.0)) * at::sigmoid(gate);
+    at::Tensor h = 25.0 * at::tanh(hidden / 25.0);
+    return boxTensor(g * h);
+    KOMFY_CATCH(0)
+}
+
+// Exact C++ ATen port of Qwen3.5 torch_chunk_gated_delta_rule (zero JNI overhead in chunk loop!)
+// Inputs: q [B, L, H, Dk], k [B, L, H, Dk], v [B, L, H, Dv], g [B, L, H], beta [B, L, H]
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_chunkGatedDeltaRule(
+    JNIEnv* env, jclass,
+    jlong qH, jlong kH, jlong vH, jlong gH, jlong betaH, jlong chunkSize
+) {
+    KOMFY_TRY
+    const auto& qIn = unboxTensor(qH);
+    const auto& kIn = unboxTensor(kH);
+    const auto& vIn = unboxTensor(vH);
+    const auto& gIn = unboxTensor(gH);
+    const auto& betaIn = unboxTensor(betaH);
+    c10::ScalarType initialDtype = qIn.scalar_type();
+
+    // L2 normalize q and k along head_dim (-1)
+    auto l2Norm = [](const at::Tensor& t) {
+        at::Tensor t32 = t.to(at::kFloat);
+        at::Tensor denom = at::linalg_vector_norm(t32, 2.0, std::vector<int64_t>{-1}, true).clamp_min(1e-12);
+        return t32 / denom;
+    };
+
+    at::Tensor query = l2Norm(qIn).transpose(1, 2).contiguous();
+    at::Tensor key = l2Norm(kIn).transpose(1, 2).contiguous();
+    at::Tensor value = vIn.transpose(1, 2).contiguous().to(at::kFloat);
+    at::Tensor beta = betaIn.transpose(1, 2).contiguous().to(at::kFloat);
+    at::Tensor g = gIn.transpose(1, 2).contiguous().to(at::kFloat);
+
+    int64_t B = key.size(0);
+    int64_t H = key.size(1);
+    int64_t L = key.size(2);
+    int64_t Dk = key.size(3);
+    int64_t Dv = value.size(3);
+    int64_t C = chunkSize;
+    int64_t padSize = (C - (L % C)) % C;
+
+    if (padSize > 0) {
+        query = at::constant_pad_nd(query, {0, 0, 0, padSize}, 0.0);
+        key = at::constant_pad_nd(key, {0, 0, 0, padSize}, 0.0);
+        value = at::constant_pad_nd(value, {0, 0, 0, padSize}, 0.0);
+        beta = at::constant_pad_nd(beta, {0, padSize}, 0.0);
+        g = at::constant_pad_nd(g, {0, padSize}, 0.0);
+    }
+
+    int64_t totalL = L + padSize;
+    int64_t numChunks = totalL / C;
+    query = query * (1.0 / std::sqrt(static_cast<double>(Dk)));
+
+    at::Tensor vBeta = value * beta.unsqueeze(-1);
+    at::Tensor kBeta = key * beta.unsqueeze(-1);
+
+    query = query.reshape({B, H, numChunks, C, Dk});
+    key = key.reshape({B, H, numChunks, C, Dk});
+    value = value.reshape({B, H, numChunks, C, Dv});
+    kBeta = kBeta.reshape({B, H, numChunks, C, Dk});
+    vBeta = vBeta.reshape({B, H, numChunks, C, Dv});
+    g = g.reshape({B, H, numChunks, C});
+
+    auto boolOpts = at::TensorOptions().dtype(at::kBool).device(query.device());
+    at::Tensor maskDiag0 = at::triu(at::ones({C, C}, boolOpts), 0);
+    at::Tensor maskDiag1 = at::triu(at::ones({C, C}, boolOpts), 1);
+
+    g = g.cumsum(-1);
+    at::Tensor decayMask = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril();
+    at::Tensor attn = -(at::matmul(kBeta, key.transpose(-1, -2)) * decayMask).masked_fill(maskDiag0, 0.0);
+
+    for (int64_t i = 1; i < C; ++i) {
+        at::Tensor row = attn.select(-2, i).slice(-1, 0, i).clone();
+        at::Tensor sub = attn.slice(-2, 0, i).slice(-1, 0, i).clone();
+        attn.select(-2, i).slice(-1, 0, i).copy_(row + (row.unsqueeze(-1) * sub).sum(-2));
+    }
+    attn = attn + at::eye(C, attn.options());
+
+    at::Tensor valProj = at::matmul(attn, vBeta);
+    at::Tensor kCumdecay = at::matmul(attn, kBeta * g.exp().unsqueeze(-1));
+
+    at::Tensor state = at::zeros({B, H, Dk, Dv}, valProj.options());
+    at::Tensor coreOut = at::zeros_like(valProj);
+
+    for (int64_t i = 0; i < numChunks; ++i) {
+        at::Tensor qi = query.select(2, i);
+        at::Tensor ki = key.select(2, i);
+        at::Tensor vi = valProj.select(2, i);
+        at::Tensor gi = g.select(2, i);
+        at::Tensor dmi = decayMask.select(2, i);
+
+        at::Tensor chunkAttn = (at::matmul(qi, ki.transpose(-1, -2)) * dmi).masked_fill(maskDiag1, 0.0);
+        at::Tensor vPrime = at::matmul(kCumdecay.select(2, i), state);
+        at::Tensor vNew = vi - vPrime;
+        at::Tensor attnInter = at::matmul(qi * gi.exp().unsqueeze(-1), state);
+        coreOut.select(2, i).copy_(attnInter + at::matmul(chunkAttn, vNew));
+
+        at::Tensor gLast = gi.select(-1, C - 1);
+        at::Tensor kScaled = ki * (gLast.unsqueeze(-1) - gi).exp().unsqueeze(-1);
+        state = state * gLast.exp().unsqueeze(-1).unsqueeze(-1) + at::matmul(kScaled.transpose(-1, -2), vNew);
+    }
+
+    coreOut = coreOut.reshape({B, H, totalL, Dv}).slice(2, 0, L).transpose(1, 2).contiguous().to(initialDtype);
+    return boxTensor(std::move(coreOut));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_convTranspose2d(
+    JNIEnv* env, jclass,
+    jlong input, jlong weight, jlong bias,
+    jlong strideH, jlong strideW,
+    jlong padH, jlong padW,
+    jlong outPadH, jlong outPadW,
+    jlong dilH, jlong dilW,
+    jlong groups
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    const auto& w = unboxTensor(weight);
+    at::Tensor wCast = (w.device() == x.device() && w.scalar_type() == x.scalar_type())
+        ? w : w.to(x.options());
+    std::optional<at::Tensor> bOpt;
+    if (bias != 0) {
+        const auto& b = unboxTensor(bias);
+        bOpt = (b.device() == x.device() && b.scalar_type() == x.scalar_type())
+            ? b : b.to(x.options());
+    }
+    return boxTensor(at::conv_transpose2d(
+        x, wCast, bOpt,
+        {strideH, strideW},
+        {padH, padW},
+        {outPadH, outPadW},
+        groups,
+        {dilH, dilW}
+    ));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_maxPool2d(
+    JNIEnv* env, jclass, jlong input, jlong kH, jlong kW, jlong sH, jlong sW, jlong pH, jlong pW
+) {
+    KOMFY_TRY
+    return boxTensor(at::max_pool2d(unboxTensor(input), {kH, kW}, {sH, sW}, {pH, pW}));
+    KOMFY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fftLowPass2d(
+    JNIEnv* env, jclass, jlong input, jdouble cutoff
+) {
+    KOMFY_TRY
+    const auto& x = unboxTensor(input);
+    if (cutoff >= 0.5) {
+        return boxTensor(x.clone());
+    }
+    auto origDtype = x.scalar_type();
+    at::Tensor x32 = x.to(at::kFloat);
+    int64_t H = x32.size(-2);
+    int64_t W = x32.size(-1);
+    at::Tensor freq = at::fft_rfft2(x32, std::nullopt, {-2, -1}, "ortho");
+    auto opts = at::TensorOptions().device(x32.device()).dtype(at::kFloat);
+    at::Tensor fy = at::fft_fftfreq(H, 1.0, opts).unsqueeze(1);
+    at::Tensor fx = at::fft_rfftfreq(W, 1.0, opts).unsqueeze(0);
+    at::Tensor radius = at::sqrt(fy * fy + fx * fx);
+    const double c = std::max(cutoff, 1e-6);
+    at::Tensor mask = 1.0 / (1.0 + at::pow(radius / c, 4.0));
+    at::Tensor filtered = freq * mask;
+    at::Tensor out = at::fft_irfft2(filtered, std::optional<at::IntArrayRef>({H, W}), {-2, -1}, "ortho");
+    return boxTensor(out.to(origDtype));
+    KOMFY_CATCH(0)
+}
+
+} // extern "C"

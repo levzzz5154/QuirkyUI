@@ -1,0 +1,871 @@
+package ai.komfyui.ui.overlays
+
+import ai.komfyui.ui.state.GraphEditorState
+import ai.komfyui.ui.theme.LiteGraphTheme
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import java.awt.Cursor
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.awt.FileDialog
+import java.awt.Frame
+import java.io.File
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+/**
+ * Floating top-center execution progress bar (detached from nodes) with
+ * completed/total steps, live it/s or s/it rate, ETA, and elapsed time.
+ */
+@Composable
+fun TopExecutionProgressBar(
+    state: GraphEditorState,
+    modifier: Modifier = Modifier,
+) {
+    val active = state.isExecuting || state.runningNodeId != null || state.progressMax > 0
+    if (!active) return
+
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(active) {
+        while (active) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+
+    val activeNode = state.runningNodeId?.let { nid -> state.nodes.firstOrNull { it.id == nid } }
+    val nodeLabel = activeNode?.let { "${it.title} (#${it.id})" } ?: "Executing..."
+    val hasSteps = state.progressMax > 0
+    val completed = state.progressValue.coerceIn(0, state.progressMax.coerceAtLeast(0))
+    val total = state.progressMax.coerceAtLeast(0)
+    val frac = if (hasSteps) (completed.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val secPerIt: Double? = state.smoothedSecPerIt ?: run {
+        if (hasSteps && completed >= 2 && state.progressStartMs > 0L && nowMs > state.progressStartMs + 100L) {
+            ((nowMs - state.progressStartMs) / 1000.0) / (completed - 1).toDouble()
+        } else null
+    }
+
+    val rateText = secPerIt?.takeIf { it > 0.0001 }?.let { spi ->
+        val ips = 1.0 / spi
+        if (ips >= 1.0) "%.2f it/s".format(ips) else "%.2f s/it".format(spi)
+    }
+
+    val etaText = if (hasSteps && secPerIt != null && secPerIt > 0.0) {
+        val remaining = (total - completed).coerceAtLeast(0)
+        "ETA ${formatDurationSec((remaining * secPerIt).roundToLong())}"
+    } else null
+
+    val elapsedSec = if (state.executionStartMs > 0L) {
+        ((nowMs - state.executionStartMs).coerceAtLeast(0L) / 1000L)
+    } else 0L
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .width(480.dp)
+            .shadow(10.dp, RoundedCornerShape(7.dp))
+            .clip(RoundedCornerShape(7.dp))
+            .background(LiteGraphTheme.PanelBg)
+            .border(1.dp, LiteGraphTheme.PanelBorder, RoundedCornerShape(7.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(LiteGraphTheme.NodeExecutingBorder)
+            )
+            Text(
+                text = nodeLabel,
+                color = LiteGraphTheme.TextPrimary,
+                fontSize = 12.sp,
+                lineHeight = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasSteps) {
+                Text(
+                    text = "$completed/$total",
+                    color = LiteGraphTheme.TextPrimary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            if (rateText != null) {
+                Text(
+                    text = rateText,
+                    color = LiteGraphTheme.AccentBlue,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            if (etaText != null) {
+                Text(
+                    text = etaText,
+                    color = LiteGraphTheme.AccentGreen,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Text(
+                text = formatDurationSec(elapsedSec),
+                color = LiteGraphTheme.TextSecondary,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(LiteGraphTheme.WidgetBg)
+            ) {
+                if (hasSteps) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(LiteGraphTheme.AccentBlue)
+                    )
+                } else {
+                    // Subtle animated indeterminate indicator while loading/decoding
+                    val phase = ((nowMs / 25L) % 100L) / 100f
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.28f)
+                            .offset(x = ((phase * 310f)).dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(LiteGraphTheme.NodeExecutingBorder.copy(alpha = 0.85f))
+                    )
+                }
+            }
+            Text(
+                text = if (hasSteps) "${(frac * 100f).roundToInt()}%" else "...",
+                color = LiteGraphTheme.TextSecondary,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.width(34.dp),
+            )
+        }
+    }
+}
+
+private fun formatDurationSec(totalSec: Long): String {
+    val s = totalSec.coerceAtLeast(0L)
+    val h = s / 3600L
+    val m = (s % 3600L) / 60L
+    val rem = s % 60L
+    return if (h > 0L) "%d:%02d:%02d".format(h, m, rem) else "%02d:%02d".format(m, rem)
+}
+
+/**
+ * Classic ComfyUI Nodes 1.0 floating right-hand menu panel + top status HUD.
+ */
+@Composable
+fun ClassicFloatingQueuePanel(
+    state: GraphEditorState,
+    viewportSize: IntSize,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = modifier
+            .offset {
+                IntOffset(
+                    state.queuePanelOffset.x.roundToInt(),
+                    state.queuePanelOffset.y.roundToInt(),
+                )
+            }
+            .width(224.dp)
+            .shadow(10.dp, RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(8.dp))
+            .background(LiteGraphTheme.PanelBg)
+            .border(1.dp, LiteGraphTheme.PanelBorder, RoundedCornerShape(8.dp))
+            .padding(10.dp),
+    ) {
+        // Draggable Header: grab anywhere on header bar to reposition Queue panel
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .pointerHoverIcon(PointerIcon(Cursor(Cursor.MOVE_CURSOR)))
+                .pointerInput(viewportSize) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        val minX = -(viewportSize.width - 256).coerceAtLeast(0).toFloat()
+                        val maxX = 0f
+                        val minY = 0f
+                        val maxY = (viewportSize.height - 200).coerceAtLeast(0).toFloat()
+                        state.queuePanelOffset = Offset(
+                            x = (state.queuePanelOffset.x + dragAmount.x).coerceIn(minX, maxX),
+                            y = (state.queuePanelOffset.y + dragAmount.y).coerceIn(minY, maxY),
+                        )
+                    }
+                },
+        ) {
+            Text("⠿", color = LiteGraphTheme.TextSecondary, fontSize = 13.sp, modifier = Modifier.padding(end = 5.dp))
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(if (state.connected) LiteGraphTheme.AccentGreen else LiteGraphTheme.AccentRed)
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                "KomfyUI",
+                color = LiteGraphTheme.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "Queue: ${state.queueRemaining}",
+                color = LiteGraphTheme.TextSecondary,
+                fontSize = 11.sp,
+            )
+        }
+
+        // Primary CTA: Queue Prompt
+        Button(
+            onClick = { state.queuePrompt() },
+            colors = ButtonDefaults.buttonColors(containerColor = LiteGraphTheme.AccentBlue),
+            shape = RoundedCornerShape(6.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().height(36.dp),
+        ) {
+            Text("Queue Prompt", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+
+        // Batch count + Cancel (Interrupt)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(28.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(LiteGraphTheme.WidgetBg)
+                    .border(1.dp, LiteGraphTheme.WidgetBorder, RoundedCornerShape(5.dp))
+                    .padding(horizontal = 6.dp),
+            ) {
+                Text("Batch", color = LiteGraphTheme.TextSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text(
+                    "−",
+                    color = LiteGraphTheme.TextPrimary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable { state.batchCount = (state.batchCount - 1).coerceAtLeast(1) }.padding(horizontal = 4.dp),
+                )
+                Text("${state.batchCount}", color = LiteGraphTheme.TextPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text(
+                    "+",
+                    color = LiteGraphTheme.TextPrimary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable { state.batchCount = (state.batchCount + 1).coerceAtMost(32) }.padding(horizontal = 4.dp),
+                )
+            }
+            PanelButton("Cancel", tint = if (state.runningNodeId != null) LiteGraphTheme.AccentRed else null) {
+                scope.launch { state.client.interrupt() }
+            }
+        }
+
+        if (state.queueRemaining > 1) {
+            PanelButton("Clear Pending (${state.queueRemaining - 1})", modifier = Modifier.fillMaxWidth()) {
+                scope.launch { state.client.clearQueue() }
+            }
+        }
+
+        // Unique quick actions (not duplicated in sidebar)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            PanelButton("Fit View", modifier = Modifier.weight(1f)) {
+                state.fitView(viewportSize.width.toFloat(), viewportSize.height.toFloat())
+            }
+            PanelButton("Free VRAM", modifier = Modifier.weight(1f)) {
+                scope.launch {
+                    state.client.freeMemory(unloadModels = true)
+                    state.client.fetchSystemStats()?.let { state.systemStats = it }
+                    state.statusMessage = "Unloaded models & freed VRAM"
+                }
+            }
+        }
+
+        HorizontalDivider(color = LiteGraphTheme.PanelBorder)
+
+        // Live GPU / aimdo readout
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = state.systemStats.deviceName,
+                color = LiteGraphTheme.TextPrimary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (state.systemStats.vramTotalMb > 0) {
+                val used = (state.systemStats.vramTotalMb - state.systemStats.vramFreeMb).coerceAtLeast(0)
+                Text(
+                    text = "VRAM: ${used} / ${state.systemStats.vramTotalMb} MB" +
+                        if (state.systemStats.aimdoActive) "  [aimdo]" else "",
+                    color = LiteGraphTheme.TextSecondary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+
+        // Status / Error line
+        Text(
+            text = state.lastError ?: state.statusMessage,
+            color = if (state.lastError != null) LiteGraphTheme.AccentRed else LiteGraphTheme.TextSecondary,
+            fontSize = 10.sp,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun PanelButton(
+    label: String,
+    tint: Color? = null,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .background(tint ?: LiteGraphTheme.WidgetBg)
+            .border(1.dp, LiteGraphTheme.WidgetBorder, RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+    ) {
+        Text(label, color = LiteGraphTheme.TextPrimary, fontSize = 11.sp, maxLines = 1)
+    }
+}
+
+/**
+ * Classic LiteGraph right-click Context Menu.
+ */
+@Composable
+fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
+    val menu = state.contextMenu ?: return
+    val targetNode = menu.targetNodeId?.let { id -> state.nodes.firstOrNull { it.id == id } }
+    val scope = rememberCoroutineScope()
+
+    val menuWidthPx = 224
+    val approxHeightPx = if (targetNode != null && state.hasEditableImage(targetNode)) 460 else 320
+    val clampedX = menu.screenPos.x.roundToInt().coerceIn(8, (viewportSize.width - menuWidthPx - 8).coerceAtLeast(8))
+    val clampedY = menu.screenPos.y.roundToInt().coerceIn(8, (viewportSize.height - approxHeightPx).coerceAtLeast(8))
+
+    Box(modifier = Modifier.fillMaxSize().clickable { state.contextMenu = null }) {
+        Column(
+            modifier = Modifier
+                .offset { IntOffset(clampedX, clampedY) }
+                .width(218.dp)
+                .shadow(14.dp, RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(6.dp))
+                .background(LiteGraphTheme.PanelBg)
+                .border(1.dp, LiteGraphTheme.PanelBorder, RoundedCornerShape(6.dp))
+                .padding(vertical = 4.dp),
+        ) {
+            if (targetNode != null) {
+                // ---- Subgraph Boundary Node Context Actions ----
+                if (state.isBoundaryNode(targetNode)) {
+                    if (targetNode.type == "SubgraphInput") {
+                        ContextMenuItem("+ Add Subgraph Input", color = Color(0xFF38BDF8)) {
+                            state.addSubgraphInput()
+                            state.contextMenu = null
+                        }
+                    } else {
+                        ContextMenuItem("+ Add Subgraph Output", color = Color(0xFFD8B4FE)) {
+                            state.addSubgraphOutput()
+                            state.contextMenu = null
+                        }
+                    }
+                    if (state.subgraphStack.isNotEmpty()) {
+                        HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                        ContextMenuItem("← Return to Parent Graph") {
+                            state.navigateToBreadcrumb(state.subgraphStack.size - 1)
+                            state.contextMenu = null
+                        }
+                    }
+                } else {
+                // ---- Image Widget & Preview Context Actions ----
+                if (state.hasEditableImage(targetNode)) {
+                    val isLoader = state.isImageLoaderNode(targetNode)
+                    val displayBmp = targetNode.livePreview ?: targetNode.previewImages.lastOrNull()
+                    val hasImageLoaded = displayBmp != null || state.resolveNodeImageRef(targetNode) != null
+
+                    if (hasImageLoaded) {
+                        ContextMenuItem("Open in MaskEditor", color = Color(0xFF38BDF8)) {
+                            state.contextMenu = null
+                            state.openMaskEditorForNode(targetNode.id)
+                        }
+                    }
+                    if (displayBmp != null) {
+                        ContextMenuItem("Open Image (Lightbox)") {
+                            state.lightboxBitmap = displayBmp
+                            state.contextMenu = null
+                        }
+                    }
+                    if (hasImageLoaded) {
+                        ContextMenuItem("Copy Image") {
+                            state.contextMenu = null
+                            state.copyNodeImageToClipboard(targetNode.id)
+                        }
+                        ContextMenuItem("Save Image As...") {
+                            state.contextMenu = null
+                            val defName = state.resolveNodeImageRef(targetNode)?.filename ?: "image.png"
+                            scope.launch {
+                                chooseSaveImageFile(defaultFilename = defName)?.let { dest ->
+                                    state.saveNodeImageToFile(targetNode.id, dest)
+                                }
+                                state.requestCanvasFocus()
+                            }
+                        }
+                    }
+                    if (isLoader) {
+                        ContextMenuItem("Choose / Upload Image...") {
+                            state.contextMenu = null
+                            scope.launch {
+                                chooseImageFile("Choose Image for ${targetNode.title}")?.let { file ->
+                                    state.uploadImageFileToNode(targetNode.id, file)
+                                }
+                                state.requestCanvasFocus()
+                            }
+                        }
+                        ContextMenuItem("Paste Image from Clipboard") {
+                            state.contextMenu = null
+                            state.pasteClipboardImageIntoNode(targetNode.id)
+                        }
+                        if (state.hasMaskApplied(targetNode)) {
+                            ContextMenuItem("Clear Mask", color = Color(0xFFF59E0B)) {
+                                state.contextMenu = null
+                                state.clearMaskOnNode(targetNode.id)
+                            }
+                        }
+                    } else if (hasImageLoaded) {
+                        ContextMenuItem("Send to Load Image") {
+                            state.contextMenu = null
+                            state.sendNodeImageToLoadImage(targetNode.id)
+                        }
+                    }
+                    val localFile = state.resolveNodeLocalImageFile(targetNode)
+                    if (localFile != null) {
+                        ContextMenuItem("Open File Location") {
+                            state.contextMenu = null
+                            openInSystemDesktop(localFile.parentFile ?: localFile)
+                        }
+                    }
+                    HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                }
+                if (state.isSubgraphNode(targetNode)) {
+                    ContextMenuItem("Open Subgraph", color = Color(0xFF38BDF8)) {
+                        state.openSubgraph(targetNode.type, viewportSize.width.toFloat(), viewportSize.height.toFloat())
+                        state.contextMenu = null
+                    }
+                    ContextMenuItem("Unpack Subgraph") {
+                        state.unpackSubgraphNode(targetNode.id)
+                        state.contextMenu = null
+                    }
+                    HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                } else if (!state.isBoundaryNode(targetNode)) {
+                    ContextMenuItem("Convert to Subgraph (Ctrl+G)", color = Color(0xFF38BDF8)) {
+                        if (targetNode.id !in state.selectedNodeIds) {
+                            state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                        }
+                        state.convertSelectionToSubgraph()
+                        state.contextMenu = null
+                    }
+                    HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                }
+                ContextMenuItem("Collapse / Expand") {
+                    state.toggleCollapseNode(targetNode.id)
+                    state.contextMenu = null
+                }
+                ContextMenuItem(if (targetNode.mode == 4) "Unbypass" else "Bypass (Ctrl+B)") {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.toggleBypassSelected()
+                    state.contextMenu = null
+                }
+                ContextMenuItem(if (targetNode.mode == 2) "Unmute" else "Mute (Ctrl+M)") {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.toggleMuteSelected()
+                    state.contextMenu = null
+                }
+                ContextMenuItem("Copy (Ctrl+C)") {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.copySelectedNodes()
+                    state.contextMenu = null
+                }
+                ContextMenuItem("Cut (Ctrl+X)") {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.cutSelectedNodes()
+                    state.contextMenu = null
+                }
+                ContextMenuItem("Clone (Ctrl+D)") {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.cloneSelectedNodes()
+                    state.contextMenu = null
+                }
+                val convertibleWidgets = targetNode.widgets.filter { !it.isConvertedToInput && it.name != "box_data" }
+                val convertibleInputs = targetNode.inputs.filter { it.fromWidget }
+                if (convertibleWidgets.isNotEmpty() || convertibleInputs.isNotEmpty()) {
+                    HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                    for (w in convertibleWidgets.take(4)) {
+                        ContextMenuItem("Convert '${w.name}' to Input") {
+                            state.convertWidgetToInput(targetNode.id, w.name)
+                            state.contextMenu = null
+                        }
+                    }
+                    for (s in convertibleInputs) {
+                        ContextMenuItem("Convert '${s.name}' to Widget") {
+                            state.convertInputToWidget(targetNode.id, s.name)
+                            state.contextMenu = null
+                        }
+                    }
+                }
+                // One-click expose inputs / widgets / outputs when editing inside a subgraph!
+                if (state.activeSubgraphId != null) {
+                    val unlinkedInputs = targetNode.inputs.mapIndexedNotNull { idx, s ->
+                        if (s.linkId == null && !s.isAddPlaceholder) idx to s else null
+                    }
+                    val exposableWidgets = convertibleWidgets.take(3)
+                    val exposableOutputs = targetNode.outputs.mapIndexedNotNull { idx, s ->
+                        if (!s.isAddPlaceholder) idx to s else null
+                    }.take(2)
+                    if (unlinkedInputs.isNotEmpty() || exposableWidgets.isNotEmpty() || exposableOutputs.isNotEmpty()) {
+                        HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                        for ((idx, s) in unlinkedInputs.take(2)) {
+                            ContextMenuItem("Expose '${s.name}' → Subgraph Input", color = Color(0xFF7DD3FC)) {
+                                state.exposeInputToSubgraphInput(targetNode.id, idx)
+                                state.contextMenu = null
+                            }
+                        }
+                        for (w in exposableWidgets) {
+                            ContextMenuItem("Expose '${w.name}' → Subgraph Input", color = Color(0xFF7DD3FC)) {
+                                state.exposeWidgetToSubgraphInput(targetNode.id, w.name)
+                                state.contextMenu = null
+                            }
+                        }
+                        for ((idx, s) in exposableOutputs) {
+                            ContextMenuItem("Expose '${s.name}' → Subgraph Output", color = Color(0xFFD8B4FE)) {
+                                state.exposeOutputToSubgraphOutput(targetNode.id, idx)
+                                state.contextMenu = null
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                ContextMenuItem("Delete", color = LiteGraphTheme.AccentRed) {
+                    if (targetNode.id !in state.selectedNodeIds) {
+                        state.selectedNodeIds.clear(); state.selectedNodeIds.add(targetNode.id)
+                    }
+                    state.deleteSelectedNodes()
+                    state.contextMenu = null
+                }
+                }
+            } else {
+                ContextMenuItem("Add Node...") {
+                    state.pendingLinkConnection = null
+                    state.searchAnchorScreenPos = menu.screenPos
+                    state.searchSpawnWorldPos = menu.worldPos
+                    state.showSearchBox = true
+                    state.contextMenu = null
+                }
+                if (state.hasClipboard) {
+                    ContextMenuItem("Paste (Ctrl+V)") {
+                        state.pasteClipboard(menu.worldPos)
+                        state.contextMenu = null
+                    }
+                }
+                ContextMenuItem("Add Reroute") {
+                    state.addNode("Reroute", menu.worldPos.x, menu.worldPos.y)
+                    state.contextMenu = null
+                }
+                ContextMenuItem("Add Note") {
+                    state.addNode("Note", menu.worldPos.x, menu.worldPos.y)
+                    state.contextMenu = null
+                }
+                ContextMenuItem("Add Group") {
+                    state.addGroupAroundSelection()
+                    state.contextMenu = null
+                }
+                HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                ContextMenuItem("Fit View") {
+                    state.fitView(viewportSize.width.toFloat(), viewportSize.height.toFloat())
+                    state.contextMenu = null
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun ContextMenuItem(label: String, color: Color = LiteGraphTheme.TextPrimary, onClick: () -> Unit) {
+    var hovered by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (hovered) LiteGraphTheme.AccentBlue.copy(alpha = 0.25f) else Color.Transparent)
+            .onPointerEvent(PointerEventType.Enter) { hovered = true }
+            .onPointerEvent(PointerEventType.Exit) { hovered = false }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(label, color = color, fontSize = 11.5.sp, lineHeight = 14.sp)
+    }
+}
+
+/**
+ * Slide-over History & Output Gallery drawer.
+ */
+@Composable
+fun HistoryDrawerOverlay(state: GraphEditorState, modifier: Modifier = Modifier) {
+    if (!state.showHistoryPanel) return
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        state.historyItems = state.client.fetchHistory()
+    }
+
+    Column(
+        modifier = modifier
+            .width(300.dp)
+            .fillMaxHeight()
+            .background(LiteGraphTheme.PanelBg)
+            .border(1.dp, LiteGraphTheme.PanelBorder)
+            .padding(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("History", color = LiteGraphTheme.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(
+                "Refresh",
+                color = LiteGraphTheme.AccentBlue,
+                fontSize = 10.5.sp,
+                modifier = Modifier
+                    .clickable { scope.launch { state.historyItems = state.client.fetchHistory() } }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            Text("✕", color = LiteGraphTheme.TextSecondary, modifier = Modifier.clickable { state.showHistoryPanel = false }.padding(4.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        val historyListState = rememberLazyListState()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = historyListState,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(end = 10.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+            items(state.historyItems) { item ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(LiteGraphTheme.WidgetBg)
+                        .padding(8.dp),
+                ) {
+                    Text("${item.promptId.take(8)} — ${item.status}", color = LiteGraphTheme.TextSecondary, fontSize = 11.sp)
+                    Spacer(Modifier.height(6.dp))
+                    for (ref in item.images) {
+                        val key = "${ref.type}/${ref.subfolder}/${ref.filename}"
+                        val bmp = state.imageCache[key]
+                        LaunchedEffect(key) {
+                            if (bmp == null) {
+                                state.client.fetchImage(ref)?.let { state.putCachedImage(key, it) }
+                            }
+                        }
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = ref.filename,
+                                contentScale = ContentScale.FillWidth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable { state.lightboxBitmap = bmp },
+                            )
+                            Text(ref.filename, color = LiteGraphTheme.TextSecondary, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+            }
+            VerticalScrollbar(
+                adapter = rememberScrollbarAdapter(historyListState),
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                style = LiteGraphTheme.ScrollbarStyleDark,
+            )
+        }
+    }
+}
+
+@Composable
+fun ImageLightboxOverlay(state: GraphEditorState) {
+    val bmp = state.lightboxBitmap ?: return
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xCC000000))
+            .clickable { state.lightboxBitmap = null }
+            .padding(32.dp),
+    ) {
+        Image(
+            bitmap = bmp,
+            contentDescription = "Full preview",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+private var lastFileDialogDir: File = File(System.getProperty("user.home"))
+
+internal suspend fun chooseFile(save: Boolean): File? = withContext(Dispatchers.IO) {
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val picked: File? = if (os.contains("linux")) {
+        chooseFileLinuxNative(save)
+    } else {
+        chooseFileAwt(save)
+    }
+    if (picked != null) {
+        picked.parentFile?.takeIf { it.isDirectory }?.let { lastFileDialogDir = it }
+    }
+    picked
+}
+
+private fun chooseFileLinuxNative(save: Boolean): File? {
+    val title = if (save) "Save Workflow JSON" else "Load Workflow JSON or PNG"
+    val desktop = System.getenv("XDG_CURRENT_DESKTOP").orEmpty().lowercase()
+    val hasKdialog = File("/usr/bin/kdialog").canExecute()
+    val hasZenity = File("/usr/bin/zenity").canExecute()
+
+    val startPath = if (save) {
+        File(lastFileDialogDir, "workflow.json").absolutePath
+    } else {
+        lastFileDialogDir.absolutePath + "/"
+    }
+
+    val order = if (desktop.contains("kde") || desktop.contains("plasma")) {
+        listOfNotNull(
+            if (hasKdialog) "kdialog" else null,
+            if (hasZenity) "zenity" else null,
+        )
+    } else {
+        listOfNotNull(
+            if (hasZenity) "zenity" else null,
+            if (hasKdialog) "kdialog" else null,
+        )
+    }
+
+    for (tool in order) {
+        val cmd = when (tool) {
+            "kdialog" -> if (save) {
+                listOf("kdialog", "--title", title, "--getsavefilename", startPath, "*.json|ComfyUI Workflow (*.json)")
+            } else {
+                listOf("kdialog", "--title", title, "--getopenfilename", lastFileDialogDir.absolutePath, "*.json *.png|ComfyUI Workflows (*.json *.png)")
+            }
+            "zenity" -> if (save) {
+                listOf("zenity", "--file-selection", "--save", "--confirm-overwrite", "--title=$title", "--filename=$startPath", "--file-filter=ComfyUI Workflow (*.json) | *.json")
+            } else {
+                listOf("zenity", "--file-selection", "--title=$title", "--filename=$startPath", "--file-filter=ComfyUI Workflows (*.json *.png) | *.json *.png")
+            }
+            else -> continue
+        }
+
+        val result = runCatching {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(false).start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            val code = proc.waitFor()
+            if (code == 0 && out.isNotEmpty()) File(out) else null
+        }.getOrNull()
+
+        // If user cancelled (code 1) or picked a file, don't fall through to a second dialog
+        if (result != null) {
+            return if (save && !result.name.endsWith(".json", ignoreCase = true)) {
+                File(result.parentFile, "${result.name}.json")
+            } else result
+        }
+        return null
+    }
+    return chooseFileAwt(save)
+}
+
+private fun chooseFileAwt(save: Boolean): File? {
+    val dialog = FileDialog(null as Frame?, if (save) "Save Workflow JSON" else "Load Workflow JSON or PNG", if (save) FileDialog.SAVE else FileDialog.LOAD)
+    dialog.directory = lastFileDialogDir.absolutePath
+    if (save) dialog.file = "workflow.json"
+    dialog.isVisible = true
+    val dir = dialog.directory ?: return null
+    val file = dialog.file ?: return null
+    return File(dir, file)
+}
