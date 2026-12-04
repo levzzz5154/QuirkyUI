@@ -39,6 +39,7 @@ class QuirkyServer(
     val port: Int = 8189,
     val registry: NodeRegistry = NodeRegistry().also { BuiltinNodes.registerAll(it) },
     val customNodeManager: CustomNodeManager = CustomNodeManager(registry),
+    val loadCustomNodes: Boolean = true,
 ) : AutoCloseable {
     private val logger = LoggerFactory.getLogger(QuirkyServer::class.java)
     private val sessions = ConcurrentHashMap<String, DefaultWebSocketServerSession>()
@@ -140,18 +141,22 @@ class QuirkyServer(
         if (TorchRuntime.cudaAvailable) {
             AimdoManager.init(0, simpleVramHeadroomBytes = QuirkyRuntimeSettings.aimdoHeadroomMb.toLong() * 1024L * 1024L)
         }
-        val reports = customNodeManager.loadAll()
-        val loadedCustomNodes = reports.sumOf { it.loadedNodes.size }
-        val failedPlugins = reports.count { it.errors.isNotEmpty() }
-        logger.info(
-            "Loaded {} custom node(s) from {} plugin/script file(s) in {} ({} total nodes registered{})",
-            loadedCustomNodes,
-            reports.size,
-            customNodeManager.customNodesDir.absolutePath,
-            registry.all().size,
-            if (failedPlugins > 0) ", $failedPlugins failed" else "",
-        )
-        customNodeManager.startWatching()
+        if (loadCustomNodes) {
+            val reports = customNodeManager.loadAll()
+            val loadedCustomNodes = reports.sumOf { it.loadedNodes.size }
+            val failedPlugins = reports.count { it.errors.isNotEmpty() }
+            logger.info(
+                "Loaded {} custom node(s) from {} plugin/script file(s) in {} ({} total nodes registered{})",
+                loadedCustomNodes,
+                reports.size,
+                customNodeManager.customNodesDir.absolutePath,
+                registry.all().size,
+                if (failedPlugins > 0) ", $failedPlugins failed" else "",
+            )
+            customNodeManager.startWatching()
+        } else {
+            logger.info("Custom nodes disabled (--disable-custom-nodes); {} built-in nodes registered", registry.all().size)
+        }
         val eng = embeddedServer(Netty, host = host, port = port) {
             installQuirkyModule(this, this@QuirkyServer)
         }

@@ -14,6 +14,7 @@ import org.slf4j.LoggerFactory
 fun main(args: Array<String>) {
     val logger = LoggerFactory.getLogger("QuirkyUI")
     var headless = false
+    var disableCustomNodes = false
     var host = "127.0.0.1"
     var port = 8189
     var connectUrl: String? = null
@@ -22,6 +23,7 @@ fun main(args: Array<String>) {
     while (i < args.size) {
         when (args[i]) {
             "--headless" -> headless = true
+            "--disable-custom-nodes" -> disableCustomNodes = true
             "--host" -> if (i + 1 < args.size) host = args[++i]
             "--port" -> if (i + 1 < args.size) port = args[++i].toIntOrNull() ?: port
             "--connect" -> if (i + 1 < args.size) connectUrl = args[++i]
@@ -53,7 +55,7 @@ fun main(args: Array<String>) {
 
     if (headless) {
         logger.info("Starting QuirkyUI in headless ComfyUI-compatible server mode on http://{}:{}", host, port)
-        val server = QuirkyServer(host = host, port = port)
+        val server = QuirkyServer(host = host, port = port, loadCustomNodes = !disableCustomNodes)
         Runtime.getRuntime().addShutdownHook(Thread {
             server.close()
             AimdoManager.shutdown()
@@ -62,7 +64,7 @@ fun main(args: Array<String>) {
         return
     }
 
-    val embeddedServer = QuirkyServer(host = host, port = port).also { it.start(wait = false) }
+    val embeddedServer = QuirkyServer(host = host, port = port, loadCustomNodes = !disableCustomNodes).also { it.start(wait = false) }
     val targetUrl = "http://$host:$port"
     logger.info("Launching QuirkyUI Compose+Skia Desktop UI connected to {}", targetUrl)
 

@@ -31,7 +31,7 @@ QuirkyUI works in **two modes**:
   - **Textual Inversion** (`embedding:<name>`), `CLIPSetLastLayer` (CLIP-skip), and **TAESD** neural live previews (with automatic Fast RGB fallback)
 - **Samplers, Schedulers & Nodes**:
   - **37 built-in samplers**, **13 built-in schedulers**, regional/scheduled conditioning, and inpaint `noiseMask` blending
-  - **130+ built-in core nodes** + **19 bundled Kotlin plugin packs** (`custom_nodes/*.jar`, ~290+ nodes total) + hot-reloadable `*.quirky.kts` scripts
+  - **130+ built-in core nodes** + **18 bundled Kotlin plugin packs** (`custom_nodes/*.jar`, ~290+ nodes total) + hot-reloadable `*.quirky.kts` scripts + built-in **Git/URL** plugin installer
 - **ComfyUI HTTP / WebSocket Server API**:
   - Dual `/` and `/api/*` routes (`/prompt`, `/object_info`, `/queue`, `/history`, `/view` with `preview=` & `channel=`, `/upload/*`, `/models`, `/features`, `/users`, `/userdata`, `/settings`, `/view_metadata/{folder}`, `/jobs`, `/internal/*`, `/ws` with `progress_state`, `feature_flags`, and `PREVIEW_IMAGE_WITH_METADATA`).
 
@@ -50,12 +50,13 @@ QuirkyUI works in **two modes**:
 
 ## Requirements (Linux x86_64)
 
-- **Java 21+** — auto-downloaded (Eclipse Temurin 21 JRE) into `./runtime/jre/` on first launch when using a release tarball; required manually when building from source
-- **CMake 3.22+** & **C++20 compiler** (`g++` / `clang++`) when building from source
-- **LibTorch (C++11 ABI)** — either standalone [LibTorch](https://pytorch.org/get-started/locally/) or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`)
-- **Optional**: NVIDIA CUDA Toolkit (`nvcc`) for fused INT8 CUDA kernels + `comfy-aimdo` (`aimdo.so`) for virtual VRAM streaming
-
-> QuirkyUI automatically detects an existing `~/ComfyUI` installation and reads `extra_model_paths.yaml` (configurable under **Settings → Paths**) so you never need to duplicate model files.
+- **From a Release Tarball (zero manual prerequisites)**:
+  - **Java 21+** is auto-downloaded (Eclipse Temurin 21 JRE, ~50 MB) into `./runtime/jre/` on first launch if not already installed.
+  - **Standalone GPU mode**: NVIDIA GPU (RTX 20xx–50xx) with a recent NVIDIA display driver (`libcuda.so.1`) — **no system CUDA Toolkit or Python required** (`setup-runtime.sh` installs official LibTorch + `comfy-aimdo` + `comfy-kitchen`).
+  - **Remote ComfyUI frontend mode (`--connect`)**: no LibTorch or GPU driver needed.
+- **When Building From Source**:
+  - **JDK 21+**, **CMake 3.22+**, **C++20 compiler** (`g++` / `clang++`), and **LibTorch (C++11 ABI)** or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`).
+  - **Optional**: NVIDIA CUDA Toolkit (`nvcc`) for compiling fused INT8 CUDA kernels.
 
 ---
 
@@ -95,9 +96,21 @@ QuirkyUI works in **two modes**:
 # Headless ComfyUI-compatible server
 ./quirkyui.sh --headless --host 127.0.0.1 --port 8189
 
-# Build a distributable Linux release tarball (pass -PportableCuda=true for multi-GPU fatbin)
+# Build a distributable Linux release tarball (pass -PportableCuda=true for multi-GPU fatbin, -PincludePlugins=false for core-only)
 ./gradlew :quirky-app:packageLinuxTar -PruntimeFlavor=2.10.0+cu128 -PportableCuda=true
 ```
+
+### Model Paths & Directories
+QuirkyUI never requires duplicating model files — all four sources below are merged automatically:
+1. **In-App Settings → Paths**: add any number of model root directories in **ComfyUI**, **A1111**, or **SD.Next** layouts (persisted with live model counts).
+2. **Automatic `~/ComfyUI` detection** (on by default; override via `QUIRKY_COMFYUI_DIR=/path/to/ComfyUI` or toggle off in Settings).
+3. **`extra_model_paths.yaml`**: automatically parsed from QuirkyUI's root, `~/ComfyUI`, or any added ComfyUI root.
+4. **Local `./models/` directory**: drop weights directly into `./models/{checkpoints,diffusion_models,vae,text_encoders,loras,...}`.
+
+### Custom Nodes & Plugins
+- **Install via Git / URL**: open the **Custom Nodes** sidebar → click **Git/URL** and paste a GitHub repo URL or direct `.jar` / `.quirky.kts` link.
+- **Run with built-in nodes only**: `./bin/quirkyui --disable-custom-nodes`
+- **Author your own nodes, samplers, schedulers, model loaders, or UI extensions**: see [docs/CUSTOM_NODES_API.md](docs/CUSTOM_NODES_API.md).
 
 ### Run Verification Test Suite
 ```bash

@@ -102,10 +102,13 @@ val runtimeFlavor: String = (project.findProperty("runtimeFlavor")?.toString()
 val flavorTag: String = runtimeFlavor.substringAfter('+', runtimeFlavor)
 val distFolderName = "quirkyui-${project.version}-linux-x86_64-$flavorTag"
 
+val includePlugins: Boolean = (project.findProperty("includePlugins")?.toString() ?: "true").toBoolean()
+
 val stageLinuxDist by tasks.registering(Sync::class) {
     group = "distribution"
     description = "Stages Linux x86_64 QuirkyUI distribution with runtime installer & native rebuild script"
-    dependsOn("jar", ":buildNative", ":quirky-plugins:installPlugins")
+    dependsOn("jar", ":buildNative")
+    if (includePlugins) dependsOn(":quirky-plugins:installPlugins")
 
     val stageDir = layout.buildDirectory.dir("distributions/$distFolderName")
     into(stageDir)
@@ -115,9 +118,11 @@ val stageLinuxDist by tasks.registering(Sync::class) {
     from(rootProject.layout.projectDirectory.file("native/build/libquirky_native.so")) { into("native") }
     from(rootProject.layout.projectDirectory.file("native/CMakeLists.txt")) { into("native") }
     from(rootProject.layout.projectDirectory.dir("native/src")) { into("native/src") }
-    from(rootProject.layout.projectDirectory.dir("custom_nodes")) {
-        include("*.jar", "*.quirky.kts")
-        into("custom_nodes")
+    if (includePlugins) {
+        from(rootProject.layout.projectDirectory.dir("custom_nodes")) {
+            include("*.jar", "*.quirky.kts")
+            into("custom_nodes")
+        }
     }
     from(rootProject.layout.projectDirectory.file("scripts/setup-runtime.sh")) {
         into("bin")
