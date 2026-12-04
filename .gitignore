@@ -14,5 +14,7 @@ custom_nodes/*.jar
 *.jpg
 *.jpeg
 *.webp
+!docs/*.png
+!docs/*.jpg
 *.log
 .DS_Store

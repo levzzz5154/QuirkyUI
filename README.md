@@ -2,6 +2,8 @@
 
 A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** ComfyUI-compatible desktop node graph and local inference engine for Linux.
 
+![QuirkyUI Desktop Screenshot](docs/screenshot.jpg)
+
 QuirkyUI works in **two modes**:
 1. **Standalone native engine**: runs ComfyUI-format workflows locally on your GPU (or CPU) with zero Python interpreter overhead — using a thin C++20/CUDA JNI bridge to LibTorch, native INT8 W8A8 ConvRot & FP8 kernels, and optional `comfy-aimdo` VBAR virtual VRAM streaming.
 2. **Native desktop client for ComfyUI (`--connect`)**: connects the Compose + Skia Nodes 1.0 desktop frontend directly to any vanilla ComfyUI server (`http://127.0.0.1:8188` or remote).
