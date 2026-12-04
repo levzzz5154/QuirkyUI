@@ -5,6 +5,7 @@ import ai.komfyui.core.ConditioningEntry
 import ai.komfyui.models.samplers.TextEncoderModel
 import ai.komfyui.models.samplers.WeightStore
 import ai.komfyui.models.tokenizers.ClipBpeTokenizer
+import ai.komfyui.models.tokenizers.TextualInversionRegistry
 import ai.komfyui.torch.*
 import kotlin.math.sqrt
 
@@ -19,6 +20,7 @@ class SdxlClipEncoder(
     val tokenizer: ClipBpeTokenizer = ClipBpeTokenizer(),
     val computeDtype: DType = DType.FLOAT16,
     override val name: String = "SDXL Dual-CLIP",
+    val clipSkip: Int = -2,
 ) : TextEncoderModel {
 
     override val weightStore: WeightStore get() = clipGWeights
@@ -27,6 +29,9 @@ class SdxlClipEncoder(
         clipLWeights.close()
         clipGWeights.close()
     }
+
+    override fun withClipSkip(stopAtLayer: Int): TextEncoderModel =
+        SdxlClipEncoder(clipLWeights, clipGWeights, tokenizer, computeDtype, "$name(skip=$stopAtLayer)", clipSkip = stopAtLayer.coerceIn(-12, -1))
 
     private fun buildCausalMask(seqLen: Int, device: Device, dtype: DType): Tensor {
         val mask = FloatArray(seqLen * seqLen) { idx ->
@@ -39,21 +44,104 @@ class SdxlClipEncoder(
 
     private fun quickGelu(x: Tensor): Tensor = x * (x * 1.702).sigmoid()
 
-    private fun encodeClipL(ids: IntArray, device: Device): Tensor = tensorScope {
+    private data class EmbeddedChunk(
+        val ids: IntArray,
+        val weights: FloatArray,
+        val tiOverrides: Map<Int, Tensor>, // token position -> [1, dim] CPU float32 vector
+    )
+
+    private fun tokenizeChunksWithEmbeddings(prompt: String, padTokenId: Int, hiddenDim: Int): List<EmbeddedChunk> {
+        if (!TextualInversionRegistry.hasEmbeddingSyntax(prompt)) {
+            return tokenizer.tokenizeWithWeights(prompt, padTokenId = padTokenId).map { (ids, w) ->
+                EmbeddedChunk(ids, w, emptyMap())
+            }
+        }
+        val pieces = TextualInversionRegistry.parsePromptWithEmbeddings(prompt)
+        val flatTokens = mutableListOf<Triple<Int, Float, Tensor?>>() // (id, weight, optional TiVec[1, D])
+        for (piece in pieces) {
+            when (piece) {
+                is TextualInversionRegistry.PromptPiece.Text -> {
+                    val subIds = tokenizer.encodeRaw(piece.text)
+                    for (tid in subIds) flatTokens.add(Triple(tid, piece.weight, null))
+                }
+                is TextualInversionRegistry.PromptPiece.Embedding -> {
+                    val vecs = piece.embedding.vectorsForDim(hiddenDim)
+                    if (vecs != null) {
+                        val nVecs = vecs.size(0).toInt()
+                        for (vi in 0 until nVecs) {
+                            flatTokens.add(Triple(0, piece.weight, vecs.slice(0, vi.toLong(), vi.toLong() + 1L)))
+                        }
+                    } else {
+                        val fallback = tokenizer.encodeRaw(piece.embedding.name)
+                        for (tid in fallback) flatTokens.add(Triple(tid, piece.weight, null))
+                    }
+                }
+            }
+        }
+        val maxContent = 75
+        val chunks = mutableListOf<EmbeddedChunk>()
+        var offset = 0
+        do {
+            val ids = IntArray(77) { padTokenId }
+            val weights = FloatArray(77) { 1.0f }
+            val overrides = LinkedHashMap<Int, Tensor>()
+            ids[0] = tokenizer.bosTokenId
+            var pos = 1
+            while (pos <= maxContent && offset < flatTokens.size) {
+                val (tid, w, vec) = flatTokens[offset++]
+                ids[pos] = tid
+                weights[pos] = w
+                if (vec != null) overrides[pos] = vec
+                pos++
+            }
+            ids[pos.coerceAtMost(76)] = tokenizer.eosTokenId
+            chunks.add(EmbeddedChunk(ids, weights, overrides))
+        } while (offset < flatTokens.size)
+        return chunks
+    }
+
+    private fun buildTokenEmbeddingsWithOverrides(
+        embWeight: Tensor,
+        ids: IntArray,
+        overrides: Map<Int, Tensor>,
+        device: Device,
+    ): Tensor {
+        val tokIds = Tensor.fromIntArray(ids, 1L, ids.size.toLong()).to(device = device, dtype = DType.INT64)
+        val base = Tensor.embedding(embWeight, tokIds)
+        if (overrides.isEmpty()) return base
+        val parts = mutableListOf<Tensor>()
+        var cursor = 0
+        for (pos in overrides.keys.sorted()) {
+            if (pos > cursor) {
+                parts.add(base.slice(1, cursor.toLong(), pos.toLong()))
+            }
+            val vec = overrides[pos]!!.to(device = device, dtype = computeDtype).unsqueeze(0) // [1, 1, D]
+            parts.add(vec)
+            cursor = pos + 1
+        }
+        if (cursor < ids.size) {
+            parts.add(base.slice(1, cursor.toLong(), ids.size.toLong()))
+        }
+        return Tensor.cat(parts, dim = 1)
+    }
+
+    private fun encodeClipL(ids: IntArray, overrides: Map<Int, Tensor>, device: Device): Tensor = tensorScope {
         val seqLen = ids.size
         val numHeads = 12L
         val headDim = 64L
         val p = "conditioner.embedders.0.transformer.text_model"
-        val tokIds = Tensor.fromIntArray(ids, 1L, seqLen.toLong()).to(device = device, dtype = DType.INT64)
         val posIds = Tensor.arange(seqLen.toLong(), dtype = DType.INT64, device = device).unsqueeze(0)
 
-        val tokEmb = Tensor.embedding(clipLWeights.weight("$p.embeddings.token_embedding.weight", device, computeDtype), tokIds)
+        val tokEmb = buildTokenEmbeddingsWithOverrides(
+            clipLWeights.weight("$p.embeddings.token_embedding.weight", device, computeDtype),
+            ids, overrides, device,
+        )
         val posEmb = Tensor.embedding(clipLWeights.weight("$p.embeddings.position_embedding.weight", device, computeDtype), posIds)
         var x = tokEmb + posEmb
         val causalMask = buildCausalMask(seqLen, device, computeDtype)
 
-        // Penultimate layer (-2) = after layer index 10 (out of 0..11)
-        val targetLayer = 10
+        // Configurable CLIP skip (default -2 -> layer index 10 out of 0..11)
+        val targetLayer = (12 + clipSkip).coerceIn(0, 11)
         for (i in 0..targetLayer) {
             x = tensorScope {
                 val lp = "$p.encoder.layers.$i"
@@ -87,21 +175,24 @@ class SdxlClipEncoder(
         x.float32()
     }
 
-    /** Returns `(penultimateHidden [1, 77, 1280], pooledProjected [1, 1280])`. */
-    private fun encodeClipG(ids: IntArray, device: Device): Pair<Tensor, Tensor> = tensorScope {
+    /** Returns `(clipSkippedHidden [1, 77, 1280], pooledProjected [1, 1280])`. */
+    private fun encodeClipG(ids: IntArray, overrides: Map<Int, Tensor>, device: Device): Pair<Tensor, Tensor> = tensorScope {
         val seqLen = ids.size
         val numHeads = 20L
         val headDim = 64L
         val p = "conditioner.embedders.1.model"
-        val tokIds = Tensor.fromIntArray(ids, 1L, seqLen.toLong()).to(device = device, dtype = DType.INT64)
 
-        val tokEmb = Tensor.embedding(clipGWeights.weight("$p.token_embedding.weight", device, computeDtype), tokIds)
+        val tokEmb = buildTokenEmbeddingsWithOverrides(
+            clipGWeights.weight("$p.token_embedding.weight", device, computeDtype),
+            ids, overrides, device,
+        )
         val posEmb = clipGWeights.weight("$p.positional_embedding", device, computeDtype).slice(0, 0, seqLen.toLong()).unsqueeze(0)
         var x = tokEmb + posEmb
         val causalMask = buildCausalMask(seqLen, device, computeDtype)
 
-        var penultimate: Tensor? = null
+        var selectedHidden: Tensor? = null
         val numLayers = 32
+        val targetLayerG = (numLayers + clipSkip).coerceIn(0, numLayers - 1)
         for (i in 0 until numLayers) {
             x = tensorScope {
                 val lp = "$p.transformer.resblocks.$i"
@@ -140,8 +231,8 @@ class SdxlClipEncoder(
                 )
                 x1 + fc2
             }
-            if (i == numLayers - 2) {
-                penultimate = x.float32()
+            if (i == targetLayerG) {
+                selectedHidden = x.float32()
             }
         }
 
@@ -156,7 +247,7 @@ class SdxlClipEncoder(
         val textProj = clipGWeights.weight("$p.text_projection", device, computeDtype)
         val pooled = pooledRaw.matmul(textProj).float32() // OpenCLIP text_projection is [in, out]
 
-        Pair(penultimate!!, pooled)
+        Pair(selectedHidden!!, pooled)
     }
 
     private fun applyTokenWeights(hidden: Tensor, weights: FloatArray, emptyBaseline: Tensor? = null): Tensor = tensorScope {
@@ -177,8 +268,8 @@ class SdxlClipEncoder(
         VramCoordinator.ensureOnDevice(clipLWeights, device)
         VramCoordinator.ensureOnDevice(clipGWeights, device)
 
-        val chunksL = tokenizer.tokenizeWithWeights(prompt, padTokenId = tokenizer.eosTokenId)
-        val chunksG = tokenizer.tokenizeWithWeights(prompt, padTokenId = 0)
+        val chunksL = tokenizeChunksWithEmbeddings(prompt, padTokenId = tokenizer.eosTokenId, hiddenDim = 768)
+        val chunksG = tokenizeChunksWithEmbeddings(prompt, padTokenId = 0, hiddenDim = 1280)
         val numChunks = maxOf(chunksL.size, chunksG.size)
 
         val (combinedCond, pooledOut) = untrackedScope {
@@ -186,11 +277,11 @@ class SdxlClipEncoder(
                 val condPieces = mutableListOf<Tensor>()
                 var firstPooled: Tensor? = null
                 for (ci in 0 until numChunks) {
-                    val (idsL, wL) = chunksL.getOrElse(ci) { chunksL.last() }
-                    val (idsG, wG) = chunksG.getOrElse(ci) { chunksG.last() }
-                    val hL = applyTokenWeights(encodeClipL(idsL, device), wL)
-                    val (hGRaw, pooled) = encodeClipG(idsG, device)
-                    val hG = applyTokenWeights(hGRaw, wG)
+                    val chL = chunksL.getOrElse(ci) { chunksL.last() }
+                    val chG = chunksG.getOrElse(ci) { chunksG.last() }
+                    val hL = applyTokenWeights(encodeClipL(chL.ids, chL.tiOverrides, device), chL.weights)
+                    val (hGRaw, pooled) = encodeClipG(chG.ids, chG.tiOverrides, device)
+                    val hG = applyTokenWeights(hGRaw, chG.weights)
                     if (ci == 0) firstPooled = pooled
                     condPieces.add(Tensor.cat(listOf(hL, hG), dim = -1)) // [1, 77, 2048]
                 }

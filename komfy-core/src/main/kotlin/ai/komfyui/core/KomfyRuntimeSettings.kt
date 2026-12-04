@@ -8,13 +8,30 @@ import kotlinx.serialization.Serializable
 enum class LatentPreviewMode(val label: String) {
     NONE("None (Fastest, no GPU sync)"),
     FAST_EVERY_2("Fast RGB (Every 2 steps)"),
-    FAST_EVERY_STEP("Fast RGB (Every step)");
+    FAST_EVERY_STEP("Fast RGB (Every step)"),
+    TAESD("TAESD Neural (Auto-fallback to Fast RGB)");
 
     companion object {
         fun fromString(s: String): LatentPreviewMode = when (s.trim().uppercase()) {
             "NONE", "OFF", "DISABLED" -> NONE
             "FAST_EVERY_STEP", "EVERY_STEP", "ALWAYS" -> FAST_EVERY_STEP
+            "TAESD", "NEURAL", "AUTO" -> TAESD
             else -> FAST_EVERY_2
+        }
+    }
+}
+
+@Serializable
+enum class ExecutionCacheMode(val label: String) {
+    CLASSIC("Classic (Current Workflow)"),
+    LRU("LRU (Cross-Workflow Bounded)"),
+    NONE("None (Always Recompute)");
+
+    companion object {
+        fun fromString(s: String): ExecutionCacheMode = when (s.trim().uppercase()) {
+            "LRU" -> LRU
+            "NONE", "OFF", "DISABLED" -> NONE
+            else -> CLASSIC
         }
     }
 }
@@ -71,6 +88,9 @@ data class KomfySettingsDto(
     val aimdoHeadroomMb: Int = 512,
     val offloadAfterPrompt: Boolean = false,
     val emptyCacheBetweenNodes: Boolean = false,
+    val cacheMode: String = ExecutionCacheMode.CLASSIC.name,
+    val cacheLruLimit: Int = 64,
+    val enableCorsHeader: String = "",
 
     // Model Paths & Directories
     val autoDetectLocalComfyUi: Boolean = true,
@@ -92,6 +112,7 @@ data class KomfySettingsDto(
     val showNodeIds: Boolean = true,
     val showProgressBar: Boolean = true,
     val showZoomHud: Boolean = true,
+    val showMinimap: Boolean = true,
     val invertZoomScroll: Boolean = false,
     val zoomSensitivity: Float = 1.12f,
 )
@@ -110,6 +131,9 @@ object KomfyRuntimeSettings {
     @Volatile var aimdoHeadroomMb: Int = 512
     @Volatile var offloadAfterPrompt: Boolean = false
     @Volatile var emptyCacheBetweenNodes: Boolean = false
+    @Volatile var cacheMode: ExecutionCacheMode = ExecutionCacheMode.CLASSIC
+    @Volatile var cacheLruLimit: Int = 64
+    @Volatile var enableCorsHeader: String = ""
 
     @Volatile var autoDetectLocalComfyUi: Boolean = true
     @Volatile var modelRoots: List<ModelRootEntry> = emptyList()
@@ -128,6 +152,7 @@ object KomfyRuntimeSettings {
     @Volatile var showNodeIds: Boolean = true
     @Volatile var showProgressBar: Boolean = true
     @Volatile var showZoomHud: Boolean = true
+    @Volatile var showMinimap: Boolean = true
     @Volatile var invertZoomScroll: Boolean = false
     @Volatile var zoomSensitivity: Float = 1.12f
 
@@ -141,6 +166,9 @@ object KomfyRuntimeSettings {
         aimdoHeadroomMb = aimdoHeadroomMb,
         offloadAfterPrompt = offloadAfterPrompt,
         emptyCacheBetweenNodes = emptyCacheBetweenNodes,
+        cacheMode = cacheMode.name,
+        cacheLruLimit = cacheLruLimit,
+        enableCorsHeader = enableCorsHeader,
         autoDetectLocalComfyUi = autoDetectLocalComfyUi,
         modelRoots = modelRoots,
         outputDirOverride = outputDirOverride,
@@ -156,6 +184,7 @@ object KomfyRuntimeSettings {
         showNodeIds = showNodeIds,
         showProgressBar = showProgressBar,
         showZoomHud = showZoomHud,
+        showMinimap = showMinimap,
         invertZoomScroll = invertZoomScroll,
         zoomSensitivity = zoomSensitivity,
     )
@@ -178,6 +207,9 @@ object KomfyRuntimeSettings {
         aimdoHeadroomMb = dto.aimdoHeadroomMb.coerceIn(128, 8192)
         offloadAfterPrompt = dto.offloadAfterPrompt
         emptyCacheBetweenNodes = dto.emptyCacheBetweenNodes
+        cacheMode = ExecutionCacheMode.fromString(dto.cacheMode)
+        cacheLruLimit = dto.cacheLruLimit.coerceIn(4, 1024)
+        enableCorsHeader = dto.enableCorsHeader.trim()
 
         VramCoordinator.defaultReserveBytes = vramReserveMb.toLong() * 1024L * 1024L
         AimdoManager.setSimpleVramHeadroom(aimdoHeadroomMb.toLong() * 1024L * 1024L)
@@ -205,6 +237,7 @@ object KomfyRuntimeSettings {
         showNodeIds = dto.showNodeIds
         showProgressBar = dto.showProgressBar
         showZoomHud = dto.showZoomHud
+        showMinimap = dto.showMinimap
         invertZoomScroll = dto.invertZoomScroll
         zoomSensitivity = dto.zoomSensitivity.coerceIn(1.03f, 1.40f)
 

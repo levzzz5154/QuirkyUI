@@ -38,6 +38,7 @@ class UiNode(
     outputs: MutableList<UiSlot> = mutableListOf(),
     val widgets: MutableList<UiWidget> = mutableListOf(),
     initialProperties: Map<String, JsonElement> = emptyMap(),
+    pinned: Boolean = false,
 ) {
     val inputs: MutableList<UiSlot> = mutableStateListOf<UiSlot>().apply { addAll(inputs) }
     val outputs: MutableList<UiSlot> = mutableStateListOf<UiSlot>().apply { addAll(outputs) }
@@ -52,8 +53,12 @@ class UiNode(
     var height by mutableStateOf(height)
     var mode by mutableStateOf(mode)
     var collapsed by mutableStateOf(collapsed)
+    var pinned by mutableStateOf(pinned)
     var color by mutableStateOf(color)
     var bgColor by mutableStateOf(bgColor)
+    var lastExecMs by mutableStateOf<Long?>(null)
+    var lastExecCached by mutableStateOf(false)
+    var isMissingType by mutableStateOf(false)
     var previewImages by mutableStateOf<List<ImageBitmap>>(emptyList())
     var previewImageRef by mutableStateOf<ImageRef?>(null)
     var originalUnmaskedImageValue by mutableStateOf<String?>(null)
@@ -87,6 +92,7 @@ class UiSlot(
     linkId: Int? = null,
     val fromWidget: Boolean = false,
     val isAddPlaceholder: Boolean = false,
+    val tooltip: String? = null,
 ) {
     var name by mutableStateOf(name)
     var type by mutableStateOf(type)
@@ -105,6 +111,7 @@ class UiWidget(
     val controlAfterGenerate: Boolean = false,
     controlMode: String = "randomize",
     convertedToInput: Boolean = false,
+    val tooltip: String? = null,
 ) {
     var value by mutableStateOf(value)
     var options by mutableStateOf(options)
@@ -124,6 +131,46 @@ data class GraphContextMenuState(
     val screenPos: Offset,
     val worldPos: Offset,
     val targetNodeId: Int? = null,
+    val targetGroupId: Int? = null,
+    val targetLinkId: Int? = null,
+)
+
+/** Classic LiteGraph / ComfyUI node color presets: (label, headerHex, bodyHex). */
+val NODE_COLOR_PRESETS: List<Triple<String, String, String>> = listOf(
+    Triple("Red", "#4E2222", "#341B1B"),
+    Triple("Brown", "#4B3522", "#33261B"),
+    Triple("Green", "#233B28", "#1B2A1E"),
+    Triple("Blue", "#22334D", "#1B2434"),
+    Triple("Cyan", "#1F4248", "#182D31"),
+    Triple("Purple", "#38254D", "#271B34"),
+    Triple("Magenta", "#4B2240", "#321A2C"),
+    Triple("Olive", "#3F4522", "#2C301A"),
+    Triple("Slate", "#333A45", "#242830"),
+    Triple("Black", "#16171B", "#111216"),
+)
+
+data class WorkflowTabSession(
+    val id: String,
+    val name: String,
+    val workflow: LiteGraphWorkflow = LiteGraphWorkflow(),
+    val panX: Float = 80f,
+    val panY: Float = 60f,
+    val zoom: Float = 0.88f,
+    val dirty: Boolean = false,
+)
+
+/** Classic LiteGraph / ComfyUI group color presets (label to hex). */
+val GROUP_COLOR_PRESETS: List<Pair<String, String>> = listOf(
+    "Blue" to "#3f789e",
+    "Teal" to "#2a6f6b",
+    "Green" to "#3b7a4b",
+    "Olive" to "#6e7a3b",
+    "Amber" to "#a37b2c",
+    "Orange" to "#a85c2d",
+    "Red" to "#9e3f3f",
+    "Purple" to "#6d459e",
+    "Pink" to "#9e3f78",
+    "Slate" to "#4b5563",
 )
 
 /**
@@ -181,10 +228,19 @@ class GraphEditorState(
 
     // Interaction state
     val selectedNodeIds = mutableStateListOf<Int>()
+    var selectedGroupId by mutableStateOf<Int?>(null)
+    var editingGroupTitleId by mutableStateOf<Int?>(null)
+    var editingNodeTitleId by mutableStateOf<Int?>(null)
+    var inspectingNodePropertiesId by mutableStateOf<Int?>(null)
+    var showFindInGraph by mutableStateOf(false)
     var draggingLink by mutableStateOf<DraggingLink?>(null)
     var pendingLinkConnection by mutableStateOf<DraggingLink?>(null)
     var marqueeStartWorld by mutableStateOf<Offset?>(null)
     var marqueeEndWorld by mutableStateOf<Offset?>(null)
+    var cutLineStartWorld by mutableStateOf<Offset?>(null)
+    var cutLineEndWorld by mutableStateOf<Offset?>(null)
+    var hoveredTooltipText by mutableStateOf<String?>(null)
+    var hoveredTooltipScreenPos by mutableStateOf<Offset?>(null)
     var showSearchBox by mutableStateOf(false)
     var searchSpawnWorldPos by mutableStateOf(Offset(200f, 200f))
     var searchAnchorScreenPos by mutableStateOf(Offset(260f, 160f))
@@ -193,9 +249,306 @@ class GraphEditorState(
     var isTextInputFocused by mutableStateOf(false)
     var requestCanvasFocus: () -> Unit = {}
 
+    // Missing nodes warning dialog
+    var missingNodeTypes by mutableStateOf<List<String>>(emptyList())
+    var showMissingNodesDialog by mutableStateOf(false)
+
+    // Auto-Queue & live queue inspection
+    var autoQueueOnChange by mutableStateOf(false)
+    var queueJobs by mutableStateOf(QueueSnapshot())
+    private var autoQueueDebounceJob: Job? = null
+
+    // Multi-tab open workflow sessions
+    val workflowTabs = mutableStateListOf(
+        WorkflowTabSession(id = "tab-1", name = "untitled.json")
+    )
+    var activeTabIndex by mutableStateOf(0)
+    private var nextTabSeq = 2
+
     // External OS drag-and-drop state (images & workflow JSON files)
     var externalDragScreenPos by mutableStateOf<Offset?>(null)
     var externalDragTargetNodeId by mutableStateOf<Int?>(null)
+
+    // Undo / Redo History Engine (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y)
+    data class GraphHistorySnapshot(
+        val workflow: LiteGraphWorkflow,
+        val activeSubgraphPath: List<String>,
+        val selectedNodeIds: Set<Int>,
+        val selectedGroupId: Int?,
+    )
+    private data class GraphHistoryEntry(
+        val snapshot: GraphHistorySnapshot,
+        val label: String,
+    )
+    private data class NodeRuntimeCache(
+        val previewImages: List<ImageBitmap>,
+        val livePreview: ImageBitmap?,
+        val previewImageRef: ImageRef?,
+        val originalUnmaskedImageValue: String?,
+        val extState: Map<String, Any?>,
+        val imageWidgetValue: String?,
+    )
+    private val maxUndoHistory = 100
+    private val undoStack = ArrayDeque<GraphHistoryEntry>()
+    private val redoStack = ArrayDeque<GraphHistoryEntry>()
+    private var undoSuppressionDepth = 0
+    private var activeHistoryTxDepth = 0
+    private var activeHistoryTxBefore: GraphHistorySnapshot? = null
+    private var activeHistoryTxLabel: String? = null
+    private var activeBatchBefore: GraphHistorySnapshot? = null
+    private var activeBatchLabel: String? = null
+    var canUndo by mutableStateOf(false)
+        private set
+    var canRedo by mutableStateOf(false)
+        private set
+    var lastUndoLabel by mutableStateOf<String?>(null)
+        private set
+    var lastRedoLabel by mutableStateOf<String?>(null)
+        private set
+    val undoDepth: Int get() = undoStack.size
+    val redoDepth: Int get() = redoStack.size
+
+    private fun syncUndoRedoState() {
+        canUndo = undoStack.isNotEmpty()
+        canRedo = redoStack.isNotEmpty()
+        lastUndoLabel = undoStack.lastOrNull()?.label
+        lastRedoLabel = redoStack.lastOrNull()?.label
+    }
+
+    private fun currentSubgraphPath(): List<String> = buildList {
+        for (frame in subgraphStack) {
+            frame.subgraphId?.let { add(it) }
+        }
+        activeSubgraphId?.let { add(it) }
+    }
+
+    fun captureHistorySnapshot(): GraphHistorySnapshot {
+        val rawWf = exportLiteGraphWorkflow()
+        val normalizedWf = if (rawWf.definitions != null) {
+            rawWf.copy(definitions = WorkflowDefinitions(rawWf.definitions!!.subgraphs.sortedBy { it.id }))
+        } else rawWf
+        return GraphHistorySnapshot(
+            workflow = normalizedWf,
+            activeSubgraphPath = currentSubgraphPath(),
+            selectedNodeIds = selectedNodeIds.toSet(),
+            selectedGroupId = selectedGroupId,
+        )
+    }
+
+    private fun pushUndoSnapshotIfChanged(before: GraphHistorySnapshot, label: String): Boolean {
+        val after = captureHistorySnapshot()
+        if (before.workflow == after.workflow && before.activeSubgraphPath == after.activeSubgraphPath) {
+            return false
+        }
+        undoStack.addLast(GraphHistoryEntry(before, label))
+        while (undoStack.size > maxUndoHistory) {
+            undoStack.removeFirst()
+        }
+        redoStack.clear()
+        syncUndoRedoState()
+        markActiveTabDirty()
+        scheduleAutoQueueIfEnabled()
+        return true
+    }
+
+    fun commitCapturedSnapshotIfChanged(before: GraphHistorySnapshot?, label: String): Boolean {
+        if (before == null || undoSuppressionDepth > 0 || activeBatchBefore != null || activeHistoryTxDepth > 0) {
+            return false
+        }
+        return pushUndoSnapshotIfChanged(before, label)
+    }
+
+    fun clearUndoHistory() {
+        undoStack.clear()
+        redoStack.clear()
+        activeBatchBefore = null
+        activeBatchLabel = null
+        syncUndoRedoState()
+    }
+
+    fun <T> withoutUndoRecording(block: () -> T): T {
+        undoSuppressionDepth++
+        try {
+            return block()
+        } finally {
+            undoSuppressionDepth--
+        }
+    }
+
+    /**
+     * Runs [block] as a single atomic Undo/Redo transaction.
+     * Nested calls coalesce into the outermost transaction or active interactive batch;
+     * no-op edits do not push duplicate snapshots.
+     */
+    fun <T> recordUndoable(label: String, block: () -> T): T {
+        if (undoSuppressionDepth > 0 || activeBatchBefore != null) return block()
+        val isOutermost = activeHistoryTxDepth == 0
+        if (isOutermost) {
+            activeHistoryTxBefore = captureHistorySnapshot()
+            activeHistoryTxLabel = label
+        }
+        activeHistoryTxDepth++
+        try {
+            return block()
+        } finally {
+            activeHistoryTxDepth--
+            if (isOutermost) {
+                val before = activeHistoryTxBefore
+                val lbl = activeHistoryTxLabel ?: label
+                activeHistoryTxBefore = null
+                activeHistoryTxLabel = null
+                if (before != null) {
+                    pushUndoSnapshotIfChanged(before, lbl)
+                }
+            }
+        }
+    }
+
+    /**
+     * Starts an interactive multi-frame gesture batch (e.g. node/group drag, resize, wire reconnect).
+     * Pair with [endUndoBatch] when the gesture ends or cancels.
+     */
+    fun beginUndoBatch(label: String) {
+        if (undoSuppressionDepth > 0) return
+        if (activeBatchBefore == null) {
+            activeBatchBefore = captureHistorySnapshot()
+            activeBatchLabel = label
+        }
+    }
+
+    fun endUndoBatch() {
+        val before = activeBatchBefore ?: return
+        val label = activeBatchLabel ?: "Edit"
+        activeBatchBefore = null
+        activeBatchLabel = null
+        if (undoSuppressionDepth == 0) {
+            pushUndoSnapshotIfChanged(before, label)
+        }
+    }
+
+    private fun restoreHistorySnapshot(snapshot: GraphHistorySnapshot) {
+        val savedPanX = panX
+        val savedPanY = panY
+        val savedZoom = zoom
+        val samePath = currentSubgraphPath() == snapshot.activeSubgraphPath
+        val runtimeCache = if (samePath) {
+            nodes.associate { n ->
+                (n.id to n.type) to NodeRuntimeCache(
+                    previewImages = n.previewImages,
+                    livePreview = n.livePreview,
+                    previewImageRef = n.previewImageRef,
+                    originalUnmaskedImageValue = n.originalUnmaskedImageValue,
+                    extState = n.extState.toMap(),
+                    imageWidgetValue = n.widgets.firstOrNull { it.name == "image" }?.value,
+                )
+            }
+        } else emptyMap()
+
+        withoutUndoRecording {
+            contextMenu = null
+            editingGroupTitleId = null
+            editingNodeTitleId = null
+            draggingLink = null
+            pendingLinkConnection = null
+            marqueeStartWorld = null
+            marqueeEndWorld = null
+            cutLineStartWorld = null
+            cutLineEndWorld = null
+
+            subgraphStack.clear()
+            activeSubgraphId = null
+            subgraphs.clear()
+            snapshot.workflow.definitions?.subgraphs?.forEach { subgraphs[it.id] = it }
+
+            loadCanvasElements(
+                snapshot.workflow.nodes,
+                snapshot.workflow.links,
+                snapshot.workflow.groups,
+                keepUnlinkedConvertedWidgets = true,
+            )
+            nextNodeId = max(snapshot.workflow.lastNodeId, nodes.maxOfOrNull { it.id } ?: 0) + 1
+            nextLinkId = max(snapshot.workflow.lastLinkId, links.maxOfOrNull { it.id } ?: 0) + 1
+
+            // Re-enter nested subgraph stack if the snapshot was captured inside a subgraph
+            for (sgId in snapshot.activeSubgraphPath) {
+                val sg = subgraphs[sgId] ?: break
+                val currentLabel = if (activeSubgraphId == null) {
+                    currentWorkflowName.removeSuffix(".json")
+                } else {
+                    subgraphs[activeSubgraphId]?.name ?: "Subgraph"
+                }
+                val frameNodes = nodes.filter { !isBoundaryNode(it) }.mapIndexed { i, n -> uiNodeToLiteGraph(n, i, links) }
+                subgraphStack.add(
+                    GraphNavFrame(
+                        label = currentLabel,
+                        subgraphId = activeSubgraphId,
+                        nodes = frameNodes,
+                        links = links.map { it.toJsonArray() },
+                        groups = groups.toList(),
+                        lastNodeId = nextNodeId - 1,
+                        lastLinkId = nextLinkId - 1,
+                        panX = savedPanX,
+                        panY = savedPanY,
+                        zoom = savedZoom,
+                    )
+                )
+                loadSubgraphIntoCanvas(sg, keepUnlinkedConvertedWidgets = true)
+                activeSubgraphId = sgId
+            }
+
+            // Preserve runtime previews & extension UI state for surviving nodes so visuals never flash blank
+            if (runtimeCache.isNotEmpty()) {
+                for (n in nodes) {
+                    val cached = runtimeCache[n.id to n.type] ?: continue
+                    val curImgVal = n.widgets.firstOrNull { it.name == "image" }?.value
+                    if (!isImageLoaderNode(n) || curImgVal == cached.imageWidgetValue) {
+                        n.previewImages = cached.previewImages
+                        n.livePreview = cached.livePreview
+                        n.previewImageRef = cached.previewImageRef
+                        n.originalUnmaskedImageValue = cached.originalUnmaskedImageValue
+                    }
+                    if (cached.extState.isNotEmpty()) {
+                        n.extState.putAll(cached.extState)
+                    }
+                    n.height = max(n.height, computeNodeMinHeight(n))
+                }
+            }
+
+            val existingIds = nodes.map { it.id }.toSet()
+            selectedNodeIds.clear()
+            selectedNodeIds.addAll(snapshot.selectedNodeIds.filter { it in existingIds })
+            selectedGroupId = snapshot.selectedGroupId?.takeIf { gid -> groups.any { it.id == gid } }
+            panX = savedPanX
+            panY = savedPanY
+            zoom = savedZoom
+            subgraphIoRevision++
+        }
+    }
+
+    fun undo(): Boolean {
+        if (activeBatchBefore != null) endUndoBatch()
+        val entry = undoStack.removeLastOrNull() ?: return false
+        val current = captureHistorySnapshot()
+        redoStack.addLast(GraphHistoryEntry(current, entry.label))
+        restoreHistorySnapshot(entry.snapshot)
+        syncUndoRedoState()
+        statusMessage = "Undid ${entry.label}"
+        return true
+    }
+
+    fun redo(): Boolean {
+        if (activeBatchBefore != null) endUndoBatch()
+        val entry = redoStack.removeLastOrNull() ?: return false
+        val current = captureHistorySnapshot()
+        undoStack.addLast(GraphHistoryEntry(current, entry.label))
+        while (undoStack.size > maxUndoHistory) {
+            undoStack.removeFirst()
+        }
+        restoreHistorySnapshot(entry.snapshot)
+        syncUndoRedoState()
+        statusMessage = "Redid ${entry.label}"
+        return true
+    }
 
     // Node clipboard (for Ctrl+C / Ctrl+X / Ctrl+V and context menu)
     private data class CopiedWidget(val name: String, val value: String, val controlMode: String)
@@ -324,8 +677,10 @@ class GraphEditorState(
         runCatching {
             val fetched = client.fetchObjectInfo()
             schemas = fetched
+            refreshMissingNodeStatus(showDialogIfFound = false)
             client.fetchSystemStats()?.let { systemStats = it }
             historyItems = client.fetchHistory()
+            queueJobs = client.fetchQueue()
             savedWorkflows = client.listWorkflows()
             client.fetchSettings()?.let {
                 settings = it
@@ -354,6 +709,7 @@ class GraphEditorState(
             }
             is ServerEvent.QueueStatus -> {
                 queueRemaining = event.remaining
+                scope.launch { queueJobs = client.fetchQueue() }
             }
             is ServerEvent.ExecutionStart -> {
                 isExecuting = true
@@ -361,6 +717,10 @@ class GraphEditorState(
                 lastError = null
                 progressValue = 0
                 progressMax = 0
+                nodes.forEach {
+                    it.lastExecMs = null
+                    it.lastExecCached = false
+                }
                 val now = System.currentTimeMillis()
                 executionStartMs = now
                 progressStartMs = now
@@ -368,6 +728,24 @@ class GraphEditorState(
                 smoothedSecPerIt = null
                 stepTimingWindow.clear()
                 statusMessage = "Running prompt..."
+            }
+            is ServerEvent.ExecutionCached -> {
+                for (rawId in event.nodeIds) {
+                    val nid = resolveDisplayNodeId(rawId) ?: continue
+                    nodes.firstOrNull { it.id == nid }?.let { n ->
+                        n.lastExecCached = true
+                        if (n.lastExecMs == null) n.lastExecMs = 0L
+                    }
+                }
+            }
+            is ServerEvent.NodeTiming -> {
+                val nid = resolveDisplayNodeId(event.nodeId)
+                if (nid != null) {
+                    nodes.firstOrNull { it.id == nid }?.let { n ->
+                        n.lastExecMs = event.elapsedMs
+                        n.lastExecCached = event.cached
+                    }
+                }
             }
             is ServerEvent.Executing -> {
                 runningNodeId = resolveDisplayNodeId(event.nodeId)
@@ -432,7 +810,9 @@ class GraphEditorState(
                 progressMax = event.max
             }
             is ServerEvent.PreviewFrame -> {
-                val target = nodes.firstOrNull { it.id == runningNodeId }
+                val metaNid = resolveDisplayNodeId(event.nodeId)
+                val target = metaNid?.let { id -> nodes.firstOrNull { it.id == id } }
+                    ?: nodes.firstOrNull { it.id == runningNodeId }
                     ?: nodes.firstOrNull { it.type.contains("Sampler") }
                 target?.livePreview = event.bitmap
             }
@@ -501,14 +881,28 @@ class GraphEditorState(
     }
 
     fun fitView(viewportW: Float, viewportH: Float) {
-        if (nodes.isEmpty()) {
+        val validGroups = groups.filter { it.bounding.size >= 4 }
+        if (nodes.isEmpty() && validGroups.isEmpty()) {
             panX = 80f; panY = 60f; zoom = 0.9f
             return
         }
-        val minX = nodes.minOf { it.x } - 60f
-        val minY = nodes.minOf { it.y } - 60f
-        val maxX = nodes.maxOf { it.x + it.width } + 60f
-        val maxY = nodes.maxOf { it.y + (if (it.collapsed) 30f else it.height) } + 60f
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (n in nodes) {
+            minX = min(minX, n.x)
+            minY = min(minY, n.y)
+            maxX = max(maxX, n.x + n.width)
+            maxY = max(maxY, n.y + (if (n.collapsed) 30f else n.height))
+        }
+        for (g in validGroups) {
+            minX = min(minX, g.bounding[0])
+            minY = min(minY, g.bounding[1])
+            maxX = max(maxX, g.bounding[0] + g.bounding[2])
+            maxY = max(maxY, g.bounding[1] + g.bounding[3])
+        }
+        minX -= 60f; minY -= 60f; maxX += 60f; maxY += 60f
         val graphW = max(200f, maxX - minX)
         val graphH = max(200f, maxY - minY)
         val fitZoom = min((viewportW - 120f) / graphW, (viewportH - 120f) / graphH).coerceIn(0.25f, 1.25f)
@@ -519,7 +913,8 @@ class GraphEditorState(
 
     // ---- Graph Mutation ----
 
-    fun addNode(classType: String, worldX: Float, worldY: Float, presetWidgets: Map<String, String> = emptyMap()): UiNode {
+    fun addNode(classType: String, worldX: Float, worldY: Float, presetWidgets: Map<String, String> = emptyMap()): UiNode =
+        recordUndoable("Add node") {
         val schema = schemas[classType]
         val virtualSpec = frontendExtensions.virtualNode(classType)
         val renderer = frontendExtensions.rendererFor(classType)
@@ -529,7 +924,7 @@ class GraphEditorState(
         val widgets = mutableListOf<UiWidget>()
 
         if (schema != null) {
-            schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type)) }
+            schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip)) }
             schema.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
             schema.widgetInputs().forEach { w ->
                 val defVal = presetWidgets[w.name] ?: when {
@@ -554,6 +949,7 @@ class GraphEditorState(
                         multiline = w.multiline,
                         controlAfterGenerate = w.controlAfterGenerate,
                         controlMode = settings.defaultSeedControl,
+                        tooltip = w.tooltip,
                     )
                 )
             }
@@ -608,27 +1004,27 @@ class GraphEditorState(
         renderer?.onNodeCreated(node, this)
         node.height = computeNodeMinHeight(node)
         nodes.add(node)
-        return node
+        node
     }
 
-    fun convertWidgetToInput(nodeId: Int, widgetName: String): Int? {
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return null
-        val widget = node.widgets.firstOrNull { it.name == widgetName } ?: return null
+    fun convertWidgetToInput(nodeId: Int, widgetName: String): Int? = recordUndoable("Convert to input") {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable null
+        val widget = node.widgets.firstOrNull { it.name == widgetName } ?: return@recordUndoable null
         val existingIdx = node.inputs.indexOfFirst { it.name == widgetName }
         if (existingIdx >= 0) {
             widget.isConvertedToInput = true
-            return existingIdx
+            return@recordUndoable existingIdx
         }
         widget.isConvertedToInput = true
         node.inputs.add(UiSlot(name = widget.name, type = widget.type, linkId = null, fromWidget = true))
         node.height = max(node.height, computeNodeMinHeight(node))
-        return node.inputs.lastIndex
+        node.inputs.lastIndex
     }
 
-    fun convertInputToWidget(nodeId: Int, slotName: String): Boolean {
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return false
+    fun convertInputToWidget(nodeId: Int, slotName: String): Boolean = recordUndoable("Convert to widget") {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable false
         val idx = node.inputs.indexOfFirst { it.name == slotName && it.fromWidget }
-        if (idx < 0) return false
+        if (idx < 0) return@recordUndoable false
         val slot = node.inputs[idx]
         slot.linkId?.let { lid -> links.removeAll { it.id == lid } }
         node.inputs.removeAt(idx)
@@ -641,7 +1037,7 @@ class GraphEditorState(
         }
         node.widgets.firstOrNull { it.name == slotName }?.isConvertedToInput = false
         node.height = max(node.height, computeNodeMinHeight(node))
-        return true
+        true
     }
 
     fun computeNodeMinHeight(node: UiNode): Float {
@@ -680,35 +1076,36 @@ class GraphEditorState(
     fun isCompatibleSlotType(a: String, b: String): Boolean =
         a == "*" || b == "*" || a.equals("ANY", ignoreCase = true) || b.equals("ANY", ignoreCase = true) || a.equals(b, ignoreCase = true)
 
-    fun connect(originNodeId: Int, originSlot: Int, targetNodeId: Int, targetSlot: Int): Boolean {
-        if (originNodeId == targetNodeId) return false
-        val origin = nodes.firstOrNull { it.id == originNodeId } ?: return false
-        val target = nodes.firstOrNull { it.id == targetNodeId } ?: return false
+    fun connect(originNodeId: Int, originSlot: Int, targetNodeId: Int, targetSlot: Int): Boolean =
+        recordUndoable("Connect link") {
+        if (originNodeId == targetNodeId) return@recordUndoable false
+        val origin = nodes.firstOrNull { it.id == originNodeId } ?: return@recordUndoable false
+        val target = nodes.firstOrNull { it.id == targetNodeId } ?: return@recordUndoable false
         var actualOriginSlot = originSlot
         var actualTargetSlot = targetSlot
-        var outSlot = origin.outputs.getOrNull(actualOriginSlot) ?: return false
-        var inSlot = target.inputs.getOrNull(actualTargetSlot) ?: return false
+        var outSlot = origin.outputs.getOrNull(actualOriginSlot) ?: return@recordUndoable false
+        var inSlot = target.inputs.getOrNull(actualTargetSlot) ?: return@recordUndoable false
 
         // Dragging to/from SubgraphInput's "+ Add Input" placeholder automatically creates a typed input!
         if (origin.type == "SubgraphInput" && outSlot.isAddPlaceholder) {
             val newName = inSlot.name.ifBlank { inSlot.type }
             val createdIdx = addSubgraphInput(name = newName, type = inSlot.type)
-            if (createdIdx < 0) return false
+            if (createdIdx < 0) return@recordUndoable false
             actualOriginSlot = createdIdx
-            outSlot = origin.outputs.getOrNull(actualOriginSlot) ?: return false
+            outSlot = origin.outputs.getOrNull(actualOriginSlot) ?: return@recordUndoable false
         }
         // Dragging to/from SubgraphOutput's "+ Add Output" placeholder automatically creates a typed output!
         if (target.type == "SubgraphOutput" && inSlot.isAddPlaceholder) {
             val newName = outSlot.name.ifBlank { outSlot.type }
             val createdIdx = addSubgraphOutput(name = newName, type = outSlot.type)
-            if (createdIdx < 0) return false
+            if (createdIdx < 0) return@recordUndoable false
             actualTargetSlot = createdIdx
-            inSlot = target.inputs.getOrNull(actualTargetSlot) ?: return false
+            inSlot = target.inputs.getOrNull(actualTargetSlot) ?: return@recordUndoable false
         }
 
         if (!isCompatibleSlotType(outSlot.type, inSlot.type)) {
             statusMessage = "Type mismatch: ${outSlot.type} -> ${inSlot.type}"
-            return false
+            return@recordUndoable false
         }
 
         // If connecting to a manually added wildcard "*" boundary slot, adopt the concrete type automatically
@@ -737,13 +1134,13 @@ class GraphEditorState(
         frontendExtensions.rendererFor(origin.type)?.onLinksChanged(origin, this)
         frontendExtensions.rendererFor(target.type)?.onLinksChanged(target, this)
         if (activeSubgraphId != null) commitActiveSubgraph()
-        return true
+        true
     }
 
-    fun disconnectInput(nodeId: Int, slotIndex: Int) {
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return
-        val slot = node.inputs.getOrNull(slotIndex) ?: return
-        val lid = slot.linkId ?: return
+    fun disconnectInput(nodeId: Int, slotIndex: Int) = recordUndoable("Disconnect link") {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable
+        val slot = node.inputs.getOrNull(slotIndex) ?: return@recordUndoable
+        val lid = slot.linkId ?: return@recordUndoable
         val removed = links.firstOrNull { it.id == lid }
         links.removeAll { it.id == lid }
         slot.linkId = null
@@ -760,19 +1157,24 @@ class GraphEditorState(
             val n = nodes.firstOrNull { it.id == sid }
             n != null && !isBoundaryNode(n)
         }.toSet()
-        if (toDelete.isEmpty()) return
-        val affectedLinkObjs = links.filter { it.originId in toDelete || it.targetId in toDelete }
-        val removedLinks = affectedLinkObjs.map { it.id }.toSet()
-        val affectedNeighborIds = affectedLinkObjs.flatMap { listOf(it.originId, it.targetId) }.filter { it !in toDelete }.toSet()
-        links.removeAll { it.id in removedLinks }
-        nodes.forEach { n ->
-            n.inputs.forEach { if (it.linkId in removedLinks) it.linkId = null }
+        if (toDelete.isEmpty()) {
+            selectedGroupId?.let { gid -> deleteGroup(gid, deleteNodesToo = false) }
+            return
         }
-        nodes.removeAll { it.id in toDelete }
-        selectedNodeIds.clear()
-        for (nid in affectedNeighborIds) {
-            nodes.firstOrNull { it.id == nid }?.let { neighbor ->
-                frontendExtensions.rendererFor(neighbor.type)?.onLinksChanged(neighbor, this)
+        recordUndoable(if (toDelete.size == 1) "Delete node" else "Delete ${toDelete.size} nodes") {
+            val affectedLinkObjs = links.filter { it.originId in toDelete || it.targetId in toDelete }
+            val removedLinks = affectedLinkObjs.map { it.id }.toSet()
+            val affectedNeighborIds = affectedLinkObjs.flatMap { listOf(it.originId, it.targetId) }.filter { it !in toDelete }.toSet()
+            links.removeAll { it.id in removedLinks }
+            nodes.forEach { n ->
+                n.inputs.forEach { if (it.linkId in removedLinks) it.linkId = null }
+            }
+            nodes.removeAll { it.id in toDelete }
+            selectedNodeIds.clear()
+            for (nid in affectedNeighborIds) {
+                nodes.firstOrNull { it.id == nid }?.let { neighbor ->
+                    frontendExtensions.rendererFor(neighbor.type)?.onLinksChanged(neighbor, this)
+                }
             }
         }
     }
@@ -807,18 +1209,18 @@ class GraphEditorState(
         return copiedNodes.size
     }
 
-    fun cutSelectedNodes(): Int {
+    fun cutSelectedNodes(): Int = recordUndoable("Cut nodes") {
         val count = copySelectedNodes()
         if (count > 0) {
             deleteSelectedNodes()
             statusMessage = "Cut $count node(s)"
         }
-        return count
+        count
     }
 
-    fun pasteClipboard(targetWorldPos: Offset? = null): Int {
-        val clip = nodeClipboard ?: return 0
-        if (clip.nodes.isEmpty()) return 0
+    fun pasteClipboard(targetWorldPos: Offset? = null): Int = recordUndoable("Paste nodes") {
+        val clip = nodeClipboard ?: return@recordUndoable 0
+        if (clip.nodes.isEmpty()) return@recordUndoable 0
 
         val minX = clip.nodes.minOf { it.x }
         val minY = clip.nodes.minOf { it.y }
@@ -865,10 +1267,10 @@ class GraphEditorState(
         selectedNodeIds.clear()
         selectedNodeIds.addAll(createdIds)
         statusMessage = "Pasted ${createdIds.size} node(s)"
-        return createdIds.size
+        createdIds.size
     }
 
-    fun cloneSelectedNodes() {
+    fun cloneSelectedNodes() = recordUndoable("Clone nodes") {
         val prev = nodeClipboard
         val prevStep = pasteOffsetStep
         if (copySelectedNodes() > 0) {
@@ -878,7 +1280,17 @@ class GraphEditorState(
         pasteOffsetStep = prevStep
     }
 
-    fun toggleBypassSelected() {
+    fun toggleBypassSelected() = recordUndoable("Toggle bypass") {
+        if (selectedNodeIds.isEmpty()) {
+            selectedGroupId?.let { gid ->
+                val members = nodesInsideGroup(gid)
+                if (members.isNotEmpty()) {
+                    val allBypassed = members.all { it.mode == 4 }
+                    setGroupNodesMode(gid, if (allBypassed) 0 else 4)
+                }
+            }
+            return@recordUndoable
+        }
         for (id in selectedNodeIds) {
             nodes.firstOrNull { it.id == id }?.let { n ->
                 n.mode = if (n.mode == 4) 0 else 4
@@ -886,7 +1298,17 @@ class GraphEditorState(
         }
     }
 
-    fun toggleMuteSelected() {
+    fun toggleMuteSelected() = recordUndoable("Toggle mute") {
+        if (selectedNodeIds.isEmpty()) {
+            selectedGroupId?.let { gid ->
+                val members = nodesInsideGroup(gid)
+                if (members.isNotEmpty()) {
+                    val allMuted = members.all { it.mode == 2 }
+                    setGroupNodesMode(gid, if (allMuted) 0 else 2)
+                }
+            }
+            return@recordUndoable
+        }
         for (id in selectedNodeIds) {
             nodes.firstOrNull { it.id == id }?.let { n ->
                 n.mode = if (n.mode == 2) 0 else 2
@@ -894,27 +1316,540 @@ class GraphEditorState(
         }
     }
 
-    fun toggleCollapseNode(nodeId: Int) {
+    fun toggleCollapseNode(nodeId: Int) = recordUndoable("Toggle collapse") {
         nodes.firstOrNull { it.id == nodeId }?.let { it.collapsed = !it.collapsed }
     }
 
-    fun addGroupAroundSelection() {
-        val targetNodes = if (selectedNodeIds.isNotEmpty()) {
-            nodes.filter { it.id in selectedNodeIds }
-        } else nodes.toList()
-        if (targetNodes.isEmpty()) return
-        val minX = targetNodes.minOf { it.x } - 30f
-        val minY = targetNodes.minOf { it.y } - 55f
-        val maxX = targetNodes.maxOf { it.x + it.width } + 30f
-        val maxY = targetNodes.maxOf { it.y + it.height } + 30f
-        groups.add(
-            LiteGraphGroup(
-                id = (groups.maxOfOrNull { it.id } ?: 0) + 1,
-                title = "Group ${groups.size + 1}",
-                bounding = listOf(minX, minY, maxX - minX, maxY - minY),
-                color = "#3f789e",
+    fun renameNode(nodeId: Int, newTitle: String) = recordUndoable("Rename node") {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable
+        val fallback = schemas[node.type]?.displayName ?: frontendExtensions.virtualNode(node.type)?.displayName ?: node.type
+        node.title = newTitle.trim().ifBlank { fallback }
+    }
+
+    fun setNodeColor(nodeId: Int, colorHex: String?, bgColorHex: String? = null) = recordUndoable("Change node color") {
+        val targets = if (nodeId in selectedNodeIds && selectedNodeIds.size > 1) {
+            nodes.filter { it.id in selectedNodeIds && !isBoundaryNode(it) }
+        } else {
+            listOfNotNull(nodes.firstOrNull { it.id == nodeId })
+        }
+        for (n in targets) {
+            n.color = colorHex
+            n.bgColor = bgColorHex
+        }
+    }
+
+    fun togglePinNode(nodeId: Int) = recordUndoable("Toggle pin") {
+        val targets = if (nodeId in selectedNodeIds && selectedNodeIds.size > 1) {
+            nodes.filter { it.id in selectedNodeIds && !isBoundaryNode(it) }
+        } else {
+            listOfNotNull(nodes.firstOrNull { it.id == nodeId })
+        }
+        if (targets.isEmpty()) return@recordUndoable
+        val nextPinned = !targets.all { it.pinned }
+        targets.forEach { it.pinned = nextPinned }
+        statusMessage = if (nextPinned) "Pinned ${targets.size} node(s)" else "Unpinned ${targets.size} node(s)"
+    }
+
+    fun setNodeProperty(nodeId: Int, key: String, rawValue: String) = recordUndoable("Edit node property") {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return@recordUndoable
+        val trimmed = rawValue.trim()
+        val parsed: JsonElement = when {
+            trimmed.equals("true", true) -> JsonPrimitive(true)
+            trimmed.equals("false", true) -> JsonPrimitive(false)
+            trimmed.toLongOrNull() != null -> JsonPrimitive(trimmed.toLong())
+            trimmed.toDoubleOrNull() != null -> JsonPrimitive(trimmed.toDouble())
+            (trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")) ->
+                runCatching { WorkflowJson.json.parseToJsonElement(trimmed) }.getOrElse { JsonPrimitive(rawValue) }
+            else -> JsonPrimitive(rawValue)
+        }
+        node.properties[cleanKey] = parsed
+    }
+
+    fun removeNodeProperty(nodeId: Int, key: String) = recordUndoable("Remove node property") {
+        nodes.firstOrNull { it.id == nodeId }?.properties?.remove(key)
+    }
+
+    fun alignSelectedNodes(mode: String) {
+        val sel = nodes.filter { it.id in selectedNodeIds && !isBoundaryNode(it) && !it.pinned }
+        if (sel.size < 2) {
+            statusMessage = "Select 2+ unpinned nodes to align"
+            return
+        }
+        recordUndoable("Align nodes ($mode)") {
+            when (mode) {
+                "left" -> {
+                    val minX = sel.minOf { it.x }
+                    sel.forEach { it.x = minX }
+                }
+                "right" -> {
+                    val maxRight = sel.maxOf { it.x + it.width }
+                    sel.forEach { it.x = maxRight - it.width }
+                }
+                "top" -> {
+                    val minY = sel.minOf { it.y }
+                    sel.forEach { it.y = minY }
+                }
+                "bottom" -> {
+                    val maxBottom = sel.maxOf { it.y + (if (it.collapsed) 30f else it.height) }
+                    sel.forEach { it.y = maxBottom - (if (it.collapsed) 30f else it.height) }
+                }
+                "distribute_h" -> {
+                    if (sel.size >= 3) {
+                        val sorted = sel.sortedBy { it.x }
+                        val leftX = sorted.first().x
+                        val rightEdge = sorted.last().x + sorted.last().width
+                        val totalW = sorted.sumOf { it.width.toDouble() }.toFloat()
+                        val gap = ((rightEdge - leftX) - totalW) / (sorted.size - 1)
+                        var cursor = leftX
+                        for (n in sorted) {
+                            n.x = cursor
+                            cursor += n.width + gap
+                        }
+                    }
+                }
+                "distribute_v" -> {
+                    if (sel.size >= 3) {
+                        val sorted = sel.sortedBy { it.y }
+                        val topY = sorted.first().y
+                        val bottomEdge = sorted.last().y + (if (sorted.last().collapsed) 30f else sorted.last().height)
+                        val totalH = sorted.sumOf { (if (it.collapsed) 30f else it.height).toDouble() }.toFloat()
+                        val gap = ((bottomEdge - topY) - totalH) / (sorted.size - 1)
+                        var cursor = topY
+                        for (n in sorted) {
+                            n.y = cursor
+                            cursor += (if (n.collapsed) 30f else n.height) + gap
+                        }
+                    }
+                }
+            }
+        }
+        statusMessage = "Aligned ${sel.size} nodes ($mode)"
+    }
+
+    fun disconnectLinkById(linkId: Int): Boolean = disconnectLinksByIds(listOf(linkId)) > 0
+
+    fun disconnectLinksByIds(linkIds: Collection<Int>): Int {
+        val idSet = linkIds.toSet()
+        if (idSet.isEmpty()) return 0
+        val matching = links.filter { it.id in idSet }
+        if (matching.isEmpty()) return 0
+        return recordUndoable(if (matching.size == 1) "Disconnect link" else "Cut ${matching.size} links") {
+            val touchedNodeIds = mutableSetOf<Int>()
+            for (l in matching) {
+                touchedNodeIds.add(l.originId)
+                touchedNodeIds.add(l.targetId)
+                nodes.firstOrNull { it.id == l.targetId }?.inputs?.getOrNull(l.targetSlot)?.let { slot ->
+                    if (slot.linkId == l.id) slot.linkId = null
+                }
+            }
+            links.removeAll { it.id in idSet }
+            for (nid in touchedNodeIds) {
+                nodes.firstOrNull { it.id == nid }?.let { n ->
+                    frontendExtensions.rendererFor(n.type)?.onLinksChanged(n, this)
+                }
+            }
+            if (activeSubgraphId != null) commitActiveSubgraph()
+            statusMessage = if (matching.size == 1) "Disconnected link" else "Cut ${matching.size} link(s)"
+            matching.size
+        }
+    }
+
+    fun insertRerouteOnLink(linkId: Int, worldPos: Offset): UiNode? {
+        val link = links.firstOrNull { it.id == linkId } ?: return null
+        return recordUndoable("Insert Reroute") {
+            val reroute = addNode("Reroute", worldPos.x - 44f, worldPos.y - 24f)
+            disconnectLinkById(linkId)
+            connect(link.originId, link.originSlot, reroute.id, 0)
+            connect(reroute.id, 0, link.targetId, link.targetSlot)
+            selectedNodeIds.clear()
+            selectedNodeIds.add(reroute.id)
+            statusMessage = "Inserted Reroute on link #$linkId"
+            reroute
+        }
+    }
+
+    fun focusNodeOnCanvas(nodeId: Int, viewportW: Float, viewportH: Float) {
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return
+        val h = if (node.collapsed) 30f else node.height
+        val cx = node.x + node.width * 0.5f
+        val cy = node.y + h * 0.5f
+        if (zoom < 0.7f) zoom = 0.88f
+        panX = viewportW * 0.5f - cx * zoom
+        panY = viewportH * 0.5f - cy * zoom
+        selectedNodeIds.clear()
+        selectedNodeIds.add(node.id)
+        selectedGroupId = null
+    }
+
+    fun refreshMissingNodeStatus(showDialogIfFound: Boolean = false) {
+        if (schemas.isEmpty()) return
+        val missing = LinkedHashSet<String>()
+        for (n in nodes) {
+            val known = n.type in schemas ||
+                n.type in subgraphs ||
+                isBoundaryNode(n) ||
+                frontendExtensions.virtualNode(n.type) != null
+            n.isMissingType = !known
+            if (!known) missing.add(n.type)
+        }
+        missingNodeTypes = missing.toList()
+        if (showDialogIfFound && missing.isNotEmpty()) {
+            showMissingNodesDialog = true
+        }
+    }
+
+    // ---- Multi-Tab Workflow Sessions ----
+
+    private fun syncActiveTabMeta() {
+        val idx = activeTabIndex.coerceIn(0, (workflowTabs.size - 1).coerceAtLeast(0))
+        if (idx in workflowTabs.indices) {
+            val cur = workflowTabs[idx]
+            if (cur.name != currentWorkflowName) {
+                workflowTabs[idx] = cur.copy(name = currentWorkflowName)
+            }
+        }
+    }
+
+    private fun markActiveTabDirty(dirty: Boolean = true) {
+        val idx = activeTabIndex.coerceIn(0, (workflowTabs.size - 1).coerceAtLeast(0))
+        if (idx in workflowTabs.indices) {
+            val cur = workflowTabs[idx]
+            if (cur.dirty != dirty || cur.name != currentWorkflowName) {
+                workflowTabs[idx] = cur.copy(name = currentWorkflowName, dirty = dirty)
+            }
+        }
+    }
+
+    private fun snapshotActiveTab() {
+        val idx = activeTabIndex.coerceIn(0, (workflowTabs.size - 1).coerceAtLeast(0))
+        if (idx in workflowTabs.indices) {
+            val cur = workflowTabs[idx]
+            workflowTabs[idx] = cur.copy(
+                name = currentWorkflowName,
+                workflow = exportLiteGraphWorkflow(),
+                panX = panX,
+                panY = panY,
+                zoom = zoom,
             )
+        }
+    }
+
+    fun newWorkflowTab(): Int {
+        snapshotActiveTab()
+        val tabId = "tab-${nextTabSeq++}"
+        val tab = WorkflowTabSession(id = tabId, name = "untitled.json")
+        workflowTabs.add(tab)
+        activeTabIndex = workflowTabs.lastIndex
+        newBlankWorkflow()
+        return activeTabIndex
+    }
+
+    fun switchWorkflowTab(index: Int) {
+        if (index !in workflowTabs.indices || index == activeTabIndex) return
+        snapshotActiveTab()
+        activeTabIndex = index
+        val target = workflowTabs[index]
+        withoutUndoRecording {
+            loadLiteGraphWorkflow(target.workflow)
+            currentWorkflowName = target.name
+            panX = target.panX
+            panY = target.panY
+            zoom = target.zoom
+        }
+        statusMessage = "Switched to tab '${target.name}'"
+    }
+
+    fun closeWorkflowTab(index: Int) {
+        if (workflowTabs.size <= 1 || index !in workflowTabs.indices) {
+            newBlankWorkflow()
+            if (workflowTabs.isNotEmpty()) {
+                workflowTabs[0] = workflowTabs[0].copy(name = "untitled.json", workflow = LiteGraphWorkflow(), dirty = false)
+            }
+            return
+        }
+        if (index == activeTabIndex) {
+            val nextIdx = if (index > 0) index - 1 else 1
+            val target = workflowTabs[nextIdx]
+            workflowTabs.removeAt(index)
+            activeTabIndex = if (index > 0) index - 1 else 0
+            withoutUndoRecording {
+                loadLiteGraphWorkflow(target.workflow)
+                currentWorkflowName = target.name
+                panX = target.panX
+                panY = target.panY
+                zoom = target.zoom
+            }
+        } else {
+            workflowTabs.removeAt(index)
+            if (index < activeTabIndex) activeTabIndex--
+        }
+    }
+
+    private fun scheduleAutoQueueIfEnabled() {
+        if (!autoQueueOnChange || !connected) return
+        autoQueueDebounceJob?.cancel()
+        autoQueueDebounceJob = scope.launch {
+            delay(550)
+            if (autoQueueOnChange && !isExecuting && connected) {
+                queuePrompt(front = false)
+            }
+        }
+    }
+
+    // ---- Groups: Hit-Testing, Move, Resize, Rename, Color, Fit, Bypass/Mute, Delete ----
+
+    fun groupHeaderHeight(g: LiteGraphGroup): Float = (g.fontSize * 1.45f).coerceIn(28f, 64f)
+
+    fun nodesInsideGroup(groupId: Int): List<UiNode> {
+        val g = groups.firstOrNull { it.id == groupId } ?: return emptyList()
+        if (g.bounding.size < 4) return emptyList()
+        val gx = g.bounding[0]; val gy = g.bounding[1]
+        val gw = g.bounding[2]; val gh = g.bounding[3]
+        return nodes.filter { n ->
+            if (isBoundaryNode(n)) return@filter false
+            val cx = n.x + n.width * 0.5f
+            val cy = n.y + (if (n.collapsed) 15f else n.height * 0.5f)
+            cx in gx..(gx + gw) && cy in gy..(gy + gh)
+        }
+    }
+
+    fun hitTestGroupResizeCorner(world: Offset, handleWorldSize: Float = 20f): LiteGraphGroup? {
+        var best: LiteGraphGroup? = null
+        var bestArea = Float.MAX_VALUE
+        for (g in groups.asReversed()) {
+            if (g.bounding.size < 4) continue
+            val gx = g.bounding[0]; val gy = g.bounding[1]
+            val gw = g.bounding[2]; val gh = g.bounding[3]
+            if (world.x in (gx + gw - handleWorldSize)..(gx + gw + 4f) &&
+                world.y in (gy + gh - handleWorldSize)..(gy + gh + 4f)
+            ) {
+                val area = gw * gh
+                if (area < bestArea) {
+                    bestArea = area
+                    best = g
+                }
+            }
+        }
+        return best
+    }
+
+    fun hitTestGroupHeader(world: Offset): LiteGraphGroup? {
+        var best: LiteGraphGroup? = null
+        var bestArea = Float.MAX_VALUE
+        for (g in groups.asReversed()) {
+            if (g.bounding.size < 4) continue
+            val gx = g.bounding[0]; val gy = g.bounding[1]
+            val gw = g.bounding[2]; val gh = g.bounding[3]
+            val headerH = groupHeaderHeight(g)
+            if (world.x in gx..(gx + gw) && world.y in gy..(gy + headerH)) {
+                val area = gw * gh
+                if (area < bestArea) {
+                    bestArea = area
+                    best = g
+                }
+            }
+        }
+        return best
+    }
+
+    fun hitTestGroup(world: Offset): LiteGraphGroup? {
+        // Prefer innermost (smallest area) group if nested
+        var best: LiteGraphGroup? = null
+        var bestArea = Float.MAX_VALUE
+        for (g in groups.asReversed()) {
+            if (g.bounding.size < 4) continue
+            val gx = g.bounding[0]; val gy = g.bounding[1]
+            val gw = g.bounding[2]; val gh = g.bounding[3]
+            if (world.x in gx..(gx + gw) && world.y in gy..(gy + gh)) {
+                val area = gw * gh
+                if (area < bestArea) {
+                    bestArea = area
+                    best = g
+                }
+            }
+        }
+        return best
+    }
+
+    fun addGroupAroundSelection(fallbackWorldPos: Offset? = null): LiteGraphGroup =
+        recordUndoable("Add group") {
+        val targetNodes = if (selectedNodeIds.isNotEmpty()) {
+            nodes.filter { it.id in selectedNodeIds && !isBoundaryNode(it) }
+        } else emptyList()
+
+        val bounds: List<Float> = when {
+            targetNodes.isNotEmpty() -> {
+                val minX = targetNodes.minOf { it.x } - 28f
+                val minY = targetNodes.minOf { it.y } - 56f
+                val maxX = targetNodes.maxOf { it.x + it.width } + 28f
+                val maxY = targetNodes.maxOf { it.y + (if (it.collapsed) 30f else it.height) } + 28f
+                listOf(minX, minY, max(200f, maxX - minX), max(120f, maxY - minY))
+            }
+            fallbackWorldPos != null -> {
+                listOf(fallbackWorldPos.x, fallbackWorldPos.y, 420f, 280f)
+            }
+            nodes.any { !isBoundaryNode(it) } -> {
+                val all = nodes.filter { !isBoundaryNode(it) }
+                val minX = all.minOf { it.x } - 28f
+                val minY = all.minOf { it.y } - 56f
+                val maxX = all.maxOf { it.x + it.width } + 28f
+                val maxY = all.maxOf { it.y + (if (it.collapsed) 30f else it.height) } + 28f
+                listOf(minX, minY, max(200f, maxX - minX), max(120f, maxY - minY))
+            }
+            else -> listOf(120f, 120f, 420f, 280f)
+        }
+        val colorHex = GROUP_COLOR_PRESETS[groups.size % GROUP_COLOR_PRESETS.size].second
+        val created = LiteGraphGroup(
+            id = (groups.maxOfOrNull { it.id } ?: 0) + 1,
+            title = "Group ${groups.size + 1}",
+            bounding = bounds,
+            color = colorHex,
+            fontSize = 24,
         )
+        groups.add(created)
+        selectedGroupId = created.id
+        if (activeSubgraphId != null) commitActiveSubgraph()
+        statusMessage = "Added '${created.title}'"
+        created
+    }
+
+    fun moveGroup(groupId: Int, dx: Float, dy: Float, moveNodes: Boolean = true, capturedNodeIds: Set<Int>? = null) {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return
+        val g = groups[idx]
+        if (g.bounding.size < 4) return
+        val nodeIdsToMove = if (moveNodes) {
+            capturedNodeIds ?: nodesInsideGroup(groupId).map { it.id }.toSet()
+        } else emptySet()
+
+        groups[idx] = g.copy(bounding = listOf(g.bounding[0] + dx, g.bounding[1] + dy, g.bounding[2], g.bounding[3]))
+        if (nodeIdsToMove.isNotEmpty()) {
+            for (n in nodes) {
+                if (n.id in nodeIdsToMove) {
+                    n.x += dx
+                    n.y += dy
+                }
+            }
+        }
+    }
+
+    fun snapGroupToGrid(groupId: Int, moveNodes: Boolean = false, capturedNodeIds: Set<Int> = emptySet()) {
+        if (!settings.snapToGrid) return
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return
+        val g = groups[idx]
+        if (g.bounding.size < 4) return
+        val step = settings.gridSize.coerceIn(5, 100).toFloat()
+        val nx = kotlin.math.round(g.bounding[0] / step) * step
+        val ny = kotlin.math.round(g.bounding[1] / step) * step
+        val dx = nx - g.bounding[0]
+        val dy = ny - g.bounding[1]
+        if (dx != 0f || dy != 0f) {
+            groups[idx] = g.copy(bounding = listOf(nx, ny, g.bounding[2], g.bounding[3]))
+            if (moveNodes && capturedNodeIds.isNotEmpty()) {
+                for (n in nodes) {
+                    if (n.id in capturedNodeIds) {
+                        n.x += dx
+                        n.y += dy
+                    }
+                }
+            }
+        }
+    }
+
+    fun resizeGroup(groupId: Int, newW: Float, newH: Float) {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return
+        val g = groups[idx]
+        if (g.bounding.size < 4) return
+        val clampedW = newW.coerceAtLeast(140f)
+        val clampedH = newH.coerceAtLeast(80f)
+        groups[idx] = g.copy(bounding = listOf(g.bounding[0], g.bounding[1], clampedW, clampedH))
+    }
+
+    fun renameGroup(groupId: Int, newTitle: String) = recordUndoable("Rename group") {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return@recordUndoable
+        val clean = newTitle.trim().ifBlank { "Group" }
+        groups[idx] = groups[idx].copy(title = clean)
+        if (activeSubgraphId != null) commitActiveSubgraph()
+    }
+
+    fun setGroupColor(groupId: Int, hexColor: String) = recordUndoable("Change group color") {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return@recordUndoable
+        groups[idx] = groups[idx].copy(color = hexColor)
+        if (activeSubgraphId != null) commitActiveSubgraph()
+    }
+
+    fun setGroupFontSize(groupId: Int, fontSize: Int) = recordUndoable("Change group title size") {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return@recordUndoable
+        groups[idx] = groups[idx].copy(fontSize = fontSize.coerceIn(12, 48))
+        if (activeSubgraphId != null) commitActiveSubgraph()
+    }
+
+    fun fitGroupToNodes(groupId: Int): Boolean = recordUndoable("Fit group to nodes") {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return@recordUndoable false
+        val members = nodesInsideGroup(groupId)
+        if (members.isEmpty()) {
+            statusMessage = "Group has no nodes inside to fit"
+            return@recordUndoable false
+        }
+        val g = groups[idx]
+        val padTop = groupHeaderHeight(g) + 20f
+        val minX = members.minOf { it.x } - 24f
+        val minY = members.minOf { it.y } - padTop
+        val maxX = members.maxOf { it.x + it.width } + 24f
+        val maxY = members.maxOf { it.y + (if (it.collapsed) 30f else it.height) } + 24f
+        groups[idx] = g.copy(bounding = listOf(minX, minY, max(160f, maxX - minX), max(100f, maxY - minY)))
+        if (activeSubgraphId != null) commitActiveSubgraph()
+        statusMessage = "Fit '${g.title}' to ${members.size} node(s)"
+        true
+    }
+
+    fun selectGroupNodes(groupId: Int) {
+        val members = nodesInsideGroup(groupId)
+        selectedNodeIds.clear()
+        selectedNodeIds.addAll(members.map { it.id })
+        selectedGroupId = groupId
+        statusMessage = "Selected ${members.size} node(s) in group"
+    }
+
+    fun setGroupNodesMode(groupId: Int, targetMode: Int) = recordUndoable("Change group node mode") {
+        val members = nodesInsideGroup(groupId)
+        if (members.isEmpty()) return@recordUndoable
+        members.forEach { it.mode = targetMode }
+        if (activeSubgraphId != null) commitActiveSubgraph()
+        val label = when (targetMode) {
+            4 -> "Bypassed"
+            2 -> "Muted"
+            else -> "Enabled"
+        }
+        statusMessage = "$label ${members.size} node(s) in group"
+    }
+
+    fun deleteGroup(groupId: Int, deleteNodesToo: Boolean = false) =
+        recordUndoable(if (deleteNodesToo) "Delete group & nodes" else "Delete group") {
+        val idx = groups.indexOfFirst { it.id == groupId }
+        if (idx < 0) return@recordUndoable
+        val g = groups[idx]
+        val members = if (deleteNodesToo) nodesInsideGroup(groupId) else emptyList()
+        groups.removeAt(idx)
+        if (selectedGroupId == groupId) selectedGroupId = null
+        if (editingGroupTitleId == groupId) editingGroupTitleId = null
+        if (deleteNodesToo && members.isNotEmpty()) {
+            selectedNodeIds.clear()
+            selectedNodeIds.addAll(members.map { it.id })
+            deleteSelectedNodes()
+            statusMessage = "Deleted group '${g.title}' and ${members.size} node(s)"
+        } else {
+            statusMessage = "Deleted group '${g.title}'"
+        }
+        if (activeSubgraphId != null) commitActiveSubgraph()
     }
 
     // ---- Subgraphs: Convert, Open/Edit, Breadcrumbs, Unpack ----
@@ -927,14 +1862,14 @@ class GraphEditorState(
         return rawNodeId.substringAfterLast(':').toIntOrNull()
     }
 
-    fun convertSelectionToSubgraph(name: String? = null): UiNode? {
+    fun convertSelectionToSubgraph(name: String? = null): UiNode? = recordUndoable("Convert to subgraph") {
         val selIds = selectedNodeIds.filter { sid ->
             val n = nodes.firstOrNull { it.id == sid }
             n != null && !isBoundaryNode(n)
         }.toSet()
         if (selIds.isEmpty()) {
             statusMessage = "Select 1+ nodes first to convert to a subgraph"
-            return null
+            return@recordUndoable null
         }
 
         val selNodes = nodes.filter { it.id in selIds }
@@ -1045,7 +1980,7 @@ class GraphEditorState(
         selectedNodeIds.clear()
         selectedNodeIds.add(sgNode.id)
         statusMessage = "Created subgraph '$sgName' (${selNodes.size} nodes, ${sgInputs.size} in / ${sgOutputs.size} out)"
-        return sgNode
+        sgNode
     }
 
     fun openSubgraph(subgraphId: String, viewportW: Float = 1280f, viewportH: Float = 760f) {
@@ -1079,8 +2014,8 @@ class GraphEditorState(
         statusMessage = "Editing subgraph '${sg.name}' (click breadcrumb to return)"
     }
 
-    private fun loadSubgraphIntoCanvas(sg: SubgraphDefinition) {
-        loadCanvasElements(sg.nodes, sg.links, sg.groups)
+    private fun loadSubgraphIntoCanvas(sg: SubgraphDefinition, keepUnlinkedConvertedWidgets: Boolean = false) {
+        loadCanvasElements(sg.nodes, sg.links, sg.groups, keepUnlinkedConvertedWidgets = keepUnlinkedConvertedWidgets)
 
         // Add Subgraph Input & Output boundary nodes (each with a live "+ Add Input/Output" wildcard slot!)
         val inB = sg.inputNode.bounding
@@ -1212,10 +2147,10 @@ class GraphEditorState(
         }
     }
 
-    fun renameActiveSubgraph(newName: String) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        val clean = newName.trim().ifBlank { return }
+    fun renameActiveSubgraph(newName: String) = recordUndoable("Rename subgraph") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        val clean = newName.trim().ifBlank { return@recordUndoable }
         val updated = existing.copy(name = clean)
         subgraphs[sgId] = updated
         syncSubgraphInstancesInParents(updated)
@@ -1223,10 +2158,10 @@ class GraphEditorState(
         statusMessage = "Renamed subgraph to '$clean'"
     }
 
-    fun addSubgraphInput(name: String? = null, type: String = "*"): Int {
-        val sgId = activeSubgraphId ?: return -1
-        val existing = subgraphs[sgId] ?: return -1
-        val inNode = nodes.firstOrNull { it.id == existing.inputNode.id } ?: return -1
+    fun addSubgraphInput(name: String? = null, type: String = "*"): Int = recordUndoable("Add subgraph input") {
+        val sgId = activeSubgraphId ?: return@recordUndoable -1
+        val existing = subgraphs[sgId] ?: return@recordUndoable -1
+        val inNode = nodes.firstOrNull { it.id == existing.inputNode.id } ?: return@recordUndoable -1
         val slotName = uniqueSlotName(name ?: "input_${existing.inputs.size + 1}", existing.inputs.map { it.name })
         val newSlot = SubgraphIoSlot(id = "in_${java.util.UUID.randomUUID().toString().take(6)}", name = slotName, type = type)
         val insertIdx = existing.inputs.size
@@ -1242,13 +2177,13 @@ class GraphEditorState(
         syncSubgraphInstancesInParents(subgraphs[sgId]!!)
         subgraphIoRevision++
         statusMessage = "Added subgraph input '$slotName' ($type)"
-        return insertIdx
+        insertIdx
     }
 
-    fun addSubgraphOutput(name: String? = null, type: String = "*"): Int {
-        val sgId = activeSubgraphId ?: return -1
-        val existing = subgraphs[sgId] ?: return -1
-        val outNode = nodes.firstOrNull { it.id == existing.outputNode.id } ?: return -1
+    fun addSubgraphOutput(name: String? = null, type: String = "*"): Int = recordUndoable("Add subgraph output") {
+        val sgId = activeSubgraphId ?: return@recordUndoable -1
+        val existing = subgraphs[sgId] ?: return@recordUndoable -1
+        val outNode = nodes.firstOrNull { it.id == existing.outputNode.id } ?: return@recordUndoable -1
         val slotName = uniqueSlotName(name ?: "output_${existing.outputs.size + 1}", existing.outputs.map { it.name })
         val newSlot = SubgraphIoSlot(id = "out_${java.util.UUID.randomUUID().toString().take(6)}", name = slotName, type = type)
         val insertIdx = existing.outputs.size
@@ -1263,14 +2198,14 @@ class GraphEditorState(
         syncSubgraphInstancesInParents(subgraphs[sgId]!!)
         subgraphIoRevision++
         statusMessage = "Added subgraph output '$slotName' ($type)"
-        return insertIdx
+        insertIdx
     }
 
-    fun renameSubgraphInput(index: Int, newName: String) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.inputs.indices) return
-        val clean = newName.trim().ifBlank { return }
+    fun renameSubgraphInput(index: Int, newName: String) = recordUndoable("Rename subgraph input") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.inputs.indices) return@recordUndoable
+        val clean = newName.trim().ifBlank { return@recordUndoable }
         val updatedInputs = existing.inputs.toMutableList().also { it[index] = it[index].copy(name = clean) }
         val inNode = nodes.firstOrNull { it.id == existing.inputNode.id }
         if (inNode != null && index in inNode.outputs.indices && !inNode.outputs[index].isAddPlaceholder) {
@@ -1284,11 +2219,11 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun renameSubgraphOutput(index: Int, newName: String) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.outputs.indices) return
-        val clean = newName.trim().ifBlank { return }
+    fun renameSubgraphOutput(index: Int, newName: String) = recordUndoable("Rename subgraph output") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.outputs.indices) return@recordUndoable
+        val clean = newName.trim().ifBlank { return@recordUndoable }
         val updatedOutputs = existing.outputs.toMutableList().also { it[index] = it[index].copy(name = clean) }
         val outNode = nodes.firstOrNull { it.id == existing.outputNode.id }
         if (outNode != null && index in outNode.inputs.indices && !outNode.inputs[index].isAddPlaceholder) {
@@ -1302,10 +2237,10 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun changeSubgraphInputType(index: Int, newType: String) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.inputs.indices) return
+    fun changeSubgraphInputType(index: Int, newType: String) = recordUndoable("Change subgraph input type") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.inputs.indices) return@recordUndoable
         val cleanType = newType.trim().ifBlank { "*" }
         val updatedInputs = existing.inputs.toMutableList().also { it[index] = it[index].copy(type = cleanType) }
         val inNode = nodes.firstOrNull { it.id == existing.inputNode.id }
@@ -1320,10 +2255,10 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun changeSubgraphOutputType(index: Int, newType: String) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.outputs.indices) return
+    fun changeSubgraphOutputType(index: Int, newType: String) = recordUndoable("Change subgraph output type") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.outputs.indices) return@recordUndoable
         val cleanType = newType.trim().ifBlank { "*" }
         val updatedOutputs = existing.outputs.toMutableList().also { it[index] = it[index].copy(type = cleanType) }
         val outNode = nodes.firstOrNull { it.id == existing.outputNode.id }
@@ -1338,12 +2273,12 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun moveSubgraphInput(fromIdx: Int, toIdx: Int) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (fromIdx !in existing.inputs.indices || toIdx !in existing.inputs.indices || fromIdx == toIdx) return
+    fun moveSubgraphInput(fromIdx: Int, toIdx: Int) = recordUndoable("Reorder subgraph input") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (fromIdx !in existing.inputs.indices || toIdx !in existing.inputs.indices || fromIdx == toIdx) return@recordUndoable
         val inNodeId = existing.inputNode.id
-        val inNode = nodes.firstOrNull { it.id == inNodeId } ?: return
+        val inNode = nodes.firstOrNull { it.id == inNodeId } ?: return@recordUndoable
 
         val reordered = existing.inputs.toMutableList().also {
             val item = it.removeAt(fromIdx)
@@ -1372,12 +2307,12 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun moveSubgraphOutput(fromIdx: Int, toIdx: Int) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (fromIdx !in existing.outputs.indices || toIdx !in existing.outputs.indices || fromIdx == toIdx) return
+    fun moveSubgraphOutput(fromIdx: Int, toIdx: Int) = recordUndoable("Reorder subgraph output") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (fromIdx !in existing.outputs.indices || toIdx !in existing.outputs.indices || fromIdx == toIdx) return@recordUndoable
         val outNodeId = existing.outputNode.id
-        val outNode = nodes.firstOrNull { it.id == outNodeId } ?: return
+        val outNode = nodes.firstOrNull { it.id == outNodeId } ?: return@recordUndoable
 
         val reordered = existing.outputs.toMutableList().also {
             val item = it.removeAt(fromIdx)
@@ -1406,12 +2341,12 @@ class GraphEditorState(
         subgraphIoRevision++
     }
 
-    fun removeSubgraphInput(index: Int) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.inputs.indices) return
+    fun removeSubgraphInput(index: Int) = recordUndoable("Remove subgraph input") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.inputs.indices) return@recordUndoable
         val inNodeId = existing.inputNode.id
-        val inNode = nodes.firstOrNull { it.id == inNodeId } ?: return
+        val inNode = nodes.firstOrNull { it.id == inNodeId } ?: return@recordUndoable
         val removedName = existing.inputs[index].name
 
         // Remove inner links originating from this slot and shift higher originSlot indices down
@@ -1438,12 +2373,12 @@ class GraphEditorState(
         statusMessage = "Removed subgraph input '$removedName'"
     }
 
-    fun removeSubgraphOutput(index: Int) {
-        val sgId = activeSubgraphId ?: return
-        val existing = subgraphs[sgId] ?: return
-        if (index !in existing.outputs.indices) return
+    fun removeSubgraphOutput(index: Int) = recordUndoable("Remove subgraph output") {
+        val sgId = activeSubgraphId ?: return@recordUndoable
+        val existing = subgraphs[sgId] ?: return@recordUndoable
+        if (index !in existing.outputs.indices) return@recordUndoable
         val outNodeId = existing.outputNode.id
-        val outNode = nodes.firstOrNull { it.id == outNodeId } ?: return
+        val outNode = nodes.firstOrNull { it.id == outNodeId } ?: return@recordUndoable
         val removedName = existing.outputs[index].name
 
         val removedLinkIds = links.filter { it.targetId == outNodeId && it.targetSlot == index }.map { it.id }.toSet()
@@ -1469,39 +2404,42 @@ class GraphEditorState(
     }
 
     /** One-click expose an inner node's widget (e.g. KSampler.steps / seed) as a Subgraph Input! */
-    fun exposeWidgetToSubgraphInput(nodeId: Int, widgetName: String): Boolean {
-        val sg = activeSubgraph() ?: return false
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return false
-        if (isBoundaryNode(node)) return false
+    fun exposeWidgetToSubgraphInput(nodeId: Int, widgetName: String): Boolean =
+        recordUndoable("Expose widget to subgraph") {
+        val sg = activeSubgraph() ?: return@recordUndoable false
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable false
+        if (isBoundaryNode(node)) return@recordUndoable false
         convertWidgetToInput(nodeId, widgetName)
         val targetSlotIdx = node.inputs.indexOfLast { it.name == widgetName }
-        if (targetSlotIdx < 0) return false
+        if (targetSlotIdx < 0) return@recordUndoable false
         val targetSlot = node.inputs[targetSlotIdx]
         val newInIdx = addSubgraphInput(name = widgetName, type = targetSlot.type)
-        if (newInIdx < 0) return false
-        return connect(sg.inputNode.id, newInIdx, nodeId, targetSlotIdx)
+        if (newInIdx < 0) return@recordUndoable false
+        connect(sg.inputNode.id, newInIdx, nodeId, targetSlotIdx)
     }
 
     /** One-click expose an inner node's input slot as a Subgraph Input! */
-    fun exposeInputToSubgraphInput(nodeId: Int, slotIndex: Int): Boolean {
-        val sg = activeSubgraph() ?: return false
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return false
-        val slot = node.inputs.getOrNull(slotIndex) ?: return false
-        if (isBoundaryNode(node)) return false
+    fun exposeInputToSubgraphInput(nodeId: Int, slotIndex: Int): Boolean =
+        recordUndoable("Expose input to subgraph") {
+        val sg = activeSubgraph() ?: return@recordUndoable false
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable false
+        val slot = node.inputs.getOrNull(slotIndex) ?: return@recordUndoable false
+        if (isBoundaryNode(node)) return@recordUndoable false
         val newInIdx = addSubgraphInput(name = slot.name.ifBlank { slot.type }, type = slot.type)
-        if (newInIdx < 0) return false
-        return connect(sg.inputNode.id, newInIdx, nodeId, slotIndex)
+        if (newInIdx < 0) return@recordUndoable false
+        connect(sg.inputNode.id, newInIdx, nodeId, slotIndex)
     }
 
     /** One-click expose an inner node's output slot as a Subgraph Output! */
-    fun exposeOutputToSubgraphOutput(nodeId: Int, slotIndex: Int): Boolean {
-        val sg = activeSubgraph() ?: return false
-        val node = nodes.firstOrNull { it.id == nodeId } ?: return false
-        val slot = node.outputs.getOrNull(slotIndex) ?: return false
-        if (isBoundaryNode(node)) return false
+    fun exposeOutputToSubgraphOutput(nodeId: Int, slotIndex: Int): Boolean =
+        recordUndoable("Expose output to subgraph") {
+        val sg = activeSubgraph() ?: return@recordUndoable false
+        val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable false
+        val slot = node.outputs.getOrNull(slotIndex) ?: return@recordUndoable false
+        if (isBoundaryNode(node)) return@recordUndoable false
         val newOutIdx = addSubgraphOutput(name = slot.name.ifBlank { slot.type }, type = slot.type)
-        if (newOutIdx < 0) return false
-        return connect(nodeId, slotIndex, sg.outputNode.id, newOutIdx)
+        if (newOutIdx < 0) return@recordUndoable false
+        connect(nodeId, slotIndex, sg.outputNode.id, newOutIdx)
     }
 
     fun commitActiveSubgraph() {
@@ -1551,9 +2489,9 @@ class GraphEditorState(
         statusMessage = if (activeSubgraphId == null) "Returned to root workflow" else "Editing subgraph '${frame.label}'"
     }
 
-    fun unpackSubgraphNode(nodeId: Int): Boolean {
-        val sgNode = nodes.firstOrNull { it.id == nodeId } ?: return false
-        val sgDef = subgraphs[sgNode.type] ?: return false
+    fun unpackSubgraphNode(nodeId: Int): Boolean = recordUndoable("Unpack subgraph") {
+        val sgNode = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable false
+        val sgDef = subgraphs[sgNode.type] ?: return@recordUndoable false
 
         val extIncoming = links.filter { it.targetId == nodeId }
         val extOutgoing = links.filter { it.originId == nodeId }
@@ -1603,7 +2541,7 @@ class GraphEditorState(
         selectedNodeIds.clear()
         selectedNodeIds.addAll(createdIds)
         statusMessage = "Unpacked subgraph '${sgDef.name}' (${createdIds.size} nodes)"
-        return true
+        true
     }
 
     // ---- Serialization: Nodes 1.0 LiteGraph JSON & Executable Prompt ----
@@ -1625,7 +2563,10 @@ class GraphEditorState(
             type = n.type,
             pos = buildJsonArray { add(n.x.toDouble()); add(n.y.toDouble()) },
             size = buildJsonArray { add(n.width.toDouble()); add(n.height.toDouble()) },
-            flags = if (n.collapsed) buildJsonObject { put("collapsed", true) } else JsonObject(emptyMap()),
+            flags = buildJsonObject {
+                if (n.collapsed) put("collapsed", true)
+                if (n.pinned) put("pinned", true)
+            },
             order = order,
             mode = n.mode,
             inputs = n.inputs.mapIndexed { sIdx, s ->
@@ -1649,15 +2590,20 @@ class GraphEditorState(
         )
     }
 
-    private fun liteGraphNodeToUiNode(lg: LiteGraphNode, parsedLinks: List<LiteGraphLink>): UiNode {
+    private fun liteGraphNodeToUiNode(
+        lg: LiteGraphNode,
+        parsedLinks: List<LiteGraphLink>,
+        keepUnlinkedConvertedWidgets: Boolean = false,
+    ): UiNode {
         val (px, py) = lg.posXY()
         val (sw, sh) = lg.sizeWH()
         val schema = schemas[lg.type]
         val virtualSpec = frontendExtensions.virtualNode(lg.type)
         val renderer = frontendExtensions.rendererFor(lg.type)
         val sgDef = subgraphs[lg.type]
+        val schemaInputTooltips = schema?.inputs?.associate { it.name to it.tooltip } ?: emptyMap()
         val inputs = lg.inputs.map {
-            UiSlot(it.name, it.typeString(), it.link, fromWidget = it.widget != null)
+            UiSlot(it.name, it.typeString(), it.link, fromWidget = it.widget != null, tooltip = schemaInputTooltips[it.name])
         }.toMutableList()
         val outputs = lg.outputs.map { UiSlot(it.name, it.typeString()) }.toMutableList()
 
@@ -1669,7 +2615,7 @@ class GraphEditorState(
             if (inputs.isEmpty()) sgDef.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
             if (outputs.isEmpty()) sgDef.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
         } else if (schema != null) {
-            if (inputs.isEmpty()) schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type)) }
+            if (inputs.isEmpty()) schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip)) }
             if (outputs.isEmpty()) schema.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
 
             var wi = 0
@@ -1706,6 +2652,7 @@ class GraphEditorState(
                         controlAfterGenerate = wDef.controlAfterGenerate,
                         controlMode = ctrl,
                         convertedToInput = wDef.name in linkedWidgetNames,
+                        tooltip = wDef.tooltip,
                     )
                 )
             }
@@ -1739,14 +2686,16 @@ class GraphEditorState(
         }
 
         // Remove unlinked converted-widget slots that ComfyUI serialized as widget placeholders without active links
-        // only if the widget is NOT converted; if a slot has a link, keep it!
-        val schemaLinkNames = schema?.linkInputs()?.map { it.name }?.toSet() ?: emptySet()
-        for (s in inputs) {
-            if (s.fromWidget && s.linkId == null && s.name !in schemaLinkNames) {
-                widgets.firstOrNull { it.name == s.name }?.isConvertedToInput = false
+        // only if the widget is NOT converted; if a slot has a link (or during Undo/Redo restore), keep it!
+        if (!keepUnlinkedConvertedWidgets) {
+            val schemaLinkNames = schema?.linkInputs()?.map { it.name }?.toSet() ?: emptySet()
+            for (s in inputs) {
+                if (s.fromWidget && s.linkId == null && s.name !in schemaLinkNames) {
+                    widgets.firstOrNull { it.name == s.name }?.isConvertedToInput = false
+                }
             }
+            inputs.removeAll { it.fromWidget && it.linkId == null && it.name !in schemaLinkNames }
         }
-        inputs.removeAll { it.fromWidget && it.linkId == null && it.name !in schemaLinkNames }
 
         val mergedProps = LinkedHashMap<String, JsonElement>()
         virtualSpec?.defaultProperties?.let { mergedProps.putAll(it) }
@@ -1769,6 +2718,7 @@ class GraphEditorState(
             outputs = outputs,
             widgets = widgets,
             initialProperties = mergedProps,
+            pinned = lg.flags["pinned"]?.jsonPrimitive?.booleanOrNull == true,
         )
         renderer?.onNodeCreated(uiNode, this)
         uiNode.height = max(uiNode.height, computeNodeMinHeight(uiNode))
@@ -1779,17 +2729,29 @@ class GraphEditorState(
         lgNodes: List<LiteGraphNode>,
         rawLinks: List<JsonArray>,
         lgGroups: List<LiteGraphGroup>,
+        keepUnlinkedConvertedWidgets: Boolean = false,
     ) {
         nodes.clear()
         links.clear()
         groups.clear()
         selectedNodeIds.clear()
+        selectedGroupId = null
+        editingGroupTitleId = null
 
         val parsedLinks = rawLinks.mapNotNull { LiteGraphLink.fromJsonArray(it) }
         links.addAll(parsedLinks)
-        groups.addAll(lgGroups)
+        // Ensure every imported ComfyUI group has a unique positive ID (some saved workflows leave id=0)
+        val usedGroupIds = HashSet<Int>()
+        var nextGroupId = (lgGroups.maxOfOrNull { it.id } ?: 0).coerceAtLeast(0) + 1
+        for (rawG in lgGroups) {
+            val gId = if (rawG.id > 0 && usedGroupIds.add(rawG.id)) rawG.id else {
+                while (!usedGroupIds.add(nextGroupId)) nextGroupId++
+                nextGroupId++
+            }
+            groups.add(if (rawG.id == gId) rawG else rawG.copy(id = gId))
+        }
         for (lg in lgNodes) {
-            nodes.add(liteGraphNodeToUiNode(lg, parsedLinks))
+            nodes.add(liteGraphNodeToUiNode(lg, parsedLinks, keepUnlinkedConvertedWidgets = keepUnlinkedConvertedWidgets))
         }
         for (n in nodes) {
             frontendExtensions.rendererFor(n.type)?.onLinksChanged(n, this)
@@ -1822,7 +2784,7 @@ class GraphEditorState(
         )
     }
 
-    fun loadLiteGraphWorkflow(wf: LiteGraphWorkflow) {
+    fun loadLiteGraphWorkflow(wf: LiteGraphWorkflow) = withoutUndoRecording {
         subgraphStack.clear()
         activeSubgraphId = null
         subgraphs.clear()
@@ -1831,11 +2793,14 @@ class GraphEditorState(
         loadCanvasElements(wf.nodes, wf.links, wf.groups)
         nextNodeId = max(wf.lastNodeId, nodes.maxOfOrNull { it.id } ?: 0) + 1
         nextLinkId = max(wf.lastLinkId, links.maxOfOrNull { it.id } ?: 0) + 1
+        clearUndoHistory()
+        refreshMissingNodeStatus(showDialogIfFound = true)
+        markActiveTabDirty(false)
         statusMessage = "Loaded workflow (${nodes.size} nodes, ${links.size} links" +
             if (subgraphs.isNotEmpty()) ", ${subgraphs.size} subgraph(s))" else ")"
     }
 
-    fun newBlankWorkflow() {
+    fun newBlankWorkflow() = withoutUndoRecording {
         subgraphStack.clear()
         activeSubgraphId = null
         subgraphs.clear()
@@ -1843,9 +2808,16 @@ class GraphEditorState(
         links.clear()
         groups.clear()
         selectedNodeIds.clear()
+        selectedGroupId = null
+        editingGroupTitleId = null
+        editingNodeTitleId = null
         nextNodeId = 1
         nextLinkId = 1
         currentWorkflowName = "untitled.json"
+        missingNodeTypes = emptyList()
+        showMissingNodesDialog = false
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Created blank workflow"
     }
 
@@ -1856,6 +2828,7 @@ class GraphEditorState(
     fun saveCurrentWorkflow(name: String = currentWorkflowName) {
         val clean = if (name.endsWith(".json", true)) name else "$name.json"
         currentWorkflowName = clean
+        markActiveTabDirty(false)
         val jsonText = WorkflowJson.encodeWorkflow(exportLiteGraphWorkflow())
         scope.launch {
             val ok = client.saveWorkflowJson(clean, jsonText)
@@ -1878,6 +2851,7 @@ class GraphEditorState(
                 runCatching {
                     loadLiteGraphWorkflow(WorkflowJson.parseWorkflow(text))
                     currentWorkflowName = name
+                    syncActiveTabMeta()
                     fitView(viewportW, viewportH)
                 }.onFailure {
                     lastError = "Load failed: ${it.message}"
@@ -2215,31 +3189,35 @@ class GraphEditorState(
 
             val targetNode = nodes.firstOrNull { it.id == session.targetNodeId }
             if (targetNode != null && session.isLoaderNode) {
-                val imgWidget = targetNode.widgets.firstOrNull { it.name == "image" }
-                    ?: targetNode.widgets.firstOrNull { it.type == "COMBO" }
-                if (imgWidget != null) {
-                    if (targetNode.originalUnmaskedImageValue == null && !imgWidget.value.contains("clipspace/")) {
-                        targetNode.originalUnmaskedImageValue = imgWidget.value
+                recordUndoable("Apply mask") {
+                    val imgWidget = targetNode.widgets.firstOrNull { it.name == "image" }
+                        ?: targetNode.widgets.firstOrNull { it.type == "COMBO" }
+                    if (imgWidget != null) {
+                        if (targetNode.originalUnmaskedImageValue == null && !imgWidget.value.contains("clipspace/")) {
+                            targetNode.originalUnmaskedImageValue = imgWidget.value
+                        }
+                        if (annotated !in imgWidget.options) {
+                            imgWidget.options = (imgWidget.options.filter { it != "none" } + annotated).distinct()
+                        }
+                        imgWidget.value = annotated
                     }
-                    if (annotated !in imgWidget.options) {
-                        imgWidget.options = (imgWidget.options.filter { it != "none" } + annotated).distinct()
+                    targetNode.previewImageRef = savedRef
+                    if (bmp != null) {
+                        targetNode.previewImages = listOf(bmp)
+                        targetNode.height = max(targetNode.height, computeNodeMinHeight(targetNode))
                     }
-                    imgWidget.value = annotated
-                }
-                targetNode.previewImageRef = savedRef
-                if (bmp != null) {
-                    targetNode.previewImages = listOf(bmp)
-                    targetNode.height = max(targetNode.height, computeNodeMinHeight(targetNode))
                 }
                 statusMessage = "Saved mask to ${targetNode.title} ($annotated)"
             } else {
                 // Source was PreviewImage / SaveImage -> spawn a ready-to-use LoadImage right beside it!
-                val spawnX = (targetNode?.x ?: 200f) + (targetNode?.width ?: 240f) + 50f
-                val spawnY = targetNode?.y ?: 120f
-                val created = addNode("LoadImage", spawnX, spawnY)
-                applyUploadedImageToNode(created, annotated, bmp, savedRef)
-                selectedNodeIds.clear()
-                selectedNodeIds.add(created.id)
+                recordUndoable("Create masked LoadImage") {
+                    val spawnX = (targetNode?.x ?: 200f) + (targetNode?.width ?: 240f) + 50f
+                    val spawnY = targetNode?.y ?: 120f
+                    val created = addNode("LoadImage", spawnX, spawnY)
+                    applyUploadedImageToNode(created, annotated, bmp, savedRef)
+                    selectedNodeIds.clear()
+                    selectedNodeIds.add(created.id)
+                }
                 statusMessage = "Created LoadImage with mask ($annotated)"
             }
             maskEditorSession = null
@@ -2253,9 +3231,11 @@ class GraphEditorState(
         val imgWidget = node.widgets.firstOrNull { it.name == "image" } ?: return
         val origVal = node.originalUnmaskedImageValue
         if (!origVal.isNullOrBlank()) {
-            node.originalUnmaskedImageValue = null
-            imgWidget.value = origVal
-            loadImagePreviewForNode(node, origVal)
+            recordUndoable("Clear mask") {
+                node.originalUnmaskedImageValue = null
+                imgWidget.value = origVal
+                loadImagePreviewForNode(node, origVal)
+            }
             statusMessage = "Cleared mask on ${node.title} (restored $origVal)"
             return
         }
@@ -2353,10 +3333,12 @@ class GraphEditorState(
             val bytes = baos.toByteArray()
             val baseName = resolveNodeImageRef(node)?.filename?.substringBeforeLast('.') ?: "image"
             val uploadedName = uploadOrSaveInput("${baseName}_input_${System.currentTimeMillis() % 10000}.png", bytes)
-            val created = addNode("LoadImage", node.x + node.width + 50f, node.y)
-            applyUploadedImageToNode(created, uploadedName, decodeBitmap(bytes), ImageRef(uploadedName, "", "input"))
-            selectedNodeIds.clear()
-            selectedNodeIds.add(created.id)
+            recordUndoable("Send image to LoadImage") {
+                val created = addNode("LoadImage", node.x + node.width + 50f, node.y)
+                applyUploadedImageToNode(created, uploadedName, decodeBitmap(bytes), ImageRef(uploadedName, "", "input"))
+                selectedNodeIds.clear()
+                selectedNodeIds.add(created.id)
+            }
             statusMessage = "Sent image to new LoadImage ($uploadedName)"
         }
     }
@@ -2407,7 +3389,7 @@ class GraphEditorState(
         uploadedName: String,
         bmp: ImageBitmap?,
         ref: ImageRef = parseAnnotatedImageRef(uploadedName, "input"),
-    ) {
+    ) = recordUndoable("Set node image") {
         val imgWidget = node.widgets.firstOrNull { it.name == "image" }
             ?: node.widgets.firstOrNull { it.type == "COMBO" }
         if (imgWidget != null) {
@@ -2601,7 +3583,37 @@ class GraphEditorState(
         }
     }
 
-    fun queuePrompt() {
+    fun exportApiPromptJson(): String {
+        val prompt = buildPromptGraph()
+        return WorkflowJson.json.encodeToString(prompt)
+    }
+
+    fun saveApiPromptToFile(file: File) {
+        try {
+            file.writeText(exportApiPromptJson())
+            statusMessage = "Exported API JSON to ${file.name}"
+        } catch (e: Exception) {
+            lastError = "API export failed: ${e.message}"
+            statusMessage = "API export failed: ${e.message}"
+        }
+    }
+
+    fun refreshQueue() {
+        scope.launch {
+            queueJobs = client.fetchQueue()
+        }
+    }
+
+    fun cancelQueuedJob(promptId: String) {
+        scope.launch {
+            if (client.deleteQueueItem(promptId)) {
+                queueJobs = client.fetchQueue()
+                statusMessage = "Removed queued job ${promptId.take(8)}"
+            }
+        }
+    }
+
+    fun queuePrompt(front: Boolean = false) {
         scope.launch {
             if (settings.autoSaveOnQueue && currentWorkflowName != "untitled.json") {
                 val jsonText = WorkflowJson.encodeWorkflow(exportLiteGraphWorkflow())
@@ -2610,10 +3622,11 @@ class GraphEditorState(
             repeat(batchCount.coerceIn(1, 32)) {
                 val prompt = buildPromptGraph()
                 val wfEl = WorkflowJson.json.encodeToJsonElement(exportLiteGraphWorkflow())
-                val res = client.queuePrompt(prompt, wfEl)
+                val res = client.queuePrompt(prompt, wfEl, front = front)
                 res.onSuccess { pid ->
-                    statusMessage = "Queued prompt ${pid.take(8)}"
+                    statusMessage = if (front) "Queued to front: ${pid.take(8)}" else "Queued prompt ${pid.take(8)}"
                     applyControlAfterGenerate()
+                    queueJobs = client.fetchQueue()
                 }.onFailure { err ->
                     lastError = err.message
                     statusMessage = "Queue error: ${err.message}"
@@ -2639,9 +3652,10 @@ class GraphEditorState(
 
     // ---- Ready-to-Run Workflow Templates (SDXL v-pred, Anima, KTS Custom Node) ----
 
-    fun loadSdxlTemplate(includeColorGradeKts: Boolean = false) {
+    fun loadSdxlTemplate(includeColorGradeKts: Boolean = false) = withoutUndoRecording {
         subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
         nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
         nextNodeId = 1; nextLinkId = 1
         currentWorkflowName = if (includeColorGradeKts) "sdxl_kts.json" else "sdxl_vpred.json"
 
@@ -2682,12 +3696,15 @@ class GraphEditorState(
             val save = addNode("SaveImage", 1480f, 160f, mapOf("filename_prefix" to "KomfyUI_SDXL"))
             connect(decode.id, 0, save.id, 0)
         }
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Loaded SDXL v-pred template"
     }
 
-    fun loadAnimaTemplate() {
+    fun loadAnimaTemplate() = withoutUndoRecording {
         subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
         nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
         nextNodeId = 1; nextLinkId = 1
         currentWorkflowName = "anima.json"
 
@@ -2736,12 +3753,15 @@ class GraphEditorState(
         connect(vae.id, 0, decode.id, 1)
         connect(decode.id, 0, save.id, 0)
 
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Loaded Anima (Qwen3 + MiniTrainDiT + Wan 2.1 VAE) template"
     }
 
-    fun loadMossImageTemplate() {
+    fun loadMossImageTemplate() = withoutUndoRecording {
         subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
         nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
         nextNodeId = 1; nextLinkId = 1
         currentWorkflowName = "moss_image.json"
 
@@ -2787,12 +3807,15 @@ class GraphEditorState(
         connect(vae.id, 0, decode.id, 1)
         connect(decode.id, 0, save.id, 0)
 
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Loaded MOSS-Image (INT8-ConvRot + Qwen3.5-9B + Flux 2 VAE) template"
     }
 
-    fun loadMossBboxTemplate() {
+    fun loadMossBboxTemplate() = withoutUndoRecording {
         subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
         nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
         nextNodeId = 1; nextLinkId = 1
         currentWorkflowName = "moss_image_bboxes.json"
 
@@ -2868,12 +3891,15 @@ class GraphEditorState(
         connect(vae.id, 0, decode.id, 1)
         connect(decode.id, 0, save.id, 0)
 
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Loaded MOSS-Image + Bounding Box Editor (Silveroxides) template"
     }
 
-    fun loadKrea2Template() {
+    fun loadKrea2Template() = withoutUndoRecording {
         subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
         nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
         nextNodeId = 1; nextLinkId = 1
         currentWorkflowName = "krea2.json"
 
@@ -2926,6 +3952,8 @@ class GraphEditorState(
         connect(vae.id, 0, decode.id, 1)
         connect(decode.id, 0, save.id, 0)
 
+        clearUndoHistory()
+        markActiveTabDirty(false)
         statusMessage = "Loaded Krea 2 (SingleStreamDiT INT8-ConvRot + Qwen3-VL-4B + Wan 2.1 VAE) template"
     }
 }

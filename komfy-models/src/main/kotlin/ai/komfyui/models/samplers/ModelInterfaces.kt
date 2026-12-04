@@ -16,13 +16,17 @@ data class QuantLayerConfig(
 )
 
 /**
- * Runtime low-rank LoRA adapter (`y += ((x @ down^T) @ up^T) * scale`) so LoRAs apply cleanly
- * to BOTH dense BF16/FP16 AND INT8 W8A8 ConvRot quantized weights without dequantizing base weights!
+ * Runtime LoRA / LyCORIS adapter supporting:
+ * - Low-rank LoRA (`y += ((x @ down^T) @ up^T) * scale`)
+ * - Dense delta patches (`y += (x @ deltaWeight^T) * scale` — used for LoHa / LoKr / diff on quantized or dense weights)
+ * - Optional DoRA rescaling (`doraScale`)
  */
 data class LoraAdapter(
-    val down: Tensor, // [rank, in_features]
-    val up: Tensor,   // [out_features, rank]
-    val scale: Float,
+    val down: Tensor? = null,        // [rank, in_features]
+    val up: Tensor? = null,          // [out_features, rank]
+    val scale: Float = 1.0f,
+    val deltaWeight: Tensor? = null, // [out_features, in_features] for LoHa/LoKr/diff
+    val doraScale: Tensor? = null,
 )
 
 /**
@@ -85,7 +89,9 @@ class WeightStore(
     }
 
     val isQuantized: Boolean
-        get() = quantConfigs.isNotEmpty() || tensors.values.any { !it.isClosed && it.dtype == DType.INT8 }
+        get() = quantConfigs.isNotEmpty() || tensors.values.any {
+            !it.isClosed && (it.dtype == DType.INT8 || it.dtype == DType.FLOAT8_E4M3FN || it.dtype == DType.FLOAT8_E5M2)
+        }
 
     operator fun get(key: String): Tensor =
         stagedLayer.get()?.get(key)
@@ -124,37 +130,56 @@ class WeightStore(
         val w = this[wKey]
         val bias = opt(bKey)
 
-        val baseOut = if (w.dtype == DType.INT8) {
-            val scaleKey = "$layerPrefix.weight_scale"
-            val scale = opt(scaleKey) ?: error("Missing '$scaleKey' for INT8 weight '$wKey'")
-            val qCfg = quantConfigs[layerPrefix]
-            val useConvrot = qCfg?.convrot ?: true
-            val groupSize = qCfg?.convrotGroupSize ?: 256
-            val wDev = if (w.device == device) w else w.to(device = device)
-            val sDev = if (scale.device == device) scale else scale.to(device = device)
-            val bDev = bias?.let { if (it.device == device) it else it.to(device = device) }
-            xEff.int8Linear(
-                qWeight = wDev,
-                weightScale = sDev,
-                bias = bDev,
-                convrot = useConvrot,
-                convrotGroupSize = groupSize,
-                outDtype = outDtype,
-                inputAct = inputAct,
-            )
-        } else {
-            val xAct = when (inputAct) {
-                1 -> xEff.gelu(approximate = false)
-                2 -> xEff.silu()
-                3 -> {
-                    val halves = xEff.chunk(2, dim = -1)
-                    Tensor.situ(halves[0], halves[1])
-                }
-                else -> xEff
+        val baseOut = when (w.dtype) {
+            DType.INT8 -> {
+                val scaleKey = "$layerPrefix.weight_scale"
+                val scale = opt(scaleKey) ?: error("Missing '$scaleKey' for INT8 weight '$wKey'")
+                val qCfg = quantConfigs[layerPrefix]
+                val useConvrot = qCfg?.convrot ?: true
+                val groupSize = qCfg?.convrotGroupSize ?: 256
+                val wDev = if (w.device == device) w else w.to(device = device)
+                val sDev = if (scale.device == device) scale else scale.to(device = device)
+                val bDev = bias?.let { if (it.device == device) it else it.to(device = device) }
+                xEff.int8Linear(
+                    qWeight = wDev,
+                    weightScale = sDev,
+                    bias = bDev,
+                    convrot = useConvrot,
+                    convrotGroupSize = groupSize,
+                    outDtype = outDtype,
+                    inputAct = inputAct,
+                )
             }
-            val wReady = if (w.device == device && w.dtype == outDtype) w else w.to(device = device, dtype = outDtype)
-            val bReady = bias?.let { if (it.device == device && it.dtype == outDtype) it else it.to(device = device, dtype = outDtype) }
-            xAct.linear(wReady, bReady)
+            DType.FLOAT8_E4M3FN, DType.FLOAT8_E5M2 -> {
+                val scaleW = opt("$layerPrefix.weight_scale") ?: opt("$layerPrefix.scale_weight")
+                val scaleIn = opt("$layerPrefix.input_scale") ?: opt("$layerPrefix.scale_input")
+                val wDev = if (w.device == device) w else w.to(device = device)
+                val swDev = scaleW?.let { if (it.device == device) it else it.to(device = device) }
+                val siDev = scaleIn?.let { if (it.device == device) it else it.to(device = device) }
+                val bDev = bias?.let { if (it.device == device) it else it.to(device = device) }
+                xEff.fp8Linear(
+                    qWeight = wDev,
+                    weightScale = swDev,
+                    inputScale = siDev,
+                    bias = bDev,
+                    outDtype = outDtype,
+                    inputAct = inputAct,
+                )
+            }
+            else -> {
+                val xAct = when (inputAct) {
+                    1 -> xEff.gelu(approximate = false)
+                    2 -> xEff.silu()
+                    3 -> {
+                        val halves = xEff.chunk(2, dim = -1)
+                        Tensor.situ(halves[0], halves[1])
+                    }
+                    else -> xEff
+                }
+                val wReady = if (w.device == device && w.dtype == outDtype) w else w.to(device = device, dtype = outDtype)
+                val bReady = bias?.let { if (it.device == device && it.dtype == outDtype) it else it.to(device = device, dtype = outDtype) }
+                xAct.linear(wReady, bReady)
+            }
         }
 
         val adapters = loraAdapters[layerPrefix]
@@ -172,9 +197,18 @@ class WeightStore(
         }
         val xIn = if (xActForLora.device == device && xActForLora.dtype == outDtype) xActForLora else xActForLora.to(device = device, dtype = outDtype)
         for (adapter in adapters) {
-            val downDev = if (adapter.down.device == device && adapter.down.dtype == outDtype) adapter.down else adapter.down.to(device = device, dtype = outDtype)
-            val upDev = if (adapter.up.device == device && adapter.up.dtype == outDtype) adapter.up else adapter.up.to(device = device, dtype = outDtype)
-            val delta = xIn.linear(downDev).linear(upDev)
+            val delta = when {
+                adapter.down != null && adapter.up != null -> {
+                    val downDev = if (adapter.down.device == device && adapter.down.dtype == outDtype) adapter.down else adapter.down.to(device = device, dtype = outDtype)
+                    val upDev = if (adapter.up.device == device && adapter.up.dtype == outDtype) adapter.up else adapter.up.to(device = device, dtype = outDtype)
+                    xIn.linear(downDev).linear(upDev)
+                }
+                adapter.deltaWeight != null -> {
+                    val dwDev = if (adapter.deltaWeight.device == device && adapter.deltaWeight.dtype == outDtype) adapter.deltaWeight else adapter.deltaWeight.to(device = device, dtype = outDtype)
+                    xIn.linear(dwDev)
+                }
+                else -> continue
+            }
             acc = acc.add(delta, alpha = adapter.scale.toDouble())
         }
         return acc
@@ -553,7 +587,9 @@ class WeightStore(
 
                     val targetDtype = when {
                         entry.dtype == DType.INT8 || entry.dtype == DType.UINT8 || entry.dtype == DType.INT64 -> null
-                        key.endsWith(".weight_scale") || key.endsWith(".input_scale") -> DType.FLOAT32
+                        entry.dtype == DType.FLOAT8_E4M3FN || entry.dtype == DType.FLOAT8_E5M2 -> null // keep FP8 native 1-byte!
+                        key.endsWith(".weight_scale") || key.endsWith(".input_scale") ||
+                            key.endsWith(".scale_weight") || key.endsWith(".scale_input") -> DType.FLOAT32
                         entry.dtype == DType.FLOAT32 -> null // keep F32 norms/bn stats/A_log precise!
                         else -> floatTargetDtype
                     }
@@ -592,6 +628,74 @@ class WeightStore(
                 mmapFile = retainedMmap,
                 mmapSlices = slices,
             )
+        }
+
+        /**
+         * Loads a GGUF quantized checkpoint (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`) directly into a [WeightStore].
+         */
+        fun loadFromGguf(
+            gguf: GgufFile,
+            name: String,
+            keyFilter: (String) -> Boolean = { true },
+            keyRename: (String) -> String = { it },
+            floatTargetDtype: DType = DType.BFLOAT16,
+        ): WeightStore {
+            val map = LinkedHashMap<String, Tensor>(gguf.entries.size)
+            try {
+                for ((rawKey, entry) in gguf.entries) {
+                    if (!keyFilter(rawKey)) continue
+                    val key = keyRename(rawKey)
+                    val targetDtype = if (entry.shape.size == 1 && entry.ggmlType == GgmlType.F32) DType.FLOAT32 else floatTargetDtype
+                    map[key] = gguf.loadTensor(rawKey, device = Device.CPU, dtype = targetDtype, autoTrack = false)
+                }
+            } catch (t: Throwable) {
+                for (tensor in map.values) if (!tensor.isClosed) tensor.close()
+                throw t
+            }
+            logger.info("Loaded GGUF '{}' ({} tensors, {} MB)", name, map.size, map.values.sumOf { it.nbytes } / (1024 * 1024))
+            return WeightStore(name = name, tensors = map, initialDevice = Device.CPU)
+        }
+
+        /**
+         * Quantizes dense 2D linear `.weight` tensors in-place to FP8 (`FLOAT8_E4M3FN` or `FLOAT8_E5M2`) with per-tensor
+         * float32 `.weight_scale` when requested via `UNETLoader` `weight_dtype`.
+         */
+        fun quantizeLinearsToFp8InPlace(store: WeightStore, fp8Dtype: DType) {
+            val maxVal = if (fp8Dtype == DType.FLOAT8_E4M3FN) 448.0 else 57344.0
+            val keysToQuant = store.keys.filter { k ->
+                k.endsWith(".weight") &&
+                    !k.contains("norm", ignoreCase = true) &&
+                    !k.contains("embed", ignoreCase = true) &&
+                    !k.contains("pos_emb", ignoreCase = true)
+            }
+            var count = 0
+            for (k in keysToQuant) {
+                val t = store.opt(k) ?: continue
+                if (t.ndim != 2 || t.dtype == fp8Dtype || t.dtype == DType.INT8) continue
+                if (t.size(0) < 64 || t.size(1) < 64) continue
+                val (qTensor, scaleTensor) = untrackedScope {
+                    tensorScope {
+                        val f32 = t.float32().cpu()
+                        val arr = f32.toFloatArray()
+                        var amax = 1e-12
+                        for (v in arr) {
+                            val a = kotlin.math.abs(v.toDouble())
+                            if (a > amax) amax = a
+                        }
+                        val scale = (amax / maxVal).toFloat()
+                        val q = (f32 / scale.toDouble()).clamp(-maxVal, maxVal).to(fp8Dtype)
+                        val s = Tensor.fromFloatArray(floatArrayOf(scale), 1L)
+                        keep(q); keep(s)
+                        q to s
+                    }
+                }
+                store.put(k, qTensor)
+                store.put(k.removeSuffix(".weight") + ".weight_scale", scaleTensor)
+                count++
+            }
+            if (count > 0) {
+                logger.info("Cast {} linear weights in '{}' to {} (FP8)", count, store.name, fp8Dtype.name)
+            }
         }
     }
 }
@@ -634,6 +738,9 @@ abstract class LatentFormat {
     }
 
     open fun toPreviewImage(latent: Tensor): BufferedImage? {
+        if (ai.komfyui.core.KomfyRuntimeSettings.previewMode == ai.komfyui.core.LatentPreviewMode.TAESD) {
+            TaesdPreviewDecoder.decodePreview(latent, latentChannels)?.let { return it }
+        }
         if (rgbFactors.isEmpty()) return null
         return try {
             tensorScope {
@@ -792,6 +899,8 @@ interface TextEncoderModel : CacheableResource {
     fun releaseWeights() { weightStore?.close() }
     fun encode(prompt: String, extraOptions: Map<String, Any?> = emptyMap()): Conditioning
     fun withWeightStore(newWeights: WeightStore, suffix: String = "+LoRA"): TextEncoderModel? = null
+    /** Returns a shallow clone configured with ComfyUI CLIP-skip `stopAtLayer` (e.g. `-1`, `-2`, `-3`). */
+    fun withClipSkip(stopAtLayer: Int): TextEncoderModel = this
 }
 
 interface VaeModel : CacheableResource {

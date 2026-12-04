@@ -342,9 +342,9 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
         }
 
         HorizontalDivider(color = LiteGraphTheme.PanelBorder)
-        // Optional external file import/export (e.g. PNG drag/import)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            SidebarActionChip("Import File...", modifier = Modifier.weight(1f)) {
+        // Optional external file import/export (Workflow JSON, PNG metadata, or ComfyUI API Prompt JSON)
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+            SidebarActionChip("Import...", modifier = Modifier.weight(1f)) {
                 scope.launch {
                     chooseFile(save = false)?.let {
                         state.loadFromFile(it)
@@ -353,9 +353,15 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
                     state.requestCanvasFocus()
                 }
             }
-            SidebarActionChip("Export JSON...", modifier = Modifier.weight(1f)) {
+            SidebarActionChip("Export...", modifier = Modifier.weight(1f)) {
                 scope.launch {
                     chooseFile(save = true)?.let { state.saveToFile(it) }
+                    state.requestCanvasFocus()
+                }
+            }
+            SidebarActionChip("Export API", modifier = Modifier.weight(1f)) {
+                scope.launch {
+                    chooseFile(save = true)?.let { state.saveApiPromptToFile(it) }
                     state.requestCanvasFocus()
                 }
             }

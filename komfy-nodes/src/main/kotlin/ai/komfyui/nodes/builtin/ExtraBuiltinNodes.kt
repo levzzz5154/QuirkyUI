@@ -698,6 +698,13 @@ object ExtraBuiltinNodes {
             comboInput("image") { FolderPaths.listInputImages().ifEmpty { listOf("none") } }
             comboInput("channel", listOf("alpha", "red", "green", "blue"), default = "alpha")
             output("MASK", "MASK")
+            isChanged { inp ->
+                val name = inp.string("image")
+                val file = FolderPaths.resolveAnnotatedImageFile(name)
+                    ?: java.io.File(FolderPaths.inputDir, name).takeIf { it.isFile }
+                    ?: java.io.File(name)
+                if (file.isFile) "${file.canonicalPath}:${file.lastModified()}:${file.length()}:${inp.string("channel")}" else "missing:$name"
+            }
             execute { inp ->
                 val name = inp.string("image")
                 val channel = inp.string("channel", "alpha")

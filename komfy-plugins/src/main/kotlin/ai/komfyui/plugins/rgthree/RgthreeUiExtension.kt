@@ -144,13 +144,17 @@ private class FastGroupsToggleRenderer(
 
     override fun contextMenuActions(node: UiNode, state: GraphEditorState): List<NodeContextAction> = listOf(
         NodeContextAction("Enable All Groups", color = Color(0xFF22C55E)) {
-            for (g in matchingGroups(node, state)) {
-                nodesInsideGroup(g, state).forEach { it.mode = 0 }
+            state.recordUndoable("Enable all groups") {
+                for (g in matchingGroups(node, state)) {
+                    nodesInsideGroup(g, state).forEach { it.mode = 0 }
+                }
             }
         },
         NodeContextAction(allOffLabel, color = inactiveAccent) {
-            for (g in matchingGroups(node, state)) {
-                nodesInsideGroup(g, state).forEach { it.mode = inactiveMode }
+            state.recordUndoable(allOffLabel) {
+                for (g in matchingGroups(node, state)) {
+                    nodesInsideGroup(g, state).forEach { it.mode = inactiveMode }
+                }
             }
         },
     )
@@ -178,7 +182,9 @@ private class FastGroupsToggleRenderer(
                             .background(Color(0xFF1F3326))
                             .border(0.75f.wDp(), Color(0xFF22C55E).copy(alpha = 0.55f), RoundedCornerShape(3f.wDp()))
                             .clickable {
-                                for (g in matched) nodesInsideGroup(g, state).forEach { it.mode = 0 }
+                                state.recordUndoable("Enable all groups") {
+                                    for (g in matched) nodesInsideGroup(g, state).forEach { it.mode = 0 }
+                                }
                             },
                     ) {
                         Text("Enable All", color = Color(0xFF86EFAC), fontSize = 9f.wSp(), fontWeight = FontWeight.SemiBold)
@@ -192,7 +198,9 @@ private class FastGroupsToggleRenderer(
                             .background(inactiveAccent.copy(alpha = 0.16f))
                             .border(0.75f.wDp(), inactiveAccent.copy(alpha = 0.55f), RoundedCornerShape(3f.wDp()))
                             .clickable {
-                                for (g in matched) nodesInsideGroup(g, state).forEach { it.mode = inactiveMode }
+                                state.recordUndoable(allOffLabel) {
+                                    for (g in matched) nodesInsideGroup(g, state).forEach { it.mode = inactiveMode }
+                                }
                             },
                     ) {
                         Text(allOffLabel, color = inactiveAccent, fontSize = 9f.wSp(), fontWeight = FontWeight.SemiBold)
@@ -232,8 +240,10 @@ private class FastGroupsToggleRenderer(
                                     RoundedCornerShape(4f.wDp()),
                                 )
                                 .clickable {
-                                    val nextMode = if (isActive) inactiveMode else 0
-                                    members.forEach { it.mode = nextMode }
+                                    state.recordUndoable("Toggle group '${group.title}'") {
+                                        val nextMode = if (isActive) inactiveMode else 0
+                                        members.forEach { it.mode = nextMode }
+                                    }
                                 }
                                 .padding(horizontal = 6f.wDp()),
                         ) {

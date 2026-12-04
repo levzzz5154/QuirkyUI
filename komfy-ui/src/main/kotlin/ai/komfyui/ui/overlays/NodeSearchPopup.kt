@@ -306,37 +306,40 @@ fun NodeSearchPopupCard(
     fun spawnEntry(entry: AddNodeEntry) {
         val link = state.pendingLinkConnection
         val spawnY = if (link != null) state.searchSpawnWorldPos.y - 45f else state.searchSpawnWorldPos.y
-        val added = state.addNode(entry.classType, state.searchSpawnWorldPos.x, spawnY)
-        if (link != null) {
-            if (!link.isFromOutput) {
-                // Dragged from an input slot -> place spawned producer to the left of the drop point
-                added.x = state.searchSpawnWorldPos.x - added.width
-            }
-            if (link.isFromOutput) {
-                var targetSlot = added.inputs.indexOfFirst { it.type == link.type }
-                if (targetSlot < 0) {
-                    val hidden = state.frontendExtensions.rendererFor(added.type)?.hiddenWidgetNames(added).orEmpty()
-                    val matchWidget = added.widgets.firstOrNull {
-                        it.type == link.type && it.name !in hidden
+        val added = state.recordUndoable("Add ${entry.displayName}") {
+            val node = state.addNode(entry.classType, state.searchSpawnWorldPos.x, spawnY)
+            if (link != null) {
+                if (!link.isFromOutput) {
+                    // Dragged from an input slot -> place spawned producer to the left of the drop point
+                    node.x = state.searchSpawnWorldPos.x - node.width
+                }
+                if (link.isFromOutput) {
+                    var targetSlot = node.inputs.indexOfFirst { it.type == link.type }
+                    if (targetSlot < 0) {
+                        val hidden = state.frontendExtensions.rendererFor(node.type)?.hiddenWidgetNames(node).orEmpty()
+                        val matchWidget = node.widgets.firstOrNull {
+                            it.type == link.type && it.name !in hidden
+                        }
+                        if (matchWidget != null) {
+                            targetSlot = state.convertWidgetToInput(node.id, matchWidget.name) ?: -1
+                        }
                     }
-                    if (matchWidget != null) {
-                        targetSlot = state.convertWidgetToInput(added.id, matchWidget.name) ?: -1
+                    if (targetSlot < 0) {
+                        targetSlot = node.inputs.indexOfFirst { it.type == "*" || link.type == "*" }
+                    }
+                    if (targetSlot >= 0) {
+                        state.connect(link.fromNodeId, link.fromSlotIndex, node.id, targetSlot)
+                    }
+                } else {
+                    val outSlot = node.outputs.indexOfFirst { it.type == link.type }
+                        .takeIf { it >= 0 }
+                        ?: node.outputs.indexOfFirst { it.type == "*" || link.type == "*" }
+                    if (outSlot >= 0) {
+                        state.connect(node.id, outSlot, link.fromNodeId, link.fromSlotIndex)
                     }
                 }
-                if (targetSlot < 0) {
-                    targetSlot = added.inputs.indexOfFirst { it.type == "*" || link.type == "*" }
-                }
-                if (targetSlot >= 0) {
-                    state.connect(link.fromNodeId, link.fromSlotIndex, added.id, targetSlot)
-                }
-            } else {
-                val outSlot = added.outputs.indexOfFirst { it.type == link.type }
-                    .takeIf { it >= 0 }
-                    ?: added.outputs.indexOfFirst { it.type == "*" || link.type == "*" }
-                if (outSlot >= 0) {
-                    state.connect(added.id, outSlot, link.fromNodeId, link.fromSlotIndex)
-                }
             }
+            node
         }
         state.pendingLinkConnection = null
         state.selectedNodeIds.clear()

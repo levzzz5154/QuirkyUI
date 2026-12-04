@@ -5,6 +5,8 @@ import ai.komfyui.nodes.builtin.BuiltinNodes
 import ai.komfyui.nodes.builtin.ModelCache
 import ai.komfyui.nodes.scripting.CustomNodeManager
 import ai.komfyui.torch.AimdoManager
+import ai.komfyui.torch.GgufFile
+import ai.komfyui.torch.SafetensorsFile
 import ai.komfyui.torch.TorchRuntime
 import ai.komfyui.torch.VramCoordinator
 import io.ktor.http.*
@@ -40,6 +42,7 @@ class KomfyServer(
 ) : AutoCloseable {
     private val logger = LoggerFactory.getLogger(KomfyServer::class.java)
     private val sessions = ConcurrentHashMap<String, DefaultWebSocketServerSession>()
+    private val sessionFeatureFlags = ConcurrentHashMap<String, JsonObject>()
 
     private val broadcaster = object : WsBroadcaster {
         override suspend fun sendJson(type: String, data: JsonObject, targetClientId: String?) {
@@ -73,6 +76,36 @@ class KomfyServer(
                 }
             }
         }
+
+        override suspend fun sendBinaryPreviewWithMetadata(
+            jpegBytes: ByteArray,
+            metadata: JsonObject,
+            targetClientId: String?,
+        ) {
+            val targetEntries = if (targetClientId != null && sessions.containsKey(targetClientId)) {
+                listOfNotNull(sessions[targetClientId]?.let { targetClientId to it })
+            } else {
+                sessions.entries.map { it.key to it.value }
+            }
+            val metaBytes = metadata.toString().toByteArray(Charsets.UTF_8)
+            val rawJpeg = if (jpegBytes.size > 8) jpegBytes.copyOfRange(8, jpegBytes.size) else jpegBytes
+            val withMetaBuf = java.io.ByteArrayOutputStream(8 + metaBytes.size + rawJpeg.size).apply {
+                java.io.DataOutputStream(this).use { dos ->
+                    dos.writeInt(4) // ComfyUI BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA
+                    dos.writeInt(metaBytes.size)
+                    dos.write(metaBytes)
+                    dos.write(rawJpeg)
+                }
+            }.toByteArray()
+
+            for ((sid, s) in targetEntries) {
+                val wantsMeta = sessionFeatureFlags[sid]?.get("supports_preview_metadata")?.jsonPrimitive?.booleanOrNull == true
+                try {
+                    s.send(Frame.Binary(true, if (wantsMeta) withMetaBuf else jpegBytes))
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     val engine = ExecutionEngine(registry)
@@ -81,6 +114,7 @@ class KomfyServer(
     val userDir: File = File(FolderPaths.komfyRootDir, "user/default").also { it.mkdirs() }
     val workflowsDir: File = File(userDir, "workflows").also { it.mkdirs() }
     val settingsFile: File = File(userDir, "komfy_settings.json")
+    val comfyUserSettingsFile: File = File(userDir, "comfy.settings.json")
 
     private var serverEngine: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
 
@@ -172,333 +206,33 @@ class KomfyServer(
                                 put("data", komfy.queue.getStatusJson(sid))
                             }.toString()
                             send(Frame.Text(initMsg))
+                            val flagsMsg = buildJsonObject {
+                                put("type", "feature_flags")
+                                put("data", serverFeatureFlagsJson())
+                            }.toString()
+                            send(Frame.Text(flagsMsg))
                             for (frame in incoming) {
-                                // Client messages (if any) are ignored; server pushes execution state
+                                if (frame is Frame.Text) {
+                                    runCatching {
+                                        val msg = WorkflowJson.json.parseToJsonElement(frame.readText()).jsonObject
+                                        if (msg["type"]?.jsonPrimitive?.contentOrNull == "feature_flags") {
+                                            msg["data"]?.jsonObject?.let { komfy.sessionFeatureFlags[sid] = it }
+                                        }
+                                    }
+                                }
                             }
                         } finally {
                             komfy.sessions.remove(sid)
+                            komfy.sessionFeatureFlags.remove(sid)
                         }
                     }
 
-                    // ---- Node Schemas (/object_info) ----
-                    get("/object_info") {
-                        call.respondText(komfy.registry.toObjectInfoJson().toString(), ContentType.Application.Json)
-                    }
-                    get("/object_info/{node_class}") {
-                        val cls = call.parameters["node_class"] ?: ""
-                        val def = komfy.registry[cls]
-                        if (def == null) {
-                            call.respond(HttpStatusCode.NotFound, "{}")
-                        } else {
-                            val obj = buildJsonObject { put(cls, def.toObjectInfoJson()) }
-                            call.respondText(obj.toString(), ContentType.Application.Json)
-                        }
+                    // Mount all standard ComfyUI endpoints at BOTH root `/` AND `/api/*` for full v1/v2 client compatibility!
+                    registerStandardComfyRoutes(komfy)
+                    route("/api") {
+                        registerStandardComfyRoutes(komfy)
                     }
 
-                    // ---- Prompt Execution ----
-                    get("/prompt") {
-                        val body = buildJsonObject {
-                            put("exec_info", buildJsonObject {
-                                put("queue_remaining", komfy.queue.queueRemaining())
-                            })
-                        }
-                        call.respondText(body.toString(), ContentType.Application.Json)
-                    }
-                    post("/prompt") {
-                        val raw = call.receiveText()
-                        val req = WorkflowJson.json.parseToJsonElement(raw).jsonObject
-                        val promptEl = req["prompt"]?.jsonObject
-                            ?: return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Missing 'prompt' field"}""")
-                        val prompt: PromptGraph = WorkflowJson.json.decodeFromJsonElement(promptEl)
-                        val clientId = req["client_id"]?.jsonPrimitive?.contentOrNull
-                        val extraData = req["extra_data"]?.jsonObject
-                        val front = req["front"]?.jsonPrimitive?.booleanOrNull == true
-
-                        val (queued, errors) = komfy.queue.enqueue(prompt, clientId, extraData, front)
-                        if (errors.isNotEmpty()) {
-                            val errBody = buildJsonObject {
-                                put("error", buildJsonObject {
-                                    put("type", "prompt_outputs_failed_validation")
-                                    put("message", errors.joinToString("; "))
-                                })
-                                put("node_errors", JsonObject(emptyMap()))
-                            }
-                            call.respond(HttpStatusCode.BadRequest, errBody.toString())
-                        } else {
-                            val resp = buildJsonObject {
-                                put("prompt_id", queued.promptId)
-                                put("number", queued.number)
-                                put("node_errors", JsonObject(emptyMap()))
-                            }
-                            call.respondText(resp.toString(), ContentType.Application.Json)
-                        }
-                    }
-
-                    // ---- Queue & History ----
-                    get("/queue") {
-                        call.respondText(komfy.queue.getQueueJson().toString(), ContentType.Application.Json)
-                    }
-                    post("/queue") {
-                        val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
-                        if (req["clear"]?.jsonPrimitive?.booleanOrNull == true) {
-                            komfy.queue.clearPending()
-                        }
-                        req["delete"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.let {
-                            komfy.queue.deletePending(it)
-                        }
-                        call.respond(HttpStatusCode.OK)
-                    }
-
-                    get("/history") {
-                        val maxItems = call.request.queryParameters["max_items"]?.toIntOrNull() ?: 200
-                        call.respondText(komfy.queue.getHistoryJson(maxItems = maxItems).toString(), ContentType.Application.Json)
-                    }
-                    get("/history/{prompt_id}") {
-                        val pid = call.parameters["prompt_id"] ?: ""
-                        call.respondText(komfy.queue.getHistoryJson(promptId = pid).toString(), ContentType.Application.Json)
-                    }
-                    post("/history") {
-                        val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
-                        if (req["clear"]?.jsonPrimitive?.booleanOrNull == true) {
-                            komfy.queue.clearHistory()
-                        }
-                        req["delete"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.let {
-                            komfy.queue.deleteHistory(it)
-                        }
-                        call.respond(HttpStatusCode.OK)
-                    }
-
-                    // ---- Images (/view & /upload/image) ----
-                    get("/view") {
-                        val filename = call.request.queryParameters["filename"]
-                            ?: return@get call.respond(HttpStatusCode.BadRequest, "Missing filename")
-                        val subfolder = call.request.queryParameters["subfolder"] ?: ""
-                        val type = call.request.queryParameters["type"] ?: "output"
-
-                        val baseDir = when (type) {
-                            "temp" -> FolderPaths.tempDir
-                            "input" -> FolderPaths.inputDir
-                            else -> FolderPaths.outputDir
-                        }
-                        val targetDir = if (subfolder.isNotBlank()) File(baseDir, subfolder) else baseDir
-                        val file = File(targetDir, File(filename).name).canonicalFile
-                        if (!file.path.startsWith(baseDir.canonicalPath) || !file.isFile) {
-                            return@get call.respond(HttpStatusCode.NotFound, "File not found")
-                        }
-                        call.respondFile(file)
-                    }
-
-                    post("/upload/image") {
-                        val multipart = call.receiveMultipart()
-                        var fileName = ""
-                        var fileBytes: ByteArray? = null
-                        var subfolder = ""
-                        var imgType = "input"
-                        multipart.forEachPart { part ->
-                            when (part) {
-                                is PartData.FileItem -> {
-                                    fileName = File(part.originalFileName ?: "upload_${System.currentTimeMillis()}.png").name
-                                    fileBytes = part.provider().toByteArray()
-                                }
-                                is PartData.FormItem -> {
-                                    when (part.name) {
-                                        "subfolder" -> subfolder = part.value.trim().replace('\\', '/').trim('/')
-                                        "type" -> imgType = part.value.trim().lowercase().ifBlank { "input" }
-                                    }
-                                }
-                                else -> {}
-                            }
-                            part.dispose()
-                        }
-                        val bytes = fileBytes
-                        if (fileName.isEmpty() || bytes == null) {
-                            call.respond(HttpStatusCode.BadRequest, """{"error":"No image uploaded"}""")
-                        } else {
-                            val baseDir = when (imgType) {
-                                "temp" -> FolderPaths.tempDir
-                                "output" -> FolderPaths.outputDir
-                                else -> FolderPaths.inputDir
-                            }
-                            val targetDir = if (subfolder.isNotBlank() && !subfolder.contains("..")) File(baseDir, subfolder) else baseDir
-                            val dest = File(targetDir, fileName).canonicalFile
-                            if (!dest.toPath().startsWith(baseDir.canonicalFile.toPath())) {
-                                return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Invalid destination path"}""")
-                            }
-                            dest.parentFile?.mkdirs()
-                            dest.writeBytes(bytes)
-                            val resp = buildJsonObject {
-                                put("name", dest.name)
-                                put("subfolder", subfolder)
-                                put("type", imgType)
-                            }
-                            call.respondText(resp.toString(), ContentType.Application.Json)
-                        }
-                    }
-
-                    // ComfyUI-compatible `/upload/mask` endpoint:
-                    // Composites the uploaded mask PNG's alpha channel onto `original_ref`'s RGB (if provided)
-                    // and saves into `input/clipspace/` so `LoadImage` & `LoadImageMask` consume it seamlessly.
-                    post("/upload/mask") {
-                        val multipart = call.receiveMultipart()
-                        var fileName = "clipspace-mask-${System.currentTimeMillis()}.png"
-                        var maskBytes: ByteArray? = null
-                        var originalRefRaw: String? = null
-                        var subfolder = "clipspace"
-                        var imgType = "input"
-                        multipart.forEachPart { part ->
-                            when (part) {
-                                is PartData.FileItem -> {
-                                    part.originalFileName?.takeIf { it.isNotBlank() }?.let { fileName = File(it).name }
-                                    maskBytes = part.provider().toByteArray()
-                                }
-                                is PartData.FormItem -> {
-                                    when (part.name) {
-                                        "original_ref" -> originalRefRaw = part.value
-                                        "subfolder" -> subfolder = part.value.trim().replace('\\', '/').trim('/')
-                                        "type" -> imgType = part.value.trim().lowercase().ifBlank { "input" }
-                                    }
-                                }
-                                else -> {}
-                            }
-                            part.dispose()
-                        }
-                        val uploaded = maskBytes
-                            ?: return@post call.respond(HttpStatusCode.BadRequest, """{"error":"No mask image uploaded"}""")
-
-                        if (!fileName.lowercase().endsWith(".png")) {
-                            fileName = fileName.substringBeforeLast('.') + ".png"
-                        }
-
-                        val baseDir = when (imgType) {
-                            "temp" -> FolderPaths.tempDir
-                            "output" -> FolderPaths.outputDir
-                            else -> FolderPaths.inputDir
-                        }
-                        val safeSub = subfolder.takeIf { it.isNotBlank() && !it.contains("..") } ?: ""
-                        val targetDir = if (safeSub.isNotEmpty()) File(baseDir, safeSub) else baseDir
-                        val dest = File(targetDir, fileName).canonicalFile
-                        if (!dest.toPath().startsWith(baseDir.canonicalFile.toPath())) {
-                            return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Invalid mask path"}""")
-                        }
-                        dest.parentFile?.mkdirs()
-
-                        // If original_ref points to an existing file, combine original RGB + uploaded mask alpha
-                        val origFile = originalRefRaw?.let { raw ->
-                            runCatching {
-                                val obj = WorkflowJson.json.parseToJsonElement(raw).jsonObject
-                                val fn = obj["filename"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
-                                val sub = obj["subfolder"]?.jsonPrimitive?.contentOrNull ?: ""
-                                val tp = obj["type"]?.jsonPrimitive?.contentOrNull ?: "input"
-                                val oBase = when (tp) {
-                                    "temp" -> FolderPaths.tempDir
-                                    "output" -> FolderPaths.outputDir
-                                    else -> FolderPaths.inputDir
-                                }
-                                val oDir = if (sub.isNotBlank() && !sub.contains("..")) File(oBase, sub) else oBase
-                                File(oDir, File(fn).name).canonicalFile.takeIf {
-                                    it.toPath().startsWith(oBase.canonicalFile.toPath()) && it.isFile
-                                }
-                            }.getOrNull()
-                        }
-
-                        val composited = runCatching {
-                            val maskImg = javax.imageio.ImageIO.read(uploaded.inputStream())
-                            val origImg = origFile?.let { javax.imageio.ImageIO.read(it) }
-                            if (maskImg != null && origImg != null && maskImg.width == origImg.width && maskImg.height == origImg.height) {
-                                val w = origImg.width
-                                val h = origImg.height
-                                val out = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB)
-                                for (y in 0 until h) {
-                                    for (x in 0 until w) {
-                                        val rgb = origImg.getRGB(x, y) and 0x00FFFFFF
-                                        val alpha = (maskImg.getRGB(x, y) ushr 24) and 0xFF
-                                        out.setRGB(x, y, (alpha shl 24) or rgb)
-                                    }
-                                }
-                                javax.imageio.ImageIO.write(out, "png", dest)
-                                true
-                            } else false
-                        }.getOrDefault(false)
-
-                        if (!composited) {
-                            dest.writeBytes(uploaded)
-                        }
-
-                        val resp = buildJsonObject {
-                            put("name", dest.name)
-                            put("subfolder", safeSub)
-                            put("type", imgType)
-                        }
-                        call.respondText(resp.toString(), ContentType.Application.Json)
-                    }
-
-                    // ---- Models & System Stats ----
-                    get("/models") {
-                        val arr = buildJsonArray { FolderPaths.getFolderNames().forEach { add(it) } }
-                        call.respondText(arr.toString(), ContentType.Application.Json)
-                    }
-                    get("/models/{folder}") {
-                        val folder = call.parameters["folder"] ?: ""
-                        val arr = buildJsonArray { FolderPaths.listFiles(folder).forEach { add(it) } }
-                        call.respondText(arr.toString(), ContentType.Application.Json)
-                    }
-                    get("/embeddings") {
-                        val arr = buildJsonArray { FolderPaths.listFiles("embeddings").forEach { add(it) } }
-                        call.respondText(arr.toString(), ContentType.Application.Json)
-                    }
-                    get("/extensions") {
-                        call.respondText("[]", ContentType.Application.Json)
-                    }
-
-                    get("/system_stats") {
-                        val rt = Runtime.getRuntime()
-                        val devices = buildJsonArray {
-                            if (TorchRuntime.cudaAvailable) {
-                                val mem = TorchRuntime.cudaMemoryInfo(0)
-                                add(buildJsonObject {
-                                    put("name", TorchRuntime.deviceName(0))
-                                    put("type", "cuda")
-                                    put("index", 0)
-                                    put("vram_total", mem.totalBytes)
-                                    put("vram_free", mem.freeBytes)
-                                    put("torch_vram_total", mem.torchReservedBytes)
-                                    put("torch_vram_free", (mem.torchReservedBytes - mem.torchAllocatedBytes).coerceAtLeast(0))
-                                    put("aimdo_active", AimdoManager.available)
-                                })
-                            }
-                        }
-                        val body = buildJsonObject {
-                            put("system", buildJsonObject {
-                                put("os", System.getProperty("os.name"))
-                                put("komfyui_version", "0.1.0")
-                                put("jvm_version", System.getProperty("java.version"))
-                                put("ram_total", rt.maxMemory())
-                                put("ram_free", rt.freeMemory())
-                            })
-                            put("devices", devices)
-                        }
-                        call.respondText(body.toString(), ContentType.Application.Json)
-                    }
-
-                    // ---- Control ----
-                    post("/interrupt") {
-                        komfy.queue.interruptCurrent()
-                        call.respond(HttpStatusCode.OK)
-                    }
-                    post("/free") {
-                        val raw = call.receiveText()
-                        val req = if (raw.isNotBlank()) WorkflowJson.json.parseToJsonElement(raw).jsonObject else JsonObject(emptyMap())
-                        if (req["unload_models"]?.jsonPrimitive?.booleanOrNull == true) {
-                            ModelCache.clearAll()
-                        } else {
-                            VramCoordinator.offloadAll()
-                        }
-                        if (req["free_memory"]?.jsonPrimitive?.booleanOrNull == true) {
-                            komfy.engine.clearCache()
-                            TorchRuntime.emptyCache()
-                        }
-                        call.respond(HttpStatusCode.OK)
-                    }
                     post("/komfy/reload_custom_nodes") {
                         val reports = komfy.customNodeManager.loadAll()
                         val resp = buildJsonObject {
@@ -733,6 +467,561 @@ class KomfyServer(
                         )
                     }
                 }
+            }
+        }
+
+        private fun serverFeatureFlagsJson(): JsonObject = buildJsonObject {
+            put("supports_preview_metadata", true)
+            put("max_upload_size", 104857600)
+            put("extension", buildJsonObject {
+                put("manager", buildJsonObject { put("supports_v4", false) })
+            })
+            put("v2_execution", true)
+            put("subgraphs", true)
+        }
+
+        private fun Route.registerStandardComfyRoutes(komfy: KomfyServer) {
+            // ---- Node Schemas (/object_info) ----
+            get("/object_info") {
+                call.respondText(komfy.registry.toObjectInfoJson().toString(), ContentType.Application.Json)
+            }
+            get("/object_info/{node_class}") {
+                val cls = call.parameters["node_class"] ?: ""
+                val def = komfy.registry[cls]
+                if (def == null) {
+                    call.respond(HttpStatusCode.NotFound, "{}")
+                } else {
+                    val obj = buildJsonObject { put(cls, def.toObjectInfoJson()) }
+                    call.respondText(obj.toString(), ContentType.Application.Json)
+                }
+            }
+
+            // ---- Prompt Execution ----
+            get("/prompt") {
+                val body = buildJsonObject {
+                    put("exec_info", buildJsonObject {
+                        put("queue_remaining", komfy.queue.queueRemaining())
+                    })
+                }
+                call.respondText(body.toString(), ContentType.Application.Json)
+            }
+            post("/prompt") {
+                val raw = call.receiveText()
+                val req = WorkflowJson.json.parseToJsonElement(raw).jsonObject
+                val promptEl = req["prompt"]?.jsonObject
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Missing 'prompt' field"}""")
+                val prompt: PromptGraph = WorkflowJson.json.decodeFromJsonElement(promptEl)
+                val clientId = req["client_id"]?.jsonPrimitive?.contentOrNull
+                val extraData = req["extra_data"]?.jsonObject
+                val front = req["front"]?.jsonPrimitive?.booleanOrNull == true
+
+                val (queued, errors) = komfy.queue.enqueue(prompt, clientId, extraData, front)
+                if (errors.isNotEmpty()) {
+                    val errBody = buildJsonObject {
+                        put("error", buildJsonObject {
+                            put("type", "prompt_outputs_failed_validation")
+                            put("message", errors.joinToString("; "))
+                        })
+                        put("node_errors", JsonObject(emptyMap()))
+                    }
+                    call.respond(HttpStatusCode.BadRequest, errBody.toString())
+                } else {
+                    val resp = buildJsonObject {
+                        put("prompt_id", queued.promptId)
+                        put("number", queued.number)
+                        put("node_errors", JsonObject(emptyMap()))
+                    }
+                    call.respondText(resp.toString(), ContentType.Application.Json)
+                }
+            }
+
+            // ---- Queue, History & Jobs v2 ----
+            get("/queue") {
+                call.respondText(komfy.queue.getQueueJson().toString(), ContentType.Application.Json)
+            }
+            post("/queue") {
+                val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
+                if (req["clear"]?.jsonPrimitive?.booleanOrNull == true) {
+                    komfy.queue.clearPending()
+                }
+                req["delete"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.let {
+                    komfy.queue.deletePending(it)
+                }
+                call.respond(HttpStatusCode.OK)
+            }
+
+            get("/history") {
+                val maxItems = call.request.queryParameters["max_items"]?.toIntOrNull() ?: 200
+                call.respondText(komfy.queue.getHistoryJson(maxItems = maxItems).toString(), ContentType.Application.Json)
+            }
+            get("/history/{prompt_id}") {
+                val pid = call.parameters["prompt_id"] ?: ""
+                call.respondText(komfy.queue.getHistoryJson(promptId = pid).toString(), ContentType.Application.Json)
+            }
+            post("/history") {
+                val req = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
+                if (req["clear"]?.jsonPrimitive?.booleanOrNull == true) {
+                    komfy.queue.clearHistory()
+                }
+                req["delete"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.let {
+                    komfy.queue.deleteHistory(it)
+                }
+                call.respond(HttpStatusCode.OK)
+            }
+
+            get("/jobs") {
+                val statusFilter = call.request.queryParameters["status"]
+                val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 500) ?: 50
+                call.respondText(komfy.queue.getJobsJson(statusFilter, limit).toString(), ContentType.Application.Json)
+            }
+            get("/jobs/{job_id}") {
+                val jobId = call.parameters["job_id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+                val job = komfy.queue.getJobByIdJson(jobId)
+                    ?: return@get call.respond(HttpStatusCode.NotFound, """{"error":"Job not found"}""")
+                call.respondText(job.toString(), ContentType.Application.Json)
+            }
+
+            // ---- Images (/view with preview & channel transforms, /upload/image, /upload/mask) ----
+            get("/view") {
+                val filename = call.request.queryParameters["filename"]
+                    ?: return@get call.respond(HttpStatusCode.BadRequest, "Missing filename")
+                val subfolder = call.request.queryParameters["subfolder"] ?: ""
+                val type = call.request.queryParameters["type"] ?: "output"
+                val previewParam = call.request.queryParameters["preview"]
+                val channelParam = call.request.queryParameters["channel"]?.lowercase()
+
+                val baseDir = when (type) {
+                    "temp" -> FolderPaths.tempDir
+                    "input" -> FolderPaths.inputDir
+                    else -> FolderPaths.outputDir
+                }
+                val targetDir = if (subfolder.isNotBlank()) File(baseDir, subfolder) else baseDir
+                val file = File(targetDir, File(filename).name).canonicalFile
+                if (!file.path.startsWith(baseDir.canonicalPath) || !file.isFile) {
+                    return@get call.respond(HttpStatusCode.NotFound, "File not found")
+                }
+
+                if (channelParam == "rgb" || channelParam == "a" || !previewParam.isNullOrBlank()) {
+                    val img = runCatching { javax.imageio.ImageIO.read(file) }.getOrNull()
+                    if (img != null) {
+                        val processed = when (channelParam) {
+                            "rgb" -> {
+                                val rgb = java.awt.image.BufferedImage(img.width, img.height, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                                val g = rgb.createGraphics()
+                                g.drawImage(img, 0, 0, null)
+                                g.dispose()
+                                rgb
+                            }
+                            "a" -> {
+                                val alphaImg = java.awt.image.BufferedImage(img.width, img.height, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                                val hasAlpha = img.colorModel.hasAlpha()
+                                for (y in 0 until img.height) for (x in 0 until img.width) {
+                                    val a = if (hasAlpha) (img.getRGB(x, y) ushr 24) and 0xFF else 255
+                                    alphaImg.setRGB(x, y, (a shl 16) or (a shl 8) or a)
+                                }
+                                alphaImg
+                            }
+                            else -> img
+                        }
+                        if (!previewParam.isNullOrBlank()) {
+                            val parts = previewParam.split(';')
+                            val quality = (parts.getOrNull(1)?.toIntOrNull() ?: parts.getOrNull(0)?.toIntOrNull() ?: 85).coerceIn(20, 100) / 100f
+                            val rgbForJpeg = if (processed.type == java.awt.image.BufferedImage.TYPE_INT_RGB) {
+                                processed
+                            } else {
+                                java.awt.image.BufferedImage(processed.width, processed.height, java.awt.image.BufferedImage.TYPE_INT_RGB).also { dst ->
+                                    val g = dst.createGraphics()
+                                    g.color = java.awt.Color(24, 24, 28)
+                                    g.fillRect(0, 0, processed.width, processed.height)
+                                    g.drawImage(processed, 0, 0, null)
+                                    g.dispose()
+                                }
+                            }
+                            val jpeg = ImageCodec.encodeJpegPreview(rgbForJpeg, quality = quality, maxSize = 1024)
+                            return@get call.respondBytes(jpeg, ContentType.Image.JPEG)
+                        } else {
+                            val baos = java.io.ByteArrayOutputStream()
+                            javax.imageio.ImageIO.write(processed, "png", baos)
+                            return@get call.respondBytes(baos.toByteArray(), ContentType.Image.PNG)
+                        }
+                    }
+                }
+                call.respondFile(file)
+            }
+
+            post("/upload/image") {
+                val multipart = call.receiveMultipart()
+                var fileName = ""
+                var fileBytes: ByteArray? = null
+                var subfolder = ""
+                var imgType = "input"
+                multipart.forEachPart { part ->
+                    when (part) {
+                        is PartData.FileItem -> {
+                            fileName = File(part.originalFileName ?: "upload_${System.currentTimeMillis()}.png").name
+                            fileBytes = part.provider().toByteArray()
+                        }
+                        is PartData.FormItem -> {
+                            when (part.name) {
+                                "subfolder" -> subfolder = part.value.trim().replace('\\', '/').trim('/')
+                                "type" -> imgType = part.value.trim().lowercase().ifBlank { "input" }
+                            }
+                        }
+                        else -> {}
+                    }
+                    part.dispose()
+                }
+                val bytes = fileBytes
+                if (fileName.isEmpty() || bytes == null) {
+                    call.respond(HttpStatusCode.BadRequest, """{"error":"No image uploaded"}""")
+                } else {
+                    val baseDir = when (imgType) {
+                        "temp" -> FolderPaths.tempDir
+                        "output" -> FolderPaths.outputDir
+                        else -> FolderPaths.inputDir
+                    }
+                    val targetDir = if (subfolder.isNotBlank() && !subfolder.contains("..")) File(baseDir, subfolder) else baseDir
+                    val dest = File(targetDir, fileName).canonicalFile
+                    if (!dest.toPath().startsWith(baseDir.canonicalFile.toPath())) {
+                        return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Invalid destination path"}""")
+                    }
+                    dest.parentFile?.mkdirs()
+                    dest.writeBytes(bytes)
+                    val resp = buildJsonObject {
+                        put("name", dest.name)
+                        put("subfolder", subfolder)
+                        put("type", imgType)
+                    }
+                    call.respondText(resp.toString(), ContentType.Application.Json)
+                }
+            }
+
+            post("/upload/mask") {
+                val multipart = call.receiveMultipart()
+                var fileName = "clipspace-mask-${System.currentTimeMillis()}.png"
+                var maskBytes: ByteArray? = null
+                var originalRefRaw: String? = null
+                var subfolder = "clipspace"
+                var imgType = "input"
+                multipart.forEachPart { part ->
+                    when (part) {
+                        is PartData.FileItem -> {
+                            part.originalFileName?.takeIf { it.isNotBlank() }?.let { fileName = File(it).name }
+                            maskBytes = part.provider().toByteArray()
+                        }
+                        is PartData.FormItem -> {
+                            when (part.name) {
+                                "original_ref" -> originalRefRaw = part.value
+                                "subfolder" -> subfolder = part.value.trim().replace('\\', '/').trim('/')
+                                "type" -> imgType = part.value.trim().lowercase().ifBlank { "input" }
+                            }
+                        }
+                        else -> {}
+                    }
+                    part.dispose()
+                }
+                val uploaded = maskBytes
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, """{"error":"No mask image uploaded"}""")
+
+                if (!fileName.lowercase().endsWith(".png")) {
+                    fileName = fileName.substringBeforeLast('.') + ".png"
+                }
+
+                val baseDir = when (imgType) {
+                    "temp" -> FolderPaths.tempDir
+                    "output" -> FolderPaths.outputDir
+                    else -> FolderPaths.inputDir
+                }
+                val safeSub = subfolder.takeIf { it.isNotBlank() && !it.contains("..") } ?: ""
+                val targetDir = if (safeSub.isNotEmpty()) File(baseDir, safeSub) else baseDir
+                val dest = File(targetDir, fileName).canonicalFile
+                if (!dest.toPath().startsWith(baseDir.canonicalFile.toPath())) {
+                    return@post call.respond(HttpStatusCode.BadRequest, """{"error":"Invalid mask path"}""")
+                }
+                dest.parentFile?.mkdirs()
+
+                val origFile = originalRefRaw?.let { raw ->
+                    runCatching {
+                        val obj = WorkflowJson.json.parseToJsonElement(raw).jsonObject
+                        val fn = obj["filename"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
+                        val sub = obj["subfolder"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val tp = obj["type"]?.jsonPrimitive?.contentOrNull ?: "input"
+                        val oBase = when (tp) {
+                            "temp" -> FolderPaths.tempDir
+                            "output" -> FolderPaths.outputDir
+                            else -> FolderPaths.inputDir
+                        }
+                        val oDir = if (sub.isNotBlank() && !sub.contains("..")) File(oBase, sub) else oBase
+                        File(oDir, File(fn).name).canonicalFile.takeIf {
+                            it.toPath().startsWith(oBase.canonicalFile.toPath()) && it.isFile
+                        }
+                    }.getOrNull()
+                }
+
+                val composited = runCatching {
+                    val maskImg = javax.imageio.ImageIO.read(uploaded.inputStream())
+                    val origImg = origFile?.let { javax.imageio.ImageIO.read(it) }
+                    if (maskImg != null && origImg != null && maskImg.width == origImg.width && maskImg.height == origImg.height) {
+                        val w = origImg.width
+                        val h = origImg.height
+                        val out = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                        for (y in 0 until h) {
+                            for (x in 0 until w) {
+                                val rgb = origImg.getRGB(x, y) and 0x00FFFFFF
+                                val alpha = (maskImg.getRGB(x, y) ushr 24) and 0xFF
+                                out.setRGB(x, y, (alpha shl 24) or rgb)
+                            }
+                        }
+                        javax.imageio.ImageIO.write(out, "png", dest)
+                        true
+                    } else false
+                }.getOrDefault(false)
+
+                if (!composited) {
+                    dest.writeBytes(uploaded)
+                }
+
+                val resp = buildJsonObject {
+                    put("name", dest.name)
+                    put("subfolder", safeSub)
+                    put("type", imgType)
+                }
+                call.respondText(resp.toString(), ContentType.Application.Json)
+            }
+
+            // ---- Models, Metadata & Capabilities ----
+            get("/features") {
+                call.respondText(serverFeatureFlagsJson().toString(), ContentType.Application.Json)
+            }
+            get("/models") {
+                val arr = buildJsonArray { FolderPaths.getFolderNames().forEach { add(it) } }
+                call.respondText(arr.toString(), ContentType.Application.Json)
+            }
+            get("/models/{folder}") {
+                val folder = call.parameters["folder"] ?: ""
+                val arr = buildJsonArray { FolderPaths.listFiles(folder).forEach { add(it) } }
+                call.respondText(arr.toString(), ContentType.Application.Json)
+            }
+            get("/view_metadata/{folder_name}") {
+                val folder = call.parameters["folder_name"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+                val filename = call.request.queryParameters["filename"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+                val file = FolderPaths.resolveFile(folder, filename)
+                    ?: return@get call.respond(HttpStatusCode.NotFound, "{}")
+                val metaJson = runCatching {
+                    when {
+                        GgufFile.isGgufFile(file) -> {
+                            val (meta, _) = GgufFile.inspectKeys(file)
+                            buildJsonObject {
+                                meta.forEach { (k, v) -> if (v != null) put(k, v.toString()) }
+                            }
+                        }
+                        file.extension.equals("safetensors", ignoreCase = true) -> {
+                            val (meta, _) = SafetensorsFile.inspectKeys(file)
+                            buildJsonObject { meta.forEach { (k, v) -> put(k, v) } }
+                        }
+                        else -> JsonObject(emptyMap())
+                    }
+                }.getOrDefault(JsonObject(emptyMap()))
+                call.respondText(metaJson.toString(), ContentType.Application.Json)
+            }
+            get("/embeddings") {
+                val arr = buildJsonArray { FolderPaths.listFiles("embeddings").forEach { add(it) } }
+                call.respondText(arr.toString(), ContentType.Application.Json)
+            }
+            get("/extensions") {
+                call.respondText("[]", ContentType.Application.Json)
+            }
+
+            // ---- Standard ComfyUI Users, Userdata & Settings API ----
+            get("/users") {
+                val body = buildJsonObject {
+                    put("storage", "server")
+                    put("migrated", true)
+                    put("users", buildJsonObject { put("default", "default") })
+                }
+                call.respondText(body.toString(), ContentType.Application.Json)
+            }
+            get("/userdata") {
+                val subDir = call.request.queryParameters["dir"]?.trim()?.replace('\\', '/')?.trim('/') ?: ""
+                val recurse = call.request.queryParameters["recurse"]?.equals("true", ignoreCase = true) == true
+                val fullInfo = call.request.queryParameters["full_info"]?.equals("true", ignoreCase = true) == true
+                val safeSub = subDir.split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/")
+                val root = if (safeSub.isNotEmpty()) File(komfy.userDir, safeSub) else komfy.userDir
+                val files = if (root.isDirectory) {
+                    val seq = if (recurse) root.walkTopDown().filter { it.isFile } else root.listFiles()?.asSequence()?.filter { it.isFile } ?: emptySequence()
+                    seq.sortedBy { it.relativeTo(root).path.lowercase() }.toList()
+                } else emptyList()
+                val arr = buildJsonArray {
+                    for (f in files) {
+                        val rel = f.relativeTo(root).path.replace('\\', '/')
+                        if (fullInfo) {
+                            add(buildJsonObject {
+                                put("path", rel)
+                                put("size", f.length())
+                                put("modified", f.lastModified())
+                            })
+                        } else {
+                            add(rel)
+                        }
+                    }
+                }
+                call.respondText(arr.toString(), ContentType.Application.Json)
+            }
+            get("/userdata/{path...}") {
+                val parts = call.parameters.getAll("path").orEmpty().filter { it.isNotBlank() && it != "." && it != ".." }
+                if (parts.isEmpty()) return@get call.respond(HttpStatusCode.BadRequest)
+                val target = File(komfy.userDir, parts.joinToString("/")).canonicalFile
+                if (!target.path.startsWith(komfy.userDir.canonicalPath) || !target.isFile) {
+                    return@get call.respond(HttpStatusCode.NotFound)
+                }
+                call.respondFile(target)
+            }
+            post("/userdata/{path...}") {
+                val parts = call.parameters.getAll("path").orEmpty().filter { it.isNotBlank() && it != "." && it != ".." }
+                if (parts.isEmpty()) return@post call.respond(HttpStatusCode.BadRequest)
+                val target = File(komfy.userDir, parts.joinToString("/")).canonicalFile
+                if (!target.path.startsWith(komfy.userDir.canonicalPath)) {
+                    return@post call.respond(HttpStatusCode.Forbidden)
+                }
+                target.parentFile?.mkdirs()
+                target.writeBytes(call.receive<ByteArray>())
+                call.respondText(
+                    buildJsonObject { put("path", target.relativeTo(komfy.userDir).path.replace('\\', '/')) }.toString(),
+                    ContentType.Application.Json,
+                )
+            }
+            delete("/userdata/{path...}") {
+                val parts = call.parameters.getAll("path").orEmpty().filter { it.isNotBlank() && it != "." && it != ".." }
+                if (parts.isEmpty()) return@delete call.respond(HttpStatusCode.BadRequest)
+                val target = File(komfy.userDir, parts.joinToString("/")).canonicalFile
+                if (!target.path.startsWith(komfy.userDir.canonicalPath) || !target.isFile) {
+                    return@delete call.respond(HttpStatusCode.NotFound)
+                }
+                target.delete()
+                call.respond(HttpStatusCode.NoContent)
+            }
+            get("/settings") {
+                val content = if (komfy.comfyUserSettingsFile.isFile) komfy.comfyUserSettingsFile.readText() else "{}"
+                call.respondText(content, ContentType.Application.Json)
+            }
+            post("/settings") {
+                val incoming = WorkflowJson.json.parseToJsonElement(call.receiveText()).jsonObject
+                val merged = LinkedHashMap<String, JsonElement>()
+                if (komfy.comfyUserSettingsFile.isFile) {
+                    runCatching { WorkflowJson.json.parseToJsonElement(komfy.comfyUserSettingsFile.readText()).jsonObject.forEach { (k, v) -> merged[k] = v } }
+                }
+                incoming.forEach { (k, v) -> merged[k] = v }
+                komfy.comfyUserSettingsFile.parentFile?.mkdirs()
+                komfy.comfyUserSettingsFile.writeText(JsonObject(merged).toString())
+                call.respond(HttpStatusCode.OK)
+            }
+            get("/settings/{id}") {
+                val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+                val cur = if (komfy.comfyUserSettingsFile.isFile) {
+                    runCatching { WorkflowJson.json.parseToJsonElement(komfy.comfyUserSettingsFile.readText()).jsonObject }.getOrNull()
+                } else null
+                val v = cur?.get(id) ?: JsonNull
+                call.respondText(v.toString(), ContentType.Application.Json)
+            }
+            post("/settings/{id}") {
+                val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+                val value = WorkflowJson.json.parseToJsonElement(call.receiveText())
+                val merged = LinkedHashMap<String, JsonElement>()
+                if (komfy.comfyUserSettingsFile.isFile) {
+                    runCatching { WorkflowJson.json.parseToJsonElement(komfy.comfyUserSettingsFile.readText()).jsonObject.forEach { (k, v) -> merged[k] = v } }
+                }
+                merged[id] = value
+                komfy.comfyUserSettingsFile.parentFile?.mkdirs()
+                komfy.comfyUserSettingsFile.writeText(JsonObject(merged).toString())
+                call.respond(HttpStatusCode.OK)
+            }
+
+            // ---- Internal Introspection Endpoints ----
+            get("/internal/logs") {
+                val text = komfy.queue.recentLogs().joinToString("\n") { (ts, m) -> "[$ts] $m" }
+                call.respondText(text, ContentType.Text.Plain)
+            }
+            get("/internal/logs/raw") {
+                val body = buildJsonObject {
+                    put("entries", buildJsonArray {
+                        for ((ts, m) in komfy.queue.recentLogs()) {
+                            add(buildJsonObject { put("t", ts.toString()); put("m", m) })
+                        }
+                    })
+                    put("size", buildJsonObject { put("cols", 120); put("rows", 40) })
+                }
+                call.respondText(body.toString(), ContentType.Application.Json)
+            }
+            get("/internal/folder_paths") {
+                val body = buildJsonObject {
+                    for (folder in FolderPaths.getFolderNames()) {
+                        put(folder, buildJsonArray {
+                            FolderPaths.getFolderPaths(folder).forEach { add(it.absolutePath) }
+                        })
+                    }
+                }
+                call.respondText(body.toString(), ContentType.Application.Json)
+            }
+            get("/internal/files/{directory_type}") {
+                val dirType = call.parameters["directory_type"]?.lowercase() ?: "output"
+                val dir = when (dirType) {
+                    "input" -> FolderPaths.inputDir
+                    "temp" -> FolderPaths.tempDir
+                    else -> FolderPaths.outputDir
+                }
+                val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }.orEmpty()
+                val arr = buildJsonArray { files.forEach { add(it.name) } }
+                call.respondText(arr.toString(), ContentType.Application.Json)
+            }
+
+            get("/system_stats") {
+                val rt = Runtime.getRuntime()
+                val devices = buildJsonArray {
+                    if (TorchRuntime.cudaAvailable) {
+                        val mem = TorchRuntime.cudaMemoryInfo(0)
+                        add(buildJsonObject {
+                            put("name", TorchRuntime.deviceName(0))
+                            put("type", "cuda")
+                            put("index", 0)
+                            put("vram_total", mem.totalBytes)
+                            put("vram_free", mem.freeBytes)
+                            put("torch_vram_total", mem.torchReservedBytes)
+                            put("torch_vram_free", (mem.torchReservedBytes - mem.torchAllocatedBytes).coerceAtLeast(0))
+                            put("aimdo_active", AimdoManager.available)
+                        })
+                    }
+                }
+                val body = buildJsonObject {
+                    put("system", buildJsonObject {
+                        put("os", System.getProperty("os.name"))
+                        put("komfyui_version", "0.1.0")
+                        put("jvm_version", System.getProperty("java.version"))
+                        put("ram_total", rt.maxMemory())
+                        put("ram_free", rt.freeMemory())
+                    })
+                    put("devices", devices)
+                }
+                call.respondText(body.toString(), ContentType.Application.Json)
+            }
+
+            // ---- Control ----
+            post("/interrupt") {
+                komfy.queue.interruptCurrent()
+                call.respond(HttpStatusCode.OK)
+            }
+            post("/free") {
+                val raw = call.receiveText()
+                val req = if (raw.isNotBlank()) WorkflowJson.json.parseToJsonElement(raw).jsonObject else JsonObject(emptyMap())
+                if (req["unload_models"]?.jsonPrimitive?.booleanOrNull == true) {
+                    ModelCache.clearAll()
+                } else {
+                    VramCoordinator.offloadAll()
+                }
+                if (req["free_memory"]?.jsonPrimitive?.booleanOrNull == true) {
+                    komfy.engine.clearCache()
+                    TorchRuntime.emptyCache()
+                }
+                call.respond(HttpStatusCode.OK)
             }
         }
     }

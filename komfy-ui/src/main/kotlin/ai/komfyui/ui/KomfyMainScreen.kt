@@ -178,8 +178,19 @@ fun KomfyMainScreen(serverUrl: String) {
         }
     }
 
-    LaunchedEffect(state.isTextInputFocused, state.showSearchBox, state.contextMenu) {
-        if (!state.isTextInputFocused && !state.showSearchBox && state.contextMenu == null) {
+    LaunchedEffect(
+        state.isTextInputFocused,
+        state.showSearchBox,
+        state.showFindInGraph,
+        state.inspectingNodePropertiesId,
+        state.contextMenu,
+    ) {
+        if (!state.isTextInputFocused &&
+            !state.showSearchBox &&
+            !state.showFindInGraph &&
+            state.inspectingNodePropertiesId == null &&
+            state.contextMenu == null
+        ) {
             runCatching { rootFocus.requestFocus() }
         }
     }
@@ -216,31 +227,62 @@ fun KomfyMainScreen(serverUrl: String) {
                             }
                             true
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.G -> {
+                        ev.isCtrlPressed && ev.key == Key.F -> {
+                            state.showFindInGraph = !state.showFindInGraph
+                            state.showSearchBox = false
+                            state.contextMenu = null
+                            true
+                        }
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showSaveAsDialog && !state.showFindInGraph && state.editingGroupTitleId == null && state.editingNodeTitleId == null && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Z -> {
+                            state.redo(); true
+                        }
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showSaveAsDialog && !state.showFindInGraph && state.editingGroupTitleId == null && state.editingNodeTitleId == null && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && !ev.isShiftPressed && ev.key == Key.Z -> {
+                            state.undo(); true
+                        }
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showSaveAsDialog && !state.showFindInGraph && state.editingGroupTitleId == null && state.editingNodeTitleId == null && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.Y -> {
+                            state.redo(); true
+                        }
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.G -> {
                             state.convertSelectionToSubgraph() != null
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.C -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.C -> {
                             state.copySelectedNodes() > 0
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.X -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.X -> {
                             state.cutSelectedNodes() > 0
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.V -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.V -> {
                             state.pasteClipboard() > 0
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && (ev.key == Key.Delete || ev.key == Key.Backspace) -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && (ev.key == Key.Delete || ev.key == Key.Backspace) -> {
                             state.deleteSelectedNodes(); true
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.D -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.D -> {
                             state.cloneSelectedNodes(); true
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.B -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.B -> {
                             state.toggleBypassSelected(); true
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.isCtrlPressed && ev.key == Key.M -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.isCtrlPressed && ev.key == Key.M -> {
                             state.toggleMuteSelected(); true
                         }
-                        !state.isTextInputFocused && !state.showSearchBox && ev.key == Key.Spacebar -> {
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && ev.key == Key.F2 -> {
+                            when {
+                                state.selectedGroupId != null -> {
+                                    state.editingGroupTitleId = state.selectedGroupId
+                                    true
+                                }
+                                state.selectedNodeIds.size == 1 -> {
+                                    val target = state.nodes.firstOrNull { it.id == state.selectedNodeIds.first() }
+                                    if (target != null && !state.isBoundaryNode(target)) {
+                                        state.editingNodeTitleId = target.id
+                                        true
+                                    } else false
+                                }
+                                else -> false
+                            }
+                        }
+                        !state.isTextInputFocused && !state.showSearchBox && !state.showFindInGraph && state.inspectingNodePropertiesId == null && ev.key == Key.Spacebar -> {
                             state.pendingLinkConnection = null
                             state.searchAnchorScreenPos = state.lastPointerScreenPos
                             state.searchSpawnWorldPos = state.screenToWorld(state.lastPointerScreenPos)
@@ -249,10 +291,16 @@ fun KomfyMainScreen(serverUrl: String) {
                         }
                         ev.key == Key.Escape -> {
                             state.showSearchBox = false
+                            state.showFindInGraph = false
                             state.pendingLinkConnection = null
                             state.showSaveAsDialog = false
+                            state.showMissingNodesDialog = false
+                            state.inspectingNodePropertiesId = null
                             state.contextMenu = null
                             state.lightboxBitmap = null
+                            state.editingGroupTitleId = null
+                            state.editingNodeTitleId = null
+                            state.selectedGroupId = null
                             state.requestCanvasFocus()
                             true
                         }
@@ -274,17 +322,20 @@ fun KomfyMainScreen(serverUrl: String) {
                 modifier = Modifier.align(Alignment.CenterStart),
             )
 
-            // Subgraph Breadcrumb Navigation Bar (shifts right when sidebar drawer is open)
+            // Multi-Tab Workflow Bar + Subgraph Breadcrumb Navigation Bar (shifts right when sidebar drawer is open)
             val leftInset = when (state.activeSidebarTab) {
                 ai.komfyui.ui.state.SidebarTab.NONE -> 56.dp
                 ai.komfyui.ui.state.SidebarTab.CUSTOM_NODES -> 440.dp
                 ai.komfyui.ui.state.SidebarTab.SETTINGS -> 480.dp
                 else -> 342.dp
             }
-            SubgraphBreadcrumbBar(
-                state = state,
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.align(Alignment.TopStart).padding(start = leftInset, top = 12.dp),
-            )
+            ) {
+                WorkflowTabBarOverlay(state = state)
+                SubgraphBreadcrumbBar(state = state)
+            }
 
             // Floating top-center execution progress bar (detached from nodes)
             if (state.settings.showProgressBar) {
@@ -301,6 +352,13 @@ fun KomfyMainScreen(serverUrl: String) {
                 modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
             )
 
+            // Interactive bottom-right Skia canvas minimap
+            CanvasMinimapOverlay(
+                state = state,
+                viewportSize = viewportSize,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 12.dp),
+            )
+
             // Bottom-left mini help / zoom HUD (toggleable in Settings, avoids overlapping sidebar)
             if (state.settings.showZoomHud) {
                 Box(
@@ -311,7 +369,7 @@ fun KomfyMainScreen(serverUrl: String) {
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
                     Text(
-                        text = "Zoom ${(state.zoom * 100).toInt()}%  •  ${state.currentWorkflowName}  •  Ctrl+S: Save  •  Ctrl+G: Subgraph  •  Ctrl+C/X/V: Copy/Cut/Paste  •  Ctrl+Enter: Queue",
+                        text = "Zoom ${(state.zoom * 100).toInt()}%  •  ${state.currentWorkflowName}  •  Ctrl+F: Find  •  Ctrl+Drag: Select  •  Alt+Drag: Cut Wire  •  Ctrl+Z/Y: Undo/Redo  •  Ctrl+Enter: Queue",
                         color = LiteGraphTheme.TextSecondary,
                         fontSize = 11.sp,
                     )
@@ -321,11 +379,23 @@ fun KomfyMainScreen(serverUrl: String) {
             // Double-click / Space / Right-click cursor-anchored Add Node Popup
             NodeSearchOverlay(state, viewportSize)
 
+            // Ctrl+F Find-in-Graph quick jump overlay
+            FindNodeInGraphOverlay(state, viewportSize)
+
             // Right-click Context Menu
             CanvasContextMenuOverlay(state, viewportSize)
 
             // In-UI Save As Dialog
             SaveWorkflowDialogOverlay(state)
+
+            // Node Properties Inspector Dialog
+            NodePropertiesDialogOverlay(state)
+
+            // Missing Node Types Warning Dialog
+            MissingNodesDialogOverlay(state)
+
+            // Floating Slot/Widget Hover Tooltip
+            HoverTooltipOverlay(state, viewportSize)
 
             // Full-size Image Lightbox
             ImageLightboxOverlay(state)

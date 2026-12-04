@@ -538,6 +538,31 @@ private fun GpuExecutionSettingsSection(state: GraphEditorState, s: KomfySetting
     ) { next ->
         state.updateSettings(s.copy(emptyCacheBetweenNodes = next))
     }
+
+    HorizontalDivider(color = LiteGraphTheme.PanelBorder)
+
+    SettingsSectionTitle("EXECUTION CACHE POLICY")
+    SettingsHint("Classic caches the active workflow; LRU retains cross-workflow outputs up to the limit; None always recomputes.")
+    val currentCacheMode = ExecutionCacheMode.fromString(s.cacheMode)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (mode in ExecutionCacheMode.entries) {
+            SettingsOptionRow(
+                label = mode.label,
+                selected = currentCacheMode == mode,
+            ) {
+                state.updateSettings(s.copy(cacheMode = mode.name))
+                state.statusMessage = "Cache mode: ${mode.label}"
+            }
+        }
+    }
+    if (currentCacheMode == ExecutionCacheMode.LRU) {
+        SettingsChipPickerRow(
+            label = "LRU Max Entries",
+            options = listOf(16 to "16", 32 to "32", 64 to "64", 128 to "128"),
+            selected = s.cacheLruLimit,
+            onSelect = { lim -> state.updateSettings(s.copy(cacheLruLimit = lim)) },
+        )
+    }
 }
 
 @Composable
@@ -681,6 +706,9 @@ private fun CanvasSettingsSection(state: GraphEditorState, s: KomfySettingsDto) 
     }
     SettingsToggleRow(label = "Show bottom shortcut HUD", checked = s.showZoomHud) { next ->
         state.updateSettings(s.copy(showZoomHud = next))
+    }
+    SettingsToggleRow(label = "Show canvas minimap", checked = s.showMinimap) { next ->
+        state.updateSettings(s.copy(showMinimap = next))
     }
     SettingsToggleRow(label = "Invert scroll-wheel zoom direction", checked = s.invertZoomScroll) { next ->
         state.updateSettings(s.copy(invertZoomScroll = next))

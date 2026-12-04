@@ -6,6 +6,7 @@ import ai.komfyui.ui.state.*
 import ai.komfyui.ui.theme.LiteGraphTheme
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,22 +18,30 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -78,16 +87,38 @@ fun NodeGraphCanvas(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
     var lastTapTime by remember { mutableStateOf(0L) }
     var lastTapPos by remember { mutableStateOf(Offset.Zero) }
+    var lastGroupHeaderTapId by remember { mutableStateOf<Int?>(null) }
+    var lastGroupHeaderTapTime by remember { mutableStateOf(0L) }
     var panning by remember { mutableStateOf(false) }
     var marqueeActive by remember { mutableStateOf(false) }
+    var marqueeAdditive by remember { mutableStateOf(false) }
+    var cuttingLinks by remember { mutableStateOf(false) }
+    var draggingGroupId by remember { mutableStateOf<Int?>(null) }
+    var draggingGroupMoveNodes by remember { mutableStateOf(true) }
+    var capturedGroupNodeIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var resizingGroupId by remember { mutableStateOf<Int?>(null) }
+    var hoveredGroupHeaderId by remember { mutableStateOf<Int?>(null) }
+    var hoveredGroupResizeId by remember { mutableStateOf<Int?>(null) }
+    var lastPressShiftHeld by remember { mutableStateOf(false) }
+    var lastPressCtrlHeld by remember { mutableStateOf(false) }
+    var lastPressAltHeld by remember { mutableStateOf(false) }
     val canvasFocusManager = LocalFocusManager.current
+
+    val canvasPointerCursor = when {
+        cuttingLinks -> PointerIcon(Cursor(Cursor.CROSSHAIR_CURSOR))
+        resizingGroupId != null || hoveredGroupResizeId != null -> PointerIcon(Cursor(Cursor.SE_RESIZE_CURSOR))
+        draggingGroupId != null || hoveredGroupHeaderId != null -> PointerIcon(Cursor(Cursor.MOVE_CURSOR))
+        else -> PointerIcon.Default
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(LiteGraphTheme.CanvasBg)
+            .pointerHoverIcon(canvasPointerCursor)
             .onSizeChanged { onViewportChanged(it) }
             // Scroll wheel zoom centered on pointer
             .onPointerEvent(PointerEventType.Scroll) { event ->
@@ -100,15 +131,30 @@ fun NodeGraphCanvas(
                     state.zoomAt(change.position, factor)
                 }
             }
-            // Right-click context menu + Double-click empty canvas -> Search Box
+            // Right-click context menu + Double-click empty canvas -> Search Box + Group header/resize click
             .onPointerEvent(PointerEventType.Press) { event ->
                 val change = event.changes.firstOrNull() ?: return@onPointerEvent
                 val pos = change.position
                 val world = state.screenToWorld(pos)
+                lastPressShiftHeld = event.keyboardModifiers.isShiftPressed
+                lastPressCtrlHeld = event.keyboardModifiers.isCtrlPressed
+                lastPressAltHeld = event.keyboardModifiers.isAltPressed
 
                 if (event.buttons.isSecondaryPressed) {
+                    canvasFocusManager.clearFocus()
                     val hitNode = hitTestNode(state, world)
-                    state.contextMenu = GraphContextMenuState(pos, world, hitNode?.id)
+                    val hitLink = if (hitNode == null) hitTestLink(state, world) else null
+                    val hitGroup = if (hitNode == null && hitLink == null) state.hitTestGroup(world) else null
+                    if (hitGroup != null) {
+                        state.selectedGroupId = hitGroup.id
+                    }
+                    state.contextMenu = GraphContextMenuState(
+                        screenPos = pos,
+                        worldPos = world,
+                        targetNodeId = hitNode?.id,
+                        targetGroupId = hitGroup?.id,
+                        targetLinkId = hitLink?.id,
+                    )
                     state.showSearchBox = false
                     state.pendingLinkConnection = null
                     return@onPointerEvent
@@ -119,7 +165,10 @@ fun NodeGraphCanvas(
 
                 if (event.buttons.isPrimaryPressed && !event.buttons.isTertiaryPressed) {
                     val hitNode = hitTestNode(state, world)
-                    if (hitNode == null) {
+                    if (hitNode != null) {
+                        state.selectedGroupId = null
+                        state.editingGroupTitleId = null
+                    } else {
                         // Outer-margin generous slot grab: clicking slightly outside a node's left/right edge
                         // next to an input/output dot still grabs that slot cleanly.
                         val edgeSlot = hitTestSlotOuterMargin(state, world)
@@ -129,8 +178,43 @@ fun NodeGraphCanvas(
                             startDraggingFromSlot(state, edgeSlot.first, edgeSlot.second, edgeSlot.third)
                             return@onPointerEvent
                         }
+                        val resizeHandleWorld = 22f / state.zoom.coerceIn(0.4f, 2.0f)
+                        val hitResizeGroup = state.hitTestGroupResizeCorner(world, resizeHandleWorld)
+                        if (hitResizeGroup != null) {
+                            canvasFocusManager.clearFocus()
+                            state.requestCanvasFocus()
+                            state.selectedNodeIds.clear()
+                            state.selectedGroupId = hitResizeGroup.id
+                            state.editingGroupTitleId = null
+                            return@onPointerEvent
+                        }
+                        val hitHeaderGroup = state.hitTestGroupHeader(world)
+                        if (hitHeaderGroup != null) {
+                            val now = System.currentTimeMillis()
+                            state.selectedNodeIds.clear()
+                            state.selectedGroupId = hitHeaderGroup.id
+                            if (lastGroupHeaderTapId == hitHeaderGroup.id && now - lastGroupHeaderTapTime < 340L) {
+                                state.editingGroupTitleId = hitHeaderGroup.id
+                                lastGroupHeaderTapId = null
+                                lastGroupHeaderTapTime = 0L
+                            } else {
+                                if (state.editingGroupTitleId != hitHeaderGroup.id) {
+                                    state.editingGroupTitleId = null
+                                    canvasFocusManager.clearFocus()
+                                    state.requestCanvasFocus()
+                                }
+                                lastGroupHeaderTapId = hitHeaderGroup.id
+                                lastGroupHeaderTapTime = now
+                            }
+                            return@onPointerEvent
+                        }
+
+                        // Empty space (or empty interior of a group)
                         canvasFocusManager.clearFocus()
                         state.requestCanvasFocus()
+                        state.selectedGroupId = null
+                        state.editingGroupTitleId = null
+                        state.editingNodeTitleId = null
                         val now = System.currentTimeMillis()
                         if (now - lastTapTime < 320 && (pos - lastTapPos).getDistance() < 12f) {
                             state.pendingLinkConnection = null
@@ -141,51 +225,190 @@ fun NodeGraphCanvas(
                         } else {
                             lastTapTime = now
                             lastTapPos = pos
-                            if (!event.keyboardModifiers.isShiftPressed) {
+                            if (!event.keyboardModifiers.isShiftPressed && !event.keyboardModifiers.isCtrlPressed && !event.keyboardModifiers.isAltPressed) {
                                 state.selectedNodeIds.clear()
                             }
                         }
                     }
                 }
             }
-            // Canvas pan (drag on empty space, or Shift+drag for marquee selection)
+            // Canvas pan, Marquee select (Ctrl/Shift+drag), Wire Slicer (Alt+drag), Group header drag & resize
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { start ->
                         val world = state.screenToWorld(start)
-                        if (hitTestNode(state, world) == null && state.draggingLink == null) {
-                            panning = true
-                            marqueeActive = false
+                        if (hitTestNode(state, world) == null && state.draggingLink == null && state.editingGroupTitleId == null && state.editingNodeTitleId == null) {
+                            val resizeHandleWorld = 22f / state.zoom.coerceIn(0.4f, 2.0f)
+                            val hitResize = state.hitTestGroupResizeCorner(world, resizeHandleWorld)
+                            val hitHeader = if (hitResize == null) state.hitTestGroupHeader(world) else null
+                            when {
+                                lastPressAltHeld -> {
+                                    cuttingLinks = true
+                                    state.cutLineStartWorld = world
+                                    state.cutLineEndWorld = world
+                                    panning = false
+                                    marqueeActive = false
+                                    draggingGroupId = null
+                                    resizingGroupId = null
+                                }
+                                hitResize != null -> {
+                                    state.beginUndoBatch("Resize group")
+                                    resizingGroupId = hitResize.id
+                                    state.selectedGroupId = hitResize.id
+                                    panning = false
+                                    marqueeActive = false
+                                    cuttingLinks = false
+                                    draggingGroupId = null
+                                }
+                                hitHeader != null -> {
+                                    state.beginUndoBatch("Move group")
+                                    draggingGroupId = hitHeader.id
+                                    state.selectedGroupId = hitHeader.id
+                                    draggingGroupMoveNodes = !lastPressShiftHeld
+                                    capturedGroupNodeIds = if (draggingGroupMoveNodes) {
+                                        state.nodesInsideGroup(hitHeader.id).map { it.id }.toSet()
+                                    } else emptySet()
+                                    panning = false
+                                    marqueeActive = false
+                                    cuttingLinks = false
+                                    resizingGroupId = null
+                                }
+                                lastPressCtrlHeld || lastPressShiftHeld -> {
+                                    marqueeActive = true
+                                    marqueeAdditive = lastPressShiftHeld
+                                    state.marqueeStartWorld = world
+                                    state.marqueeEndWorld = world
+                                    panning = false
+                                    cuttingLinks = false
+                                    draggingGroupId = null
+                                    resizingGroupId = null
+                                }
+                                else -> {
+                                    panning = true
+                                    marqueeActive = false
+                                    cuttingLinks = false
+                                    draggingGroupId = null
+                                    resizingGroupId = null
+                                }
+                            }
                         }
                     },
                     onDrag = { change, dragAmount ->
-                        if (panning && state.draggingLink == null) {
-                            state.panX += dragAmount.x
-                            state.panY += dragAmount.y
-                            change.consume()
-                        } else if (marqueeActive) {
-                            state.marqueeEndWorld = state.screenToWorld(change.position)
-                            change.consume()
+                        val rGid = resizingGroupId
+                        val dGid = draggingGroupId
+                        when {
+                            cuttingLinks -> {
+                                state.cutLineEndWorld = state.screenToWorld(change.position)
+                                change.consume()
+                            }
+                            rGid != null -> {
+                                val g = state.groups.firstOrNull { it.id == rGid }
+                                if (g != null && g.bounding.size >= 4) {
+                                    state.resizeGroup(
+                                        rGid,
+                                        g.bounding[2] + dragAmount.x / state.zoom,
+                                        g.bounding[3] + dragAmount.y / state.zoom,
+                                    )
+                                }
+                                change.consume()
+                            }
+                            dGid != null -> {
+                                state.moveGroup(
+                                    groupId = dGid,
+                                    dx = dragAmount.x / state.zoom,
+                                    dy = dragAmount.y / state.zoom,
+                                    moveNodes = draggingGroupMoveNodes,
+                                    capturedNodeIds = capturedGroupNodeIds,
+                                )
+                                change.consume()
+                            }
+                            panning && state.draggingLink == null -> {
+                                state.panX += dragAmount.x
+                                state.panY += dragAmount.y
+                                change.consume()
+                            }
+                            marqueeActive -> {
+                                state.marqueeEndWorld = state.screenToWorld(change.position)
+                                change.consume()
+                            }
                         }
                     },
                     onDragEnd = {
+                        if (cuttingLinks) {
+                            val cs = state.cutLineStartWorld
+                            val ce = state.cutLineEndWorld
+                            if (cs != null && ce != null && (cs - ce).getDistance() > 4f) {
+                                val hitIds = findLinksIntersectingSegment(state, cs, ce)
+                                if (hitIds.isNotEmpty()) {
+                                    state.disconnectLinksByIds(hitIds)
+                                }
+                            }
+                        }
+                        if (marqueeActive) {
+                            val ms = state.marqueeStartWorld
+                            val me = state.marqueeEndWorld
+                            if (ms != null && me != null) {
+                                applyMarqueeSelection(state, ms, me, additive = marqueeAdditive)
+                            }
+                        }
+                        draggingGroupId?.let { gid ->
+                            state.snapGroupToGrid(gid, moveNodes = draggingGroupMoveNodes, capturedNodeIds = capturedGroupNodeIds)
+                            if (state.activeSubgraphId != null) state.commitActiveSubgraph()
+                            state.endUndoBatch()
+                        }
+                        resizingGroupId?.let {
+                            if (state.activeSubgraphId != null) state.commitActiveSubgraph()
+                            state.endUndoBatch()
+                        }
                         panning = false
                         marqueeActive = false
+                        cuttingLinks = false
+                        draggingGroupId = null
+                        capturedGroupNodeIds = emptySet()
+                        resizingGroupId = null
                         state.marqueeStartWorld = null
                         state.marqueeEndWorld = null
+                        state.cutLineStartWorld = null
+                        state.cutLineEndWorld = null
                     },
                     onDragCancel = {
+                        if (draggingGroupId != null || resizingGroupId != null) {
+                            state.endUndoBatch()
+                        }
                         panning = false
                         marqueeActive = false
+                        cuttingLinks = false
+                        draggingGroupId = null
+                        capturedGroupNodeIds = emptySet()
+                        resizingGroupId = null
+                        state.marqueeStartWorld = null
+                        state.marqueeEndWorld = null
+                        state.cutLineStartWorld = null
+                        state.cutLineEndWorld = null
                     },
                 )
             }
-            // Live cursor tracking + drag-wire tracking across entire canvas
+            // Live cursor tracking + group header/resize hover + drag-wire tracking across entire canvas
             .onPointerEvent(PointerEventType.Move) { event ->
                 val pos = event.changes.firstOrNull()?.position ?: return@onPointerEvent
                 state.lastPointerScreenPos = pos
-                val drag = state.draggingLink ?: return@onPointerEvent
-                state.draggingLink = drag.copy(currentWorldPos = state.screenToWorld(pos))
+                val world = state.screenToWorld(pos)
+                val drag = state.draggingLink
+                if (drag != null) {
+                    hoveredGroupHeaderId = null
+                    hoveredGroupResizeId = null
+                    state.draggingLink = drag.copy(currentWorldPos = world)
+                    return@onPointerEvent
+                }
+                if (hitTestNode(state, world) == null) {
+                    val resizeHandleWorld = 22f / state.zoom.coerceIn(0.4f, 2.0f)
+                    val hResize = state.hitTestGroupResizeCorner(world, resizeHandleWorld)
+                    hoveredGroupResizeId = hResize?.id
+                    hoveredGroupHeaderId = if (hResize == null) state.hitTestGroupHeader(world)?.id else null
+                } else {
+                    hoveredGroupResizeId = null
+                    hoveredGroupHeaderId = null
+                }
             }
             .onPointerEvent(PointerEventType.Release) { event ->
                 val drag = state.draggingLink ?: return@onPointerEvent
@@ -193,6 +416,7 @@ fun NodeGraphCanvas(
                 val world = state.screenToWorld(pos)
                 val connected = completeLinkDrop(state, drag, world)
                 state.draggingLink = null
+                state.endUndoBatch()
                 if (!connected) {
                     val originNode = state.nodes.firstOrNull { it.id == drag.fromNodeId }
                     val startWorld = originNode?.let {
@@ -223,7 +447,7 @@ fun NodeGraphCanvas(
             if (state.settings.showGrid) {
                 drawLiteGraphGrid(state.panX, state.panY, state.zoom, state.settings.gridSize.coerceIn(5, 100).toFloat())
             }
-            drawGroups(state)
+            drawGroups(state, textMeasurer, hoveredGroupHeaderId, hoveredGroupResizeId)
             drawLinks(state, linkStyle)
             (state.draggingLink ?: state.pendingLinkConnection)?.let { drag ->
                 val startWorld = if (drag.isFromOutput) {
@@ -262,6 +486,22 @@ fun NodeGraphCanvas(
                 drawRect(Color(0x333B82F6), Offset(left, top), Size(w, h))
                 drawRect(LiteGraphTheme.AccentBlue, Offset(left, top), Size(w, h), style = Stroke(1.5f))
             }
+            // Alt+drag wire slicer laser line
+            val cs = state.cutLineStartWorld
+            val ce = state.cutLineEndWorld
+            if (cs != null && ce != null) {
+                val p0 = state.worldToScreen(cs)
+                val p1 = state.worldToScreen(ce)
+                drawLine(
+                    color = Color(0xFFEF4444),
+                    start = p0,
+                    end = p1,
+                    strokeWidth = 2.4f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f),
+                )
+                drawCircle(Color(0xFFEF4444), radius = 4f, center = p0)
+                drawCircle(Color(0xFFEF4444), radius = 4f, center = p1)
+            }
         }
 
         // 2. Interactive LiteGraph Nodes positioned in world->screen coordinates
@@ -272,6 +512,30 @@ fun NodeGraphCanvas(
                     state = state,
                     density = density,
                     snapTarget = activeSnapTarget,
+                )
+            }
+        }
+
+        // 3. Inline Group Title Editor overlay (activated via double-click on group header or Rename Group menu)
+        state.editingGroupTitleId?.let { editId ->
+            val editGroup = state.groups.firstOrNull { it.id == editId }
+            if (editGroup != null && editGroup.bounding.size >= 4) {
+                GroupInlineTitleEditor(
+                    group = editGroup,
+                    state = state,
+                    density = density,
+                )
+            }
+        }
+
+        // 4. Inline Node Title Editor overlay (activated via double-click on node header, F2, or Rename Node menu)
+        state.editingNodeTitleId?.let { editNodeId ->
+            val editNode = state.nodes.firstOrNull { it.id == editNodeId }
+            if (editNode != null) {
+                NodeInlineTitleEditor(
+                    node = editNode,
+                    state = state,
+                    density = density,
                 )
             }
         }
@@ -311,25 +575,296 @@ private fun DrawScope.drawLiteGraphGrid(panX: Float, panY: Float, zoom: Float, b
     }
 }
 
-private fun DrawScope.drawGroups(state: GraphEditorState) {
+private fun DrawScope.drawGroups(
+    state: GraphEditorState,
+    textMeasurer: TextMeasurer,
+    hoveredHeaderId: Int?,
+    hoveredResizeId: Int?,
+) {
+    val z = state.zoom
     for (g in state.groups) {
         if (g.bounding.size < 4) continue
         val tl = state.worldToScreen(Offset(g.bounding[0], g.bounding[1]))
-        val w = g.bounding[2] * state.zoom
-        val h = g.bounding[3] * state.zoom
+        val w = g.bounding[2] * z
+        val h = g.bounding[3] * z
+        if (w < 4f || h < 4f) continue
+
         val baseColor = LiteGraphTheme.parseHexColor(g.color, Color(0xFF3F789E))
+        val isSelected = state.selectedGroupId == g.id
+        val isHeaderHovered = hoveredHeaderId == g.id
+        val isResizeHovered = hoveredResizeId == g.id
+        val cornerR = (7f * z).coerceIn(2f, 12f)
+        val headerH = (state.groupHeaderHeight(g) * z).coerceAtMost(h)
+
+        // 1. Translucent group fill
         drawRoundRect(
-            color = baseColor.copy(alpha = 0.18f),
+            color = baseColor.copy(alpha = if (isSelected) 0.21f else 0.15f),
             topLeft = tl,
             size = Size(w, h),
-            cornerRadius = CornerRadius(6f * state.zoom),
+            cornerRadius = CornerRadius(cornerR),
         )
+
+        // 2. Distinct tinted title header band clipped inside group rounded shape
+        val groupClipPath = Path().apply {
+            addRoundRect(
+                RoundRect(
+                    left = tl.x,
+                    top = tl.y,
+                    right = tl.x + w,
+                    bottom = tl.y + h,
+                    cornerRadius = CornerRadius(cornerR),
+                )
+            )
+        }
+        clipPath(groupClipPath) {
+            drawRect(
+                color = baseColor.copy(alpha = when {
+                    isSelected -> 0.48f
+                    isHeaderHovered -> 0.42f
+                    else -> 0.32f
+                }),
+                topLeft = tl,
+                size = Size(w, headerH),
+            )
+            // Subtle bottom divider under header band
+            drawLine(
+                color = baseColor.copy(alpha = 0.55f),
+                start = Offset(tl.x, tl.y + headerH),
+                end = Offset(tl.x + w, tl.y + headerH),
+                strokeWidth = 1f,
+            )
+
+            // 3. Group Title text (hidden while inline BasicTextField editor is active for this group)
+            if (z >= 0.20f && state.editingGroupTitleId != g.id && w > 24f) {
+                val titlePx = (g.fontSize * 0.78f * z).coerceIn(8f, 44f)
+                val padX = (10f * z).coerceIn(4f, 18f)
+                val maxTitleW = (w - padX * 2f).toInt().coerceAtLeast(1)
+                val titleLayout = textMeasurer.measure(
+                    text = g.title,
+                    style = TextStyle(
+                        color = Color.White.copy(alpha = 0.94f),
+                        fontSize = titlePx.toSp(),
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    constraints = Constraints(maxWidth = maxTitleW),
+                )
+                val textY = tl.y + ((headerH - titleLayout.size.height) * 0.5f).coerceAtLeast(1f)
+                drawText(
+                    textLayoutResult = titleLayout,
+                    topLeft = Offset(tl.x + padX, textY),
+                )
+
+                // Subtle enclosed node count badge on right side of header when selected or hovered
+                if ((isSelected || isHeaderHovered) && w > 110f * z) {
+                    val count = state.nodesInsideGroup(g.id).size
+                    val badgeLabel = if (count == 1) "1 node" else "$count nodes"
+                    val badgePx = (10.5f * z).coerceIn(8f, 16f)
+                    val badgeLayout = textMeasurer.measure(
+                        text = badgeLabel,
+                        style = TextStyle(
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = badgePx.toSp(),
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                    val bx = tl.x + w - badgeLayout.size.width - padX
+                    if (bx > tl.x + padX + titleLayout.size.width + 8f) {
+                        val by = tl.y + (headerH - badgeLayout.size.height) * 0.5f
+                        drawText(badgeLayout, topLeft = Offset(bx, by))
+                    }
+                }
+            }
+        }
+
+        // 4. Crisp outline border (brighter highlight when selected)
         drawRoundRect(
-            color = baseColor.copy(alpha = 0.55f),
+            color = if (isSelected) Color.White.copy(alpha = 0.85f) else baseColor.copy(alpha = 0.65f),
             topLeft = tl,
             size = Size(w, h),
-            cornerRadius = CornerRadius(6f * state.zoom),
-            style = Stroke(1.5f),
+            cornerRadius = CornerRadius(cornerR),
+            style = Stroke(if (isSelected) 2.2f else 1.5f),
+        )
+
+        // 5. Bottom-right corner resize handle triangle (classic LiteGraph group grip)
+        val gripSize = (14f * z).coerceIn(7f, 20f)
+        val inset = (3f * z).coerceIn(1.5f, 5f)
+        val gripPath = Path().apply {
+            moveTo(tl.x + w - inset, tl.y + h - inset)
+            lineTo(tl.x + w - inset, tl.y + h - inset - gripSize)
+            lineTo(tl.x + w - inset - gripSize, tl.y + h - inset)
+            close()
+        }
+        drawPath(
+            path = gripPath,
+            color = when {
+                isResizeHovered -> Color.White.copy(alpha = 0.92f)
+                isSelected -> baseColor.copy(alpha = 0.95f)
+                else -> baseColor.copy(alpha = 0.58f)
+            },
+        )
+    }
+}
+
+@Composable
+private fun GroupInlineTitleEditor(
+    group: ai.komfyui.core.LiteGraphGroup,
+    state: GraphEditorState,
+    density: Density,
+) {
+    val z = state.zoom
+    val tl = state.worldToScreen(Offset(group.bounding[0], group.bounding[1]))
+    val wPx = (group.bounding[2] * z).coerceAtLeast(100f)
+    val headerHPx = (state.groupHeaderHeight(group) * z).coerceAtLeast(24f)
+    val baseColor = LiteGraphTheme.parseHexColor(group.color, Color(0xFF3F789E))
+
+    var draft by remember(group.id) { mutableStateOf(group.title) }
+    val focusRequester = remember { FocusRequester() }
+    var everFocused by remember(group.id) { mutableStateOf(false) }
+
+    LaunchedEffect(group.id) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    fun commit() {
+        state.renameGroup(group.id, draft)
+        state.editingGroupTitleId = null
+        state.isTextInputFocused = false
+        state.requestCanvasFocus()
+    }
+
+    fun cancel() {
+        state.editingGroupTitleId = null
+        state.isTextInputFocused = false
+        state.requestCanvasFocus()
+    }
+
+    val widthDp = with(density) { (wPx - 12f).coerceAtLeast(80f).toDp() }
+    val heightDp = with(density) { (headerHPx - 6f).coerceAtLeast(20f).toDp() }
+    val fontSp = with(density) { (group.fontSize * 0.78f * z).coerceIn(10f, 36f).toSp() }
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .offset { IntOffset((tl.x + 6f).roundToInt(), (tl.y + 3f).roundToInt()) }
+            .width(widthDp)
+            .height(heightDp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0xEE181B22))
+            .border(1.2.dp, baseColor, RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp),
+    ) {
+        BasicTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            singleLine = true,
+            textStyle = TextStyle(
+                color = Color.White,
+                fontSize = fontSp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .onFocusChanged { fs ->
+                    state.isTextInputFocused = fs.isFocused
+                    if (fs.isFocused) {
+                        everFocused = true
+                    } else if (everFocused && state.editingGroupTitleId == group.id) {
+                        commit()
+                    }
+                }
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (ev.key) {
+                        Key.Enter -> { commit(); true }
+                        Key.Escape -> { cancel(); true }
+                        else -> false
+                    }
+                },
+        )
+    }
+}
+
+@Composable
+private fun NodeInlineTitleEditor(
+    node: UiNode,
+    state: GraphEditorState,
+    density: Density,
+) {
+    val z = state.zoom
+    val tl = state.worldToScreen(Offset(node.x, node.y))
+    val wPx = (node.width * z).coerceAtLeast(110f)
+    val headerHPx = (HEADER_H * z).coerceAtLeast(22f)
+
+    var draft by remember(node.id) { mutableStateOf(node.title) }
+    val focusRequester = remember { FocusRequester() }
+    var everFocused by remember(node.id) { mutableStateOf(false) }
+
+    LaunchedEffect(node.id) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    fun commit() {
+        state.renameNode(node.id, draft)
+        state.editingNodeTitleId = null
+        state.isTextInputFocused = false
+        state.requestCanvasFocus()
+    }
+
+    fun cancel() {
+        state.editingNodeTitleId = null
+        state.isTextInputFocused = false
+        state.requestCanvasFocus()
+    }
+
+    val widthDp = with(density) { (wPx - 12f).coerceAtLeast(90f).toDp() }
+    val heightDp = with(density) { (headerHPx - 4f).coerceAtLeast(18f).toDp() }
+    val fontSp = with(density) { (12f * z).coerceIn(9f, 22f).toSp() }
+
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .offset { IntOffset((tl.x + 6f).roundToInt(), (tl.y + 2f).roundToInt()) }
+            .width(widthDp)
+            .height(heightDp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0xF0181B22))
+            .border(1.2.dp, LiteGraphTheme.AccentBlue, RoundedCornerShape(4.dp))
+            .padding(horizontal = 6.dp),
+    ) {
+        BasicTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            singleLine = true,
+            textStyle = TextStyle(
+                color = Color.White,
+                fontSize = fontSp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester)
+                .onFocusChanged { fs ->
+                    state.isTextInputFocused = fs.isFocused
+                    if (fs.isFocused) {
+                        everFocused = true
+                    } else if (everFocused && state.editingNodeTitleId == node.id) {
+                        commit()
+                    }
+                }
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (ev.key) {
+                        Key.Enter -> { commit(); true }
+                        Key.Escape -> { cancel(); true }
+                        else -> false
+                    }
+                },
         )
     }
 }
@@ -337,14 +872,20 @@ private fun DrawScope.drawGroups(state: GraphEditorState) {
 private fun DrawScope.drawLinks(state: GraphEditorState, style: ai.komfyui.core.LinkRenderStyle) {
     val nodeById = state.nodes.associateBy { it.id }
     val wireWidth = (3.0f * state.zoom).coerceIn(1.5f, 5.0f)
+    val cs = state.cutLineStartWorld
+    val ce = state.cutLineEndWorld
+    val cutHitIds = if (cs != null && ce != null && (cs - ce).getDistance() > 4f) {
+        findLinksIntersectingSegment(state, cs, ce).toSet()
+    } else emptySet()
     for (link in state.links) {
         val origin = nodeById[link.originId] ?: continue
         val target = nodeById[link.targetId] ?: continue
         val p0 = state.worldToScreen(outputSlotWorldPos(origin, link.originSlot))
         val p1 = state.worldToScreen(inputSlotWorldPos(target, link.targetSlot))
-        val color = LiteGraphTheme.slotColor(link.type)
-        val alpha = if (origin.mode == 2 || target.mode == 2) 0.35f else 0.92f
-        drawWire(p0, p1, color.copy(alpha = alpha), wireWidth, style)
+        val isCutHit = link.id in cutHitIds
+        val color = if (isCutHit) Color(0xFFEF4444) else LiteGraphTheme.slotColor(link.type)
+        val alpha = if (isCutHit) 1f else if (origin.mode == 2 || target.mode == 2) 0.35f else 0.92f
+        drawWire(p0, p1, color.copy(alpha = alpha), if (isCutHit) wireWidth + 1.2f else wireWidth, style)
     }
 }
 
@@ -438,12 +979,12 @@ private fun LiteGraphNodeView(
 
     val borderColor = when {
         isDropTarget -> LiteGraphTheme.AccentBlue
-        isError -> LiteGraphTheme.NodeErrorBorder
+        isError || node.isMissingType -> LiteGraphTheme.NodeErrorBorder
         isExecuting -> LiteGraphTheme.NodeExecutingBorder
         isSelected -> LiteGraphTheme.NodeSelectedBorder
         else -> LiteGraphTheme.NodeBorder
     }
-    val borderWidth = if (isDropTarget || isExecuting || isError) 2.5f.wDp() else if (isSelected) 1.5f.wDp() else 1f.wDp()
+    val borderWidth = if (isDropTarget || isExecuting || isError || node.isMissingType) 2.5f.wDp() else if (isSelected) 1.5f.wDp() else 1f.wDp()
 
     val headerColor = when {
         isBypassed -> LiteGraphTheme.NodeBypassTint
@@ -479,6 +1020,8 @@ private fun LiteGraphNodeView(
             .border(borderWidth, borderColor, shape)
             .onPointerEvent(PointerEventType.Press) { event ->
                 if (event.buttons.isPrimaryPressed) {
+                    state.selectedGroupId = null
+                    state.editingGroupTitleId = null
                     if (!event.keyboardModifiers.isShiftPressed && node.id !in state.selectedNodeIds) {
                         state.selectedNodeIds.clear()
                     }
@@ -506,14 +1049,16 @@ private fun LiteGraphNodeView(
                         if (it.buttons.isPrimaryPressed) {
                             focusManager.clearFocus()
                             state.requestCanvasFocus()
-                            if (isSubgraph) {
-                                val now = System.currentTimeMillis()
-                                if (now - lastHeaderTapMs < 350L) {
-                                    lastHeaderTapMs = 0L
+                            val now = System.currentTimeMillis()
+                            if (now - lastHeaderTapMs < 350L) {
+                                lastHeaderTapMs = 0L
+                                if (isSubgraph) {
                                     state.openSubgraph(node.type)
-                                } else {
-                                    lastHeaderTapMs = now
+                                } else if (!state.isBoundaryNode(node)) {
+                                    state.editingNodeTitleId = node.id
                                 }
+                            } else {
+                                lastHeaderTapMs = now
                             }
                         }
                     }
@@ -526,23 +1071,33 @@ private fun LiteGraphNodeView(
                                     state.selectedNodeIds.clear()
                                     state.selectedNodeIds.add(node.id)
                                 }
+                                if (!node.pinned) {
+                                    state.beginUndoBatch(if (state.selectedNodeIds.size > 1) "Move nodes" else "Move node")
+                                }
                             },
                             onDragEnd = {
-                                if (state.settings.snapToGrid) {
-                                    val step = state.settings.gridSize.coerceIn(5, 100).toFloat()
-                                    for (sid in state.selectedNodeIds) {
-                                        state.nodes.firstOrNull { it.id == sid }?.let {
-                                            it.x = (it.x / step).roundToInt() * step
-                                            it.y = (it.y / step).roundToInt() * step
+                                if (!node.pinned) {
+                                    if (state.settings.snapToGrid) {
+                                        val step = state.settings.gridSize.coerceIn(5, 100).toFloat()
+                                        for (sid in state.selectedNodeIds) {
+                                            state.nodes.firstOrNull { it.id == sid && !it.pinned }?.let {
+                                                it.x = (it.x / step).roundToInt() * step
+                                                it.y = (it.y / step).roundToInt() * step
+                                            }
                                         }
                                     }
+                                    state.endUndoBatch()
                                 }
+                            },
+                            onDragCancel = {
+                                if (!node.pinned) state.endUndoBatch()
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
+                                if (node.pinned) return@detectDragGestures
                                 // Inside graphicsLayer(scaleX = z, scaleY = z), dragAmount is already in world coords
                                 for (sid in state.selectedNodeIds) {
-                                    state.nodes.firstOrNull { it.id == sid }?.let {
+                                    state.nodes.firstOrNull { it.id == sid && !it.pinned }?.let {
                                         it.x += dragAmount.x
                                         it.y += dragAmount.y
                                     }
@@ -583,6 +1138,57 @@ private fun LiteGraphNodeView(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (node.isMissingType) {
+                    Text(
+                        text = "MISSING",
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 8.5f.wSp(),
+                        lineHeight = 10f.wSp(),
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3f.wDp()))
+                            .background(Color(0xFF5C1919))
+                            .padding(horizontal = 4f.wDp(), vertical = 1f.wDp()),
+                    )
+                    Spacer(Modifier.width(4f.wDp()))
+                }
+                if (node.pinned) {
+                    Text(
+                        text = "PIN",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 8.5f.wSp(),
+                        lineHeight = 10f.wSp(),
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3f.wDp()))
+                            .background(Color(0xFF423111))
+                            .padding(horizontal = 4f.wDp(), vertical = 1f.wDp()),
+                    )
+                    Spacer(Modifier.width(4f.wDp()))
+                }
+                if (!state.isBoundaryNode(node) && (node.lastExecCached || node.lastExecMs != null)) {
+                    val badgeLabel = if (node.lastExecCached) {
+                        "CACHED"
+                    } else {
+                        val ms = node.lastExecMs ?: 0L
+                        if (ms >= 1000L) "%.1fs".format(ms / 1000.0) else "${ms}ms"
+                    }
+                    val badgeFg = if (node.lastExecCached) Color(0xFF93C5FD) else Color(0xFF86EFAC)
+                    val badgeBg = if (node.lastExecCached) Color(0xFF172C46) else Color(0xFF143524)
+                    Text(
+                        text = badgeLabel,
+                        color = badgeFg,
+                        fontSize = 8.5f.wSp(),
+                        lineHeight = 10f.wSp(),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3f.wDp()))
+                            .background(badgeBg)
+                            .padding(horizontal = 4f.wDp(), vertical = 1f.wDp()),
+                    )
+                    Spacer(Modifier.width(4f.wDp()))
+                }
                 if (isSubgraph) {
                     Text(
                         text = "SG",
@@ -843,8 +1449,17 @@ private fun LiteGraphNodeView(
                                         }
                                     )
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
-                                    .onPointerEvent(PointerEventType.Enter) { slotHovered = true }
-                                    .onPointerEvent(PointerEventType.Exit) { slotHovered = false }
+                                    .onPointerEvent(PointerEventType.Enter) {
+                                        slotHovered = true
+                                        inSlot.tooltip?.let { tip ->
+                                            state.hoveredTooltipText = "${inSlot.name}: $tip"
+                                            state.hoveredTooltipScreenPos = state.lastPointerScreenPos
+                                        }
+                                    }
+                                    .onPointerEvent(PointerEventType.Exit) {
+                                        slotHovered = false
+                                        if (inSlot.tooltip != null) state.hoveredTooltipText = null
+                                    }
                                     .onPointerEvent(PointerEventType.Press) { e ->
                                         if (e.buttons.isPrimaryPressed) {
                                             e.changes.forEach { it.consume() }
@@ -987,8 +1602,17 @@ private fun LiteGraphNodeView(
                                         }
                                     )
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
-                                    .onPointerEvent(PointerEventType.Enter) { slotHovered = true }
-                                    .onPointerEvent(PointerEventType.Exit) { slotHovered = false }
+                                    .onPointerEvent(PointerEventType.Enter) {
+                                        slotHovered = true
+                                        outSlot.tooltip?.let { tip ->
+                                            state.hoveredTooltipText = "${outSlot.name}: $tip"
+                                            state.hoveredTooltipScreenPos = state.lastPointerScreenPos
+                                        }
+                                    }
+                                    .onPointerEvent(PointerEventType.Exit) {
+                                        slotHovered = false
+                                        if (outSlot.tooltip != null) state.hoveredTooltipText = null
+                                    }
                                     .onPointerEvent(PointerEventType.Press) { e ->
                                         if (e.buttons.isPrimaryPressed) {
                                             e.changes.forEach { it.consume() }
@@ -1187,6 +1811,13 @@ private fun LiteGraphNodeView(
                                     state.selectedNodeIds.clear()
                                     state.selectedNodeIds.add(node.id)
                                 }
+                                state.beginUndoBatch("Resize node")
+                            },
+                            onDragEnd = {
+                                state.endUndoBatch()
+                            },
+                            onDragCancel = {
+                                state.endUndoBatch()
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
@@ -1216,6 +1847,7 @@ private fun LiteGraphNodeView(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun LiteGraphWidgetRow(
     widget: UiWidget,
@@ -1270,7 +1902,11 @@ private fun LiteGraphWidgetRow(
                     expanded = expanded,
                     options = widget.options,
                     selectedOption = widget.value,
-                    onSelect = { widget.value = it },
+                    onSelect = { chosen ->
+                        if (chosen != widget.value) {
+                            state.recordUndoable("Edit ${widget.name}") { widget.value = chosen }
+                        }
+                    },
                     onDismiss = {
                         expanded = false
                         state.requestCanvasFocus()
@@ -1292,7 +1928,9 @@ private fun LiteGraphWidgetRow(
                     .clip(pillShape)
                     .background(LiteGraphTheme.WidgetBg)
                     .border(borderW, LiteGraphTheme.WidgetBorder, pillShape)
-                    .clickable { widget.value = (!checked).toString() }
+                    .clickable {
+                        state.recordUndoable("Toggle ${widget.name}") { widget.value = (!checked).toString() }
+                    }
                     .padding(horizontal = 8f.wDp()),
             ) {
                 Text(widget.name, color = LiteGraphTheme.TextSecondary, fontSize = fontSp, lineHeight = lineH, modifier = Modifier.weight(1f))
@@ -1308,6 +1946,7 @@ private fun LiteGraphWidgetRow(
 
         widget.type == "STRING" && widget.multiline -> {
             val boxH = (90f + extraMultilineHeight).wDp()
+            var textBeforeSnap by remember(widget) { mutableStateOf<GraphEditorState.GraphHistorySnapshot?>(null) }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1329,12 +1968,22 @@ private fun LiteGraphWidgetRow(
                     cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
                     modifier = Modifier
                         .fillMaxSize()
-                        .onFocusChanged { state.isTextInputFocused = it.isFocused },
+                        .onFocusChanged { fs ->
+                            state.isTextInputFocused = fs.isFocused
+                            if (fs.isFocused) {
+                                if (textBeforeSnap == null) textBeforeSnap = state.captureHistorySnapshot()
+                            } else {
+                                state.commitCapturedSnapshotIfChanged(textBeforeSnap, "Edit ${widget.name}")
+                                textBeforeSnap = null
+                            }
+                        },
                 )
             }
         }
 
         widget.type == "INT" || widget.type == "FLOAT" -> {
+            var numBeforeSnap by remember(widget) { mutableStateOf<GraphEditorState.GraphHistorySnapshot?>(null) }
+            var scrubAccumPx by remember(widget) { mutableStateOf(0f) }
             Column(verticalArrangement = Arrangement.spacedBy(4f.wDp())) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1344,6 +1993,15 @@ private fun LiteGraphWidgetRow(
                         .clip(pillShape)
                         .background(LiteGraphTheme.WidgetBg)
                         .border(borderW, LiteGraphTheme.WidgetBorder, pillShape)
+                        .onPointerEvent(PointerEventType.Enter) {
+                            widget.tooltip?.let { tip ->
+                                state.hoveredTooltipText = "${widget.name}: $tip"
+                                state.hoveredTooltipScreenPos = state.lastPointerScreenPos
+                            }
+                        }
+                        .onPointerEvent(PointerEventType.Exit) {
+                            if (widget.tooltip != null) state.hoveredTooltipText = null
+                        }
                         .padding(horizontal = 6f.wDp()),
                 ) {
                     Text(
@@ -1351,9 +2009,46 @@ private fun LiteGraphWidgetRow(
                         color = LiteGraphTheme.TextSecondary,
                         fontSize = fontSp,
                         lineHeight = lineH,
-                        modifier = Modifier.clickable { stepNumeric(widget, -1) }.padding(horizontal = 3f.wDp()),
+                        modifier = Modifier.clickable {
+                            state.recordUndoable("Adjust ${widget.name}") { stepNumeric(widget, -1) }
+                        }.padding(horizontal = 3f.wDp()),
                     )
-                    Text(widget.name, color = LiteGraphTheme.TextSecondary, fontSize = fontSp, lineHeight = lineH, maxLines = 1)
+                    Text(
+                        widget.name,
+                        color = LiteGraphTheme.TextSecondary,
+                        fontSize = fontSp,
+                        lineHeight = lineH,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .pointerHoverIcon(PointerIcon(Cursor(Cursor.E_RESIZE_CURSOR)))
+                            .pointerInput(widget) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        scrubAccumPx = 0f
+                                        state.beginUndoBatch("Scrub ${widget.name}")
+                                    },
+                                    onDragEnd = {
+                                        scrubAccumPx = 0f
+                                        state.endUndoBatch()
+                                    },
+                                    onDragCancel = {
+                                        scrubAccumPx = 0f
+                                        state.endUndoBatch()
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        scrubAccumPx += dragAmount
+                                        val pxPerStep = 6f
+                                        val steps = (scrubAccumPx / pxPerStep).toInt()
+                                        if (steps != 0) {
+                                            scrubAccumPx -= steps * pxPerStep
+                                            stepNumeric(widget, steps)
+                                        }
+                                    },
+                                )
+                            }
+                            .padding(horizontal = 2f.wDp()),
+                    )
                     Spacer(Modifier.width(6f.wDp()))
                     Box(contentAlignment = Alignment.CenterEnd, modifier = Modifier.weight(1f)) {
                         BasicTextField(
@@ -1370,7 +2065,15 @@ private fun LiteGraphWidgetRow(
                             cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .onFocusChanged { state.isTextInputFocused = it.isFocused },
+                                .onFocusChanged { fs ->
+                                    state.isTextInputFocused = fs.isFocused
+                                    if (fs.isFocused) {
+                                        if (numBeforeSnap == null) numBeforeSnap = state.captureHistorySnapshot()
+                                    } else {
+                                        state.commitCapturedSnapshotIfChanged(numBeforeSnap, "Edit ${widget.name}")
+                                        numBeforeSnap = null
+                                    }
+                                },
                         )
                     }
                     Spacer(Modifier.width(4f.wDp()))
@@ -1379,7 +2082,9 @@ private fun LiteGraphWidgetRow(
                         color = LiteGraphTheme.TextSecondary,
                         fontSize = fontSp,
                         lineHeight = lineH,
-                        modifier = Modifier.clickable { stepNumeric(widget, +1) }.padding(horizontal = 3f.wDp()),
+                        modifier = Modifier.clickable {
+                            state.recordUndoable("Adjust ${widget.name}") { stepNumeric(widget, +1) }
+                        }.padding(horizontal = 3f.wDp()),
                     )
                 }
 
@@ -1421,7 +2126,11 @@ private fun LiteGraphWidgetRow(
                             expanded = controlExpanded,
                             options = modes,
                             selectedOption = widget.controlMode,
-                            onSelect = { widget.controlMode = it },
+                            onSelect = { chosen ->
+                                if (chosen != widget.controlMode) {
+                                    state.recordUndoable("Change seed mode") { widget.controlMode = chosen }
+                                }
+                            },
                             onDismiss = {
                                 controlExpanded = false
                                 state.requestCanvasFocus()
@@ -1436,6 +2145,7 @@ private fun LiteGraphWidgetRow(
         }
 
         else -> {
+            var strBeforeSnap by remember(widget) { mutableStateOf<GraphEditorState.GraphHistorySnapshot?>(null) }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -1462,7 +2172,15 @@ private fun LiteGraphWidgetRow(
                         cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged { state.isTextInputFocused = it.isFocused },
+                            .onFocusChanged { fs ->
+                                state.isTextInputFocused = fs.isFocused
+                                if (fs.isFocused) {
+                                    if (strBeforeSnap == null) strBeforeSnap = state.captureHistorySnapshot()
+                                } else {
+                                    state.commitCapturedSnapshotIfChanged(strBeforeSnap, "Edit ${widget.name}")
+                                    strBeforeSnap = null
+                                }
+                            },
                     )
                 }
             }
@@ -1513,6 +2231,7 @@ private fun startDraggingFromSlot(
     if (isInput) {
         val inSlot = node.inputs.getOrNull(slotIndex) ?: return
         val existing = inSlot.linkId?.let { lid -> state.links.firstOrNull { it.id == lid } }
+        state.beginUndoBatch(if (existing != null) "Edit link" else "Connect link")
         if (existing != null) {
             state.disconnectInput(node.id, slotIndex)
             state.draggingLink = DraggingLink(
@@ -1533,6 +2252,7 @@ private fun startDraggingFromSlot(
         }
     } else {
         val outSlot = node.outputs.getOrNull(slotIndex) ?: return
+        state.beginUndoBatch("Connect link")
         state.draggingLink = DraggingLink(
             fromNodeId = node.id,
             fromSlotIndex = slotIndex,
@@ -1685,4 +2405,132 @@ internal fun completeLinkDrop(state: GraphEditorState, drag: DraggingLink, world
     } else {
         state.connect(target.nodeId, target.slotIndex, drag.fromNodeId, drag.fromSlotIndex)
     }
+}
+
+internal fun applyMarqueeSelection(
+    state: GraphEditorState,
+    startWorld: Offset,
+    endWorld: Offset,
+    additive: Boolean = false,
+) {
+    val left = min(startWorld.x, endWorld.x)
+    val right = max(startWorld.x, endWorld.x)
+    val top = min(startWorld.y, endWorld.y)
+    val bottom = max(startWorld.y, endWorld.y)
+    if (right - left < 3f && bottom - top < 3f) return
+    if (!additive) state.selectedNodeIds.clear()
+    state.selectedGroupId = null
+    for (n in state.nodes) {
+        val h = if (n.collapsed) HEADER_H else n.height
+        val overlaps = n.x <= right && (n.x + n.width) >= left && n.y <= bottom && (n.y + h) >= top
+        if (overlaps && n.id !in state.selectedNodeIds) {
+            state.selectedNodeIds.add(n.id)
+        }
+    }
+}
+
+internal fun sampleLinkWorldPoints(
+    from: Offset,
+    to: Offset,
+    style: ai.komfyui.core.LinkRenderStyle,
+    steps: Int = 18,
+): List<Offset> = when (style) {
+    ai.komfyui.core.LinkRenderStyle.LINEAR -> listOf(from, to)
+    ai.komfyui.core.LinkRenderStyle.ORTHOGONAL -> {
+        val dx = to.x - from.x
+        if (dx >= 24f) {
+            val midX = (from.x + to.x) * 0.5f
+            listOf(from, Offset(midX, from.y), Offset(midX, to.y), to)
+        } else {
+            val stub = 22f
+            val midY = (from.y + to.y) * 0.5f
+            listOf(
+                from,
+                Offset(from.x + stub, from.y),
+                Offset(from.x + stub, midY),
+                Offset(to.x - stub, midY),
+                Offset(to.x - stub, to.y),
+                to,
+            )
+        }
+    }
+    ai.komfyui.core.LinkRenderStyle.SPLINE -> {
+        val dx = to.x - from.x
+        val dist = if (dx >= 0f) (dx * 0.5f).coerceIn(14f, 160f) else max(55f, abs(dx) * 0.45f)
+        val c1 = Offset(from.x + dist, from.y)
+        val c2 = Offset(to.x - dist, to.y)
+        (0..steps).map { i ->
+            val t = i.toFloat() / steps.toFloat()
+            val u = 1f - t
+            val x = u * u * u * from.x + 3f * u * u * t * c1.x + 3f * u * t * t * c2.x + t * t * t * to.x
+            val y = u * u * u * from.y + 3f * u * u * t * c1.y + 3f * u * t * t * c2.y + t * t * t * to.y
+            Offset(x, y)
+        }
+    }
+}
+
+private fun pointToSegmentDistance(p: Offset, a: Offset, b: Offset): Float {
+    val ab = b - a
+    val lenSq = ab.x * ab.x + ab.y * ab.y
+    if (lenSq < 1e-6f) return (p - a).getDistance()
+    val t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / lenSq).coerceIn(0f, 1f)
+    val proj = Offset(a.x + t * ab.x, a.y + t * ab.y)
+    return (p - proj).getDistance()
+}
+
+private fun segmentsIntersect(a1: Offset, a2: Offset, b1: Offset, b2: Offset): Boolean {
+    fun cross(o: Offset, u: Offset, v: Offset): Float = (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x)
+    fun onSeg(p: Offset, q: Offset, r: Offset): Boolean =
+        q.x in min(p.x, r.x)..max(p.x, r.x) && q.y in min(p.y, r.y)..max(p.y, r.y)
+    val d1 = cross(a1, a2, b1)
+    val d2 = cross(a1, a2, b2)
+    val d3 = cross(b1, b2, a1)
+    val d4 = cross(b1, b2, a2)
+    if (((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f)) && ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f))) {
+        return true
+    }
+    if (abs(d1) < 1e-4f && onSeg(a1, b1, a2)) return true
+    if (abs(d2) < 1e-4f && onSeg(a1, b2, a2)) return true
+    if (abs(d3) < 1e-4f && onSeg(b1, a1, b2)) return true
+    if (abs(d4) < 1e-4f && onSeg(b1, a2, b2)) return true
+    return false
+}
+
+internal fun hitTestLink(state: GraphEditorState, world: Offset, toleranceWorld: Float = 10f): ai.komfyui.core.LiteGraphLink? {
+    val nodeById = state.nodes.associateBy { it.id }
+    val style = ai.komfyui.core.LinkRenderStyle.fromString(state.settings.linkStyle)
+    val tol = toleranceWorld / state.zoom.coerceIn(0.4f, 1.8f)
+    var best: ai.komfyui.core.LiteGraphLink? = null
+    var bestDist = tol
+    for (link in state.links) {
+        val origin = nodeById[link.originId] ?: continue
+        val target = nodeById[link.targetId] ?: continue
+        val pts = sampleLinkWorldPoints(outputSlotWorldPos(origin, link.originSlot), inputSlotWorldPos(target, link.targetSlot), style)
+        for (i in 0 until pts.size - 1) {
+            val d = pointToSegmentDistance(world, pts[i], pts[i + 1])
+            if (d < bestDist) {
+                bestDist = d
+                best = link
+            }
+        }
+    }
+    return best
+}
+
+internal fun findLinksIntersectingSegment(state: GraphEditorState, segStart: Offset, segEnd: Offset): List<Int> {
+    val nodeById = state.nodes.associateBy { it.id }
+    val style = ai.komfyui.core.LinkRenderStyle.fromString(state.settings.linkStyle)
+    val hit = mutableListOf<Int>()
+    for (link in state.links) {
+        val origin = nodeById[link.originId] ?: continue
+        val target = nodeById[link.targetId] ?: continue
+        val pts = sampleLinkWorldPoints(outputSlotWorldPos(origin, link.originSlot), inputSlotWorldPos(target, link.targetSlot), style)
+        for (i in 0 until pts.size - 1) {
+            if (segmentsIntersect(segStart, segEnd, pts[i], pts[i + 1])) {
+                hit.add(link.id)
+                break
+            }
+        }
+    }
+    return hit
 }

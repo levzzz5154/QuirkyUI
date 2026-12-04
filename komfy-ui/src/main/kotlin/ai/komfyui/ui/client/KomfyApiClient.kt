@@ -38,6 +38,7 @@ data class RemoteInputDef(
     val step: Double? = null,
     val multiline: Boolean = false,
     val controlAfterGenerate: Boolean = false,
+    val tooltip: String? = null,
 )
 
 data class RemoteOutputDef(
@@ -85,14 +86,29 @@ data class ImageRef(
     val type: String = "output",
 )
 
+data class QueueJobSummary(
+    val promptId: String,
+    val number: Int,
+    val running: Boolean,
+)
+
+data class QueueSnapshot(
+    val running: List<QueueJobSummary> = emptyList(),
+    val pending: List<QueueJobSummary> = emptyList(),
+) {
+    val totalCount: Int get() = running.size + pending.size
+}
+
 sealed class ServerEvent {
     data class Connected(val url: String) : ServerEvent()
     data class Disconnected(val reason: String) : ServerEvent()
     data class QueueStatus(val remaining: Int) : ServerEvent()
     data class ExecutionStart(val promptId: String) : ServerEvent()
     data class Executing(val promptId: String, val nodeId: String?) : ServerEvent()
+    data class ExecutionCached(val promptId: String, val nodeIds: List<String>) : ServerEvent()
+    data class NodeTiming(val nodeId: String, val elapsedMs: Long, val cached: Boolean) : ServerEvent()
     data class Progress(val promptId: String, val nodeId: String?, val value: Int, val max: Int) : ServerEvent()
-    data class PreviewFrame(val bitmap: ImageBitmap) : ServerEvent()
+    data class PreviewFrame(val bitmap: ImageBitmap, val nodeId: String? = null) : ServerEvent()
     data class Executed(
         val promptId: String,
         val nodeId: String,
@@ -152,10 +168,11 @@ class KomfyApiClient(
                     val arr = specEl as? JsonArray ?: continue
                     val first = arr.getOrNull(0) ?: continue
                     val cfg = arr.getOrNull(1) as? JsonObject
+                    val tooltip = cfg?.get("tooltip")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     if (first is JsonArray) {
                         val opts = first.mapNotNull { it.jsonPrimitive.contentOrNull }
                         val defVal = cfg?.get("default") ?: opts.firstOrNull()?.let(::JsonPrimitive)
-                        inputs.add(RemoteInputDef(inName, "COMBO", req, true, opts, defVal))
+                        inputs.add(RemoteInputDef(inName, "COMBO", req, true, opts, defVal, tooltip = tooltip))
                     } else {
                         val typeStr = first.jsonPrimitive.content
                         val isWidget = typeStr in setOf("INT", "FLOAT", "STRING", "BOOLEAN")
@@ -172,6 +189,7 @@ class KomfyApiClient(
                                 multiline = cfg?.get("multiline")?.jsonPrimitive?.booleanOrNull == true,
                                 controlAfterGenerate = cfg?.get("control_after_generate")?.jsonPrimitive?.booleanOrNull == true ||
                                     (typeStr == "INT" && (inName == "seed" || inName == "noise_seed")),
+                                tooltip = tooltip,
                             )
                         )
                     }
@@ -189,10 +207,11 @@ class KomfyApiClient(
         return out
     }
 
-    suspend fun queuePrompt(prompt: PromptGraph, workflowJson: JsonElement? = null): Result<String> = runCatching {
+    suspend fun queuePrompt(prompt: PromptGraph, workflowJson: JsonElement? = null, front: Boolean = false): Result<String> = runCatching {
         val body = buildJsonObject {
             put("prompt", WorkflowJson.json.encodeToJsonElement(prompt))
             put("client_id", clientId)
+            if (front) put("front", true)
             if (workflowJson != null) {
                 put("extra_data", buildJsonObject {
                     put("extra_pnginfo", buildJsonObject {
@@ -212,6 +231,30 @@ class KomfyApiClient(
         val json = WorkflowJson.json.parseToJsonElement(text).jsonObject
         json["prompt_id"]?.jsonPrimitive?.content ?: ""
     }
+
+    suspend fun fetchQueue(): QueueSnapshot = runCatching {
+        val text = http.get("${cleanBase()}/queue").bodyAsText()
+        val obj = WorkflowJson.json.parseToJsonElement(text).jsonObject
+        fun parseJobs(key: String, running: Boolean): List<QueueJobSummary> =
+            (obj[key] as? JsonArray)?.mapNotNull { el ->
+                val arr = el as? JsonArray ?: return@mapNotNull null
+                val num = arr.getOrNull(0)?.jsonPrimitive?.intOrNull ?: 0
+                val pid = arr.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                QueueJobSummary(promptId = pid, number = num, running = running)
+            } ?: emptyList()
+        QueueSnapshot(
+            running = parseJobs("queue_running", true),
+            pending = parseJobs("queue_pending", false),
+        )
+    }.getOrDefault(QueueSnapshot())
+
+    suspend fun deleteQueueItem(promptId: String): Boolean = runCatching {
+        val resp = http.post("${cleanBase()}/queue") {
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject { put("delete", buildJsonArray { add(promptId) }) }.toString())
+        }
+        resp.status.isSuccess()
+    }.getOrDefault(false)
 
     suspend fun interrupt() {
         runCatching { http.post("${cleanBase()}/interrupt") }
@@ -542,6 +585,17 @@ class KomfyApiClient(
                 val node = data["node"]?.let { if (it is JsonNull) null else it.jsonPrimitive.contentOrNull }
                 onEvent(ServerEvent.Executing(pid, node))
             }
+            "execution_cached" -> {
+                val pid = data["prompt_id"]?.jsonPrimitive?.contentOrNull ?: ""
+                val nodeIds = (data["nodes"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                onEvent(ServerEvent.ExecutionCached(pid, nodeIds))
+            }
+            "komfy_node_timing" -> {
+                val nid = data["node"]?.jsonPrimitive?.contentOrNull ?: return
+                val elapsed = data["elapsed_ms"]?.jsonPrimitive?.longOrNull ?: 0L
+                val cached = data["cached"]?.jsonPrimitive?.booleanOrNull == true
+                onEvent(ServerEvent.NodeTiming(nid, elapsed, cached))
+            }
             "progress" -> {
                 onEvent(
                     ServerEvent.Progress(
@@ -582,11 +636,30 @@ class KomfyApiClient(
         if (bytes.size <= 8) return
         val bb = ByteBuffer.wrap(bytes, 0, 8).order(ByteOrder.BIG_ENDIAN)
         val eventType = bb.int
-        if (eventType == 1) { // PREVIEW_IMAGE
-            val imgBytes = bytes.copyOfRange(8, bytes.size)
-            runCatching {
-                val bmp = SkiaImage.makeFromEncoded(imgBytes).toComposeImageBitmap()
-                onEvent(ServerEvent.PreviewFrame(bmp))
+        when (eventType) {
+            1 -> { // PREVIEW_IMAGE: [4B eventType][4B format][image bytes]
+                val imgBytes = bytes.copyOfRange(8, bytes.size)
+                runCatching {
+                    val bmp = SkiaImage.makeFromEncoded(imgBytes).toComposeImageBitmap()
+                    onEvent(ServerEvent.PreviewFrame(bmp))
+                }
+            }
+            4 -> { // PREVIEW_IMAGE_WITH_METADATA: [4B eventType][4B metaLen][meta JSON][image bytes]
+                val metaLen = bb.int
+                val metaStart = 8
+                val imgStart = metaStart + metaLen
+                if (metaLen >= 0 && imgStart < bytes.size) {
+                    val metaNodeId = runCatching {
+                        val metaStr = String(bytes, metaStart, metaLen, Charsets.UTF_8)
+                        WorkflowJson.json.parseToJsonElement(metaStr).jsonObject["display_node_id"]?.jsonPrimitive?.contentOrNull
+                            ?: WorkflowJson.json.parseToJsonElement(metaStr).jsonObject["node_id"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                    val imgBytes = bytes.copyOfRange(imgStart, bytes.size)
+                    runCatching {
+                        val bmp = SkiaImage.makeFromEncoded(imgBytes).toComposeImageBitmap()
+                        onEvent(ServerEvent.PreviewFrame(bmp, nodeId = metaNodeId))
+                    }
+                }
             }
         }
     }

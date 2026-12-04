@@ -320,6 +320,26 @@ class Tensor internal constructor(
         }
     )
 
+    /** Hardware FP8 TensorCore linear (`at::_scaled_mm` on SM89+ CUDA, safe dense fallback elsewhere). */
+    fun fp8Linear(
+        qWeight: Tensor,
+        weightScale: Tensor? = null,
+        inputScale: Tensor? = null,
+        bias: Tensor? = null,
+        outDtype: DType? = null,
+        inputAct: Int = 0,
+    ): Tensor = Tensor(
+        NativeTorch.fp8Linear(
+            handle,
+            qWeight.handle,
+            weightScale?.handle ?: 0L,
+            inputScale?.handle ?: 0L,
+            bias?.handle ?: 0L,
+            outDtype?.code ?: -1,
+            inputAct,
+        )
+    )
+
     /** Shared-input multi-output INT8 linear: quantizes (and ConvRot-rotates) `this` once for all weights. */
     fun int8LinearMulti(
         qWeights: List<Tensor>,

@@ -151,6 +151,7 @@ object BuiltinNodes {
     fun registerAll(registry: NodeRegistry) {
         registry.registerAll(allDefinitions())
         registry.registerAll(ExtraBuiltinNodes.all())
+        registry.registerAll(ParityBuiltinNodes.all())
         registry.registerAll(BoundingBoxNodes.all())
     }
 
@@ -593,6 +594,13 @@ object BuiltinNodes {
             comboInput("image") { FolderPaths.listInputImages().ifEmpty { listOf("none") } }
             output("IMAGE", "IMAGE")
             output("MASK", "MASK")
+            isChanged { inp ->
+                val name = inp.string("image")
+                val file = FolderPaths.resolveAnnotatedImageFile(name)
+                    ?: File(FolderPaths.inputDir, name).takeIf { it.isFile }
+                    ?: File(name)
+                if (file.isFile) "${file.canonicalPath}:${file.lastModified()}:${file.length()}" else "missing:$name"
+            }
             execute { inp ->
                 val name = inp.string("image")
                 val file = FolderPaths.resolveAnnotatedImageFile(name)

@@ -260,6 +260,16 @@ object NativeTorch {
         inputAct: Int,
     ): Long
 
+    @JvmStatic external fun fp8Linear(
+        input: Long,
+        qWeight: Long,
+        weightScale: Long,
+        inputScale: Long,
+        bias: Long,
+        outDtype: Int,
+        inputAct: Int,
+    ): Long
+
     @JvmStatic external fun int8LinearMulti(
         input: Long,
         qWeights: LongArray,

@@ -103,57 +103,79 @@ object SdxlLoader {
             ?.associateBy { it.removePrefix("conditioner.embedders.1.model.").removeSuffix(".weight").replace('.', '_') }
             ?: emptyMap()
 
-        SafetensorsFile(loraFile).use { st ->
-            val downKeys = st.keys.filter { it.endsWith(".lora_down.weight") }
-            var appliedUnet = 0
-            var appliedClip = 0
-            for (downKey in downKeys) {
-                val base = downKey.removeSuffix(".lora_down.weight")
-                val upKey = "$base.lora_up.weight"
-                if (upKey !in st.keys) continue
-                val alphaKey = "$base.alpha"
-
-                val resolved: Triple<WeightStore, String, Float>? = when {
-                    base.startsWith("lora_unet_") -> {
-                        val k = unetLookup[base.removePrefix("lora_unet_")]
-                        if (k != null) Triple(newUnetWeights, k, strengthModel) else null
-                    }
-                    base.startsWith("lora_te1_") && newClipL != null -> {
-                        val k = clipLLookup[base.removePrefix("lora_te1_")]
-                        if (k != null) Triple(newClipL, k, strengthClip) else null
-                    }
-                    base.startsWith("lora_te2_") && newClipG != null -> {
-                        val k = clipGLookup[base.removePrefix("lora_te2_")]
-                        if (k != null) Triple(newClipG, k, strengthClip) else null
-                    }
-                    else -> null
+        val targetMap = LinkedHashMap<String, Pair<WeightStore, String>>()
+        val parsed = LycorisCodec.parseSafetensors(loraFile) { base ->
+            val resolved: Triple<WeightStore, String, Float>? = when {
+                base.startsWith("lora_unet_") -> {
+                    val k = unetLookup[base.removePrefix("lora_unet_")]
+                    if (k != null) Triple(newUnetWeights, k, strengthModel) else null
                 }
-                val (store, targetKey, strength) = resolved ?: continue
-                if (strength == 0f) continue
+                base.startsWith("lora_te1_") && newClipL != null -> {
+                    val k = clipLLookup[base.removePrefix("lora_te1_")]
+                    if (k != null) Triple(newClipL, k, strengthClip) else null
+                }
+                base.startsWith("lora_te2_") && newClipG != null -> {
+                    val k = clipGLookup[base.removePrefix("lora_te2_")]
+                    if (k != null) Triple(newClipG, k, strengthClip) else null
+                }
+                else -> null
+            }
+            if (resolved != null) {
+                targetMap[base] = resolved.first to resolved.second
+                resolved.third
+            } else null
+        }
 
-                tensorScope {
-                    val down = st.loadTensor(downKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = true)
-                    val up = st.loadTensor(upKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = true)
-                    val rank = down.size(0).toDouble()
-                    val alpha = if (alphaKey in st.keys) {
-                        st.loadTensor(alphaKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = true).itemDouble()
-                    } else rank
-                    val scale = (alpha / rank).toFloat() * strength
-
-                    val delta = if (up.ndim == 2 && down.ndim == 2) {
-                        up.matmul(down)
-                    } else if (up.ndim == 4 && down.ndim == 4) {
-                        val outCh = up.size(0); val r = up.size(1)
-                        val inCh = down.size(1); val kh = down.size(2); val kw = down.size(3)
-                        up.reshape(outCh, r).matmul(down.reshape(r, inCh * kh * kw)).reshape(outCh, inCh, kh, kw)
-                    } else return@tensorScope
-
-                    store.applyLoraDelta(targetKey, delta, scale)
-                    if (store === newUnetWeights) appliedUnet++ else appliedClip++
+        var appliedUnet = 0
+        var appliedClip = 0
+        for (patch in parsed) {
+            val (store, targetKey) = targetMap[patch.baseKey] ?: continue
+            val actualKey = if (patch is LycorisCodec.ParsedLayerPatch.DenseDelta && patch.isBias) {
+                targetKey.removeSuffix(".weight") + ".bias"
+            } else targetKey
+            when (patch) {
+                is LycorisCodec.ParsedLayerPatch.LowRank -> {
+                    tensorScope {
+                        val up = patch.up.float32()
+                        val down = patch.down.float32()
+                        val delta = if (up.ndim == 2 && down.ndim == 2) {
+                            up.matmul(down)
+                        } else if (up.ndim == 4 && down.ndim == 4) {
+                            val outCh = up.size(0); val r = up.size(1)
+                            val inCh = down.size(1); val kh = down.size(2); val kw = down.size(3)
+                            up.reshape(outCh, r).matmul(down.reshape(r, inCh * kh * kw)).reshape(outCh, inCh, kh, kw)
+                        } else null
+                        if (delta != null) {
+                            store.applyLoraDelta(actualKey, delta, patch.scale)
+                            patch.doraScale?.let { ds ->
+                                store.opt(actualKey)?.let { merged ->
+                                    store.put(actualKey, LycorisCodec.applyDoraRescale(merged, ds))
+                                }
+                            }
+                            if (store === newUnetWeights) appliedUnet++ else appliedClip++
+                        }
+                    }
+                    patch.down.close()
+                    patch.up.close()
+                    patch.doraScale?.close()
+                }
+                is LycorisCodec.ParsedLayerPatch.DenseDelta -> {
+                    tensorScope {
+                        val delta = patch.delta.float32()
+                        store.applyLoraDelta(actualKey, delta, patch.scale)
+                        patch.doraScale?.let { ds ->
+                            store.opt(actualKey)?.let { merged ->
+                                store.put(actualKey, LycorisCodec.applyDoraRescale(merged, ds))
+                            }
+                        }
+                        if (store === newUnetWeights) appliedUnet++ else appliedClip++
+                    }
+                    patch.delta.close()
+                    patch.doraScale?.close()
                 }
             }
-            logger.info("Applied LoRA '{}': {} UNet keys, {} CLIP keys", loraFile.name, appliedUnet, appliedClip)
         }
+        logger.info("Applied LoRA/LyCORIS '{}': {} UNet keys, {} CLIP keys", loraFile.name, appliedUnet, appliedClip)
 
         val patchedModel = SdxlUnet(newUnetWeights, model.modelSampling, model.computeDtype, "${model.name}+${loraFile.name}")
         val patchedClip = if (clip is SdxlClipEncoder && newClipL != null && newClipG != null) {

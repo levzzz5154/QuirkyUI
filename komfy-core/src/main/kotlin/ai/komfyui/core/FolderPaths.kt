@@ -92,7 +92,7 @@ object FolderPaths {
     fun reloadPaths() {
         folderMap.clear()
         val standardFolders = listOf(
-            "checkpoints", "diffusion_models", "unet", "vae",
+            "checkpoints", "diffusion_models", "unet", "vae", "vae_approx",
             "text_encoders", "clip", "clip_vision", "loras",
             "controlnet", "embeddings", "upscale_models", "configs",
         )

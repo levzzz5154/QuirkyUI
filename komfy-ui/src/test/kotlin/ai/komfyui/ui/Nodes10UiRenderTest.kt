@@ -811,4 +811,509 @@ class Nodes10UiRenderTest {
             server.close()
         }
     }
+
+    @Test
+    fun `groups UX supports interactive selection, move, resize, rename, color, fit, mode toggle, delete, and context menu`() {
+        val port = 18295
+        val server = KomfyServer(host = "127.0.0.1", port = port)
+        server.start(wait = false)
+        val client = KomfyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val state = GraphEditorState(client, scope)
+            runBlocking { state.refreshFromServer(loadTemplateIfEmpty = false) }
+
+            // 1. Add nodes and wrap selection in a group
+            val unet = state.addNode("UNETLoader", 80f, 120f)
+            val clip = state.addNode("CLIPLoader", 80f, 260f)
+            val ks = state.addNode("KSampler", 500f, 120f)
+            val vaeDec = state.addNode("VAEDecode", 880f, 150f)
+            state.connect(unet.id, 0, ks.id, 0)
+            state.connect(ks.id, 0, vaeDec.id, 0)
+
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.addAll(listOf(unet.id, clip.id))
+            val loadersGroup = state.addGroupAroundSelection()
+            assertEquals(1, state.groups.size)
+            assertEquals(loadersGroup.id, state.selectedGroupId)
+            assertEquals(setOf(unet.id, clip.id), state.nodesInsideGroup(loadersGroup.id).map { it.id }.toSet())
+
+            // 2. Rename, recolor, font size
+            state.renameGroup(loadersGroup.id, "Model Loaders")
+            state.setGroupColor(loadersGroup.id, "#3F789E")
+            state.setGroupFontSize(loadersGroup.id, 24)
+            val updatedLoaders = state.groups.first { it.id == loadersGroup.id }
+            assertEquals("Model Loaders", updatedLoaders.title)
+            assertEquals("#3F789E", updatedLoaders.color)
+            assertEquals(24, updatedLoaders.fontSize)
+
+            // 3. Hit-testing header, body, and bottom-right resize corner
+            val headerWorld = androidx.compose.ui.geometry.Offset(updatedLoaders.bounding[0] + 40f, updatedLoaders.bounding[1] + 12f)
+            val cornerWorld = androidx.compose.ui.geometry.Offset(
+                updatedLoaders.bounding[0] + updatedLoaders.bounding[2] - 6f,
+                updatedLoaders.bounding[1] + updatedLoaders.bounding[3] - 6f,
+            )
+            assertEquals(loadersGroup.id, state.hitTestGroupHeader(headerWorld)?.id)
+            assertEquals(loadersGroup.id, state.hitTestGroupResizeCorner(cornerWorld)?.id)
+            assertEquals(loadersGroup.id, state.hitTestGroup(headerWorld)?.id)
+
+            // 4. Move group WITH nodes, then Shift-move frame ONLY
+            val unetX0 = unet.x
+            val unetY0 = unet.y
+            val grpX0 = updatedLoaders.bounding[0]
+            state.moveGroup(loadersGroup.id, dx = 35f, dy = 20f, moveNodes = true)
+            assertEquals(unetX0 + 35f, unet.x, 0.01f)
+            assertEquals(unetY0 + 20f, unet.y, 0.01f)
+            assertEquals(grpX0 + 35f, state.groups.first { it.id == loadersGroup.id }.bounding[0], 0.01f)
+
+            state.moveGroup(loadersGroup.id, dx = -35f, dy = -20f, moveNodes = false)
+            assertEquals(unetX0 + 35f, unet.x, 0.01f, "moveNodes=false must not move enclosed nodes")
+            assertEquals(grpX0, state.groups.first { it.id == loadersGroup.id }.bounding[0], 0.01f)
+
+            // Fit Group to Nodes should snap frame cleanly around the shifted nodes
+            assertTrue(state.fitGroupToNodes(loadersGroup.id))
+            val fitted = state.groups.first { it.id == loadersGroup.id }
+            assertTrue(fitted.bounding[0] < unet.x && fitted.bounding[1] < unet.y)
+
+            // 5. Resize group (respecting minimum 140x80), then expand and fit tightly around enclosed nodes
+            state.resizeGroup(loadersGroup.id, 60f, 40f)
+            val minResized = state.groups.first { it.id == loadersGroup.id }
+            assertEquals(140f, minResized.bounding[2], 0.01f)
+            assertEquals(80f, minResized.bounding[3], 0.01f)
+            state.resizeGroup(loadersGroup.id, 480f, 420f)
+            assertTrue(state.fitGroupToNodes(loadersGroup.id))
+            val refitted = state.groups.first { it.id == loadersGroup.id }
+            assertTrue(refitted.bounding[2] < 480f && refitted.bounding[3] < 420f, "Fit Group to Nodes should tighten bounds")
+
+            // 6. Toggle bypass/mute via selectedGroupId when no nodes are selected
+            state.selectedNodeIds.clear()
+            state.selectedGroupId = loadersGroup.id
+            state.toggleBypassSelected()
+            assertEquals(4, unet.mode)
+            assertEquals(4, clip.mode)
+            state.toggleBypassSelected()
+            assertEquals(0, unet.mode)
+            state.toggleMuteSelected()
+            assertEquals(2, unet.mode)
+            state.toggleMuteSelected()
+            assertEquals(0, unet.mode)
+
+            // 7. Create a second group around KSampler + VAEDecode & a cursor-placed empty group
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.addAll(listOf(ks.id, vaeDec.id))
+            val samplingGroup = state.addGroupAroundSelection()
+            state.renameGroup(samplingGroup.id, "Sampling & Decode")
+            state.setGroupColor(samplingGroup.id, "#3b7a4b")
+            state.setGroupFontSize(samplingGroup.id, 32)
+
+            state.selectedNodeIds.clear()
+            val emptyGroup = state.addGroupAroundSelection(androidx.compose.ui.geometry.Offset(1180f, 110f))
+            state.renameGroup(emptyGroup.id, "Notes / Scratchpad")
+            state.setGroupColor(emptyGroup.id, "#6d459e")
+            state.resizeGroup(emptyGroup.id, 260f, 220f)
+
+            // 8. Verify exported workflow + loading groups with duplicate id=0 normalizes to unique positive IDs
+            val exported = state.exportLiteGraphWorkflow()
+            assertEquals(3, exported.groups.size)
+            val zeroIdWf = exported.copy(groups = exported.groups.map { it.copy(id = 0) })
+            state.loadLiteGraphWorkflow(zeroIdWf)
+            assertEquals(3, state.groups.size)
+            assertEquals(3, state.groups.map { it.id }.toSet().size, "Loaded groups with id=0 must receive unique positive IDs")
+            assertTrue(state.groups.all { it.id > 0 })
+
+            // Re-grab IDs after reload
+            val gLoaders = state.groups.first { it.title == "Model Loaders" }
+            val gSampling = state.groups.first { it.title == "Sampling & Decode" }
+            val gNotes = state.groups.first { it.title == "Notes / Scratchpad" }
+
+            // 9. Render visual screenshot with selected group + open Group Context Menu!
+            val w = 1440
+            val h = 760
+            state.selectedNodeIds.clear()
+            state.selectedGroupId = gLoaders.id
+            state.fitView(w.toFloat(), h.toFloat())
+            val menuWorld = androidx.compose.ui.geometry.Offset(
+                gSampling.bounding[0] + gSampling.bounding[2] * 0.55f,
+                gSampling.bounding[1] + 55f,
+            )
+            val menuScreen = state.worldToScreen(menuWorld)
+            state.contextMenu = ai.komfyui.ui.state.GraphContextMenuState(
+                screenPos = menuScreen,
+                worldPos = menuWorld,
+                targetNodeId = null,
+                targetGroupId = gSampling.id,
+            )
+
+            val scene = ImageComposeScene(width = w, height = h, density = Density(1f)) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = LiteGraphTheme.AccentBlue,
+                        background = LiteGraphTheme.CanvasBg,
+                        surface = LiteGraphTheme.PanelBg,
+                    )
+                ) {
+                    Box(Modifier.fillMaxSize().background(LiteGraphTheme.CanvasBg)) {
+                        NodeGraphCanvas(state = state, modifier = Modifier.fillMaxSize())
+                        ai.komfyui.ui.overlays.CanvasContextMenuOverlay(
+                            state = state,
+                            viewportSize = androidx.compose.ui.unit.IntSize(w, h),
+                        )
+                    }
+                }
+            }
+            try {
+                val img = scene.render(0L)
+                val outFile = File("build/ui_groups_ux.png")
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(img.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+                assertTrue(outFile.length() > 15_000L, "Rendered groups UX PNG should not be empty")
+            } finally {
+                scene.close()
+            }
+
+            // 10. Verify Delete key on selected group removes only the group frame, and deleteGroup(deleteNodesToo=true) removes nodes too
+            val nodeCountBefore = state.nodes.size
+            state.selectedNodeIds.clear()
+            state.selectedGroupId = gNotes.id
+            state.deleteSelectedNodes()
+            assertFalse(state.groups.any { it.id == gNotes.id })
+            assertEquals(nodeCountBefore, state.nodes.size, "Deleting selected group via Delete must keep nodes")
+
+            val samplingMemberIds = state.nodesInsideGroup(gSampling.id).map { it.id }.toSet()
+            assertTrue(samplingMemberIds.isNotEmpty())
+            state.deleteGroup(gSampling.id, deleteNodesToo = true)
+            assertFalse(state.groups.any { it.id == gSampling.id })
+            assertTrue(state.nodes.none { it.id in samplingMemberIds }, "deleteNodesToo=true must remove enclosed nodes")
+
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun `undo and redo restore nodes, links, drags, widgets, groups, subgraphs, and preserve runtime previews`() {
+        val port = 18296
+        val server = KomfyServer(host = "127.0.0.1", port = port)
+        server.start(wait = false)
+        val client = KomfyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val state = GraphEditorState(client, scope)
+            runBlocking { state.refreshFromServer(loadTemplateIfEmpty = false) }
+
+            // 1. Fresh template starts with clean undo/redo stacks
+            state.loadAnimaTemplate()
+            assertFalse(state.canUndo)
+            assertFalse(state.canRedo)
+            val initialNodeCount = state.nodes.size
+            val initialLinkCount = state.links.size
+
+            // Attach a synthetic runtime preview bitmap onto SaveImage to verify undo/redo preserves it!
+            val saveNode = state.nodes.first { it.type == "SaveImage" }
+            val syntheticPreview = run {
+                val bi = java.awt.image.BufferedImage(32, 32, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                val baos = java.io.ByteArrayOutputStream()
+                javax.imageio.ImageIO.write(bi, "png", baos)
+                org.jetbrains.skia.Image.makeFromEncoded(baos.toByteArray()).toComposeImageBitmap()
+            }
+            saveNode.previewImages = listOf(syntheticPreview)
+
+            // 2. Add node + undo + redo
+            val note = state.addNode("Note", 950f, 40f, mapOf("text" to "Initial note"))
+            assertTrue(state.canUndo)
+            assertFalse(state.canRedo)
+            assertEquals(initialNodeCount + 1, state.nodes.size)
+
+            assertTrue(state.undo())
+            assertEquals(initialNodeCount, state.nodes.size)
+            assertFalse(state.canUndo)
+            assertTrue(state.canRedo)
+            assertEquals(1, state.nodes.first { it.id == saveNode.id }.previewImages.size, "Undo must preserve surviving node preview bitmaps")
+
+            assertTrue(state.redo())
+            assertEquals(initialNodeCount + 1, state.nodes.size)
+            assertTrue(state.nodes.any { it.id == note.id && it.type == "Note" })
+            assertFalse(state.canRedo)
+
+            // 3. Multi-frame drag batch coalesces into a SINGLE undo entry, and no-op batch pushes nothing
+            val ks = state.nodes.first { it.type == "KSampler" }
+            val origKsX = ks.x
+            val origKsY = ks.y
+            val depthBeforeNoop = state.undoDepth
+            state.beginUndoBatch("Move node")
+            state.endUndoBatch()
+            assertEquals(depthBeforeNoop, state.undoDepth, "No-op batch must not push an undo entry")
+
+            state.beginUndoBatch("Move node")
+            ks.x += 15f; ks.y += 10f
+            ks.x += 25f; ks.y += 20f
+            ks.x += 10f; ks.y += 5f
+            state.endUndoBatch()
+            assertEquals(depthBeforeNoop + 1, state.undoDepth, "Multi-frame drag must coalesce into 1 undo step")
+
+            assertTrue(state.undo())
+            val ksAfterUndo = state.nodes.first { it.type == "KSampler" }
+            assertEquals(origKsX, ksAfterUndo.x, 0.01f)
+            assertEquals(origKsY, ksAfterUndo.y, 0.01f)
+            assertTrue(state.redo())
+            val ksAfterRedo = state.nodes.first { it.type == "KSampler" }
+            assertEquals(origKsX + 50f, ksAfterRedo.x, 0.01f)
+            assertEquals(origKsY + 35f, ksAfterRedo.y, 0.01f)
+
+            // 4. Widget edits + convertWidgetToInput (even unlinked!) undo & redo cleanly
+            val stepsWidget = ksAfterRedo.widgets.first { it.name == "steps" }
+            val origSteps = stepsWidget.value
+            state.recordUndoable("Edit steps") { stepsWidget.value = "35" }
+            assertTrue(state.undo())
+            assertEquals(origSteps, state.nodes.first { it.type == "KSampler" }.widgets.first { it.name == "steps" }.value)
+            assertTrue(state.redo())
+            assertEquals("35", state.nodes.first { it.type == "KSampler" }.widgets.first { it.name == "steps" }.value)
+
+            val convertedSlotIdx = state.convertWidgetToInput(ksAfterRedo.id, "cfg")
+            assertNotNull(convertedSlotIdx)
+            assertTrue(state.nodes.first { it.id == ksAfterRedo.id }.inputs.any { it.name == "cfg" && it.fromWidget })
+            assertTrue(state.undo())
+            assertFalse(state.nodes.first { it.id == ksAfterRedo.id }.inputs.any { it.name == "cfg" })
+            assertTrue(state.redo())
+            assertTrue(state.nodes.first { it.id == ksAfterRedo.id }.inputs.any { it.name == "cfg" && it.fromWidget })
+
+            // 5. Delete node + links -> undo restores both node and all its links!
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.add(ksAfterRedo.id)
+            state.deleteSelectedNodes()
+            assertTrue(state.nodes.none { it.id == ksAfterRedo.id })
+            assertTrue(state.links.size < initialLinkCount)
+
+            assertTrue(state.undo())
+            assertTrue(state.nodes.any { it.id == ksAfterRedo.id })
+            assertEquals(initialLinkCount, state.links.size, "Undoing node deletion must restore all connected links")
+
+            // 6. New edit after undo clears redo stack (standard branching history)
+            assertTrue(state.canRedo)
+            val grp = state.addGroupAroundSelection()
+            assertFalse(state.canRedo, "Performing a new edit after undo must clear the redo stack")
+            state.renameGroup(grp.id, "My Group")
+            state.setGroupColor(grp.id, "#9e3f3f")
+            assertTrue(state.undo()) // undo color
+            assertNotEquals("#9e3f3f", state.groups.first { it.id == grp.id }.color)
+            assertTrue(state.undo()) // undo rename
+            assertNotEquals("My Group", state.groups.first { it.id == grp.id }.title)
+            assertTrue(state.undo()) // undo add group
+            assertTrue(state.groups.isEmpty())
+            assertTrue(state.redo()) // redo add group
+            assertTrue(state.redo()) // redo rename
+            assertEquals("My Group", state.groups.first().title)
+
+            // 7. Convert to subgraph + inside-subgraph edit -> undo inside subgraph works AND undo subgraph conversion works!
+            val targetIds = state.nodes.filter { it.type in setOf("KSampler", "VAEDecode") }.map { it.id }
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.addAll(targetIds)
+            val sgNode = state.convertSelectionToSubgraph("Inner")
+            assertNotNull(sgNode)
+            state.openSubgraph(sgNode!!.type)
+            val innerCountBefore = state.nodes.size
+            val innerNote = state.addNode("Note", 200f, 320f, mapOf("text" to "Inside subgraph"))
+            assertEquals(innerCountBefore + 1, state.nodes.size)
+            assertTrue(state.undo(), "Undo inside subgraph must remove inner added node")
+            assertEquals(sgNode.type, state.activeSubgraphId, "Undo inside subgraph must stay inside that subgraph")
+            assertEquals(innerCountBefore, state.nodes.size)
+            assertTrue(state.redo())
+            assertTrue(state.nodes.any { it.id == innerNote.id })
+
+            // Undoing back across subgraph creation returns to root with original KSampler + VAEDecode restored!
+            assertTrue(state.undo()) // undo inner note
+            assertTrue(state.undo()) // undo convertSelectionToSubgraph
+            assertNull(state.activeSubgraphId)
+            assertTrue(state.nodes.any { it.type == "KSampler" })
+            assertTrue(state.nodes.any { it.type == "VAEDecode" })
+            assertTrue(state.nodes.none { it.type == sgNode.type })
+
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun `canvas parity UX supports marquee, wire cutter, reroute insert, node menus, multi-tab, find, missing nodes, and API export`() {
+        val port = 18297
+        val server = KomfyServer(host = "127.0.0.1", port = port)
+        server.start(wait = false)
+        val client = KomfyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val state = GraphEditorState(client, scope)
+            runBlocking { state.refreshFromServer(loadTemplateIfEmpty = false) }
+            state.loadAnimaTemplate()
+            assertTrue(state.nodes.size >= 8)
+
+            // 1. Marquee box selection (replace + additive)
+            val unet = state.nodes.first { it.type == "UNETLoader" }
+            val clip = state.nodes.first { it.type == "CLIPLoader" }
+            val ks = state.nodes.first { it.type == "KSampler" }
+            ai.komfyui.ui.canvas.applyMarqueeSelection(
+                state = state,
+                startWorld = androidx.compose.ui.geometry.Offset(unet.x - 10f, unet.y - 10f),
+                endWorld = androidx.compose.ui.geometry.Offset(clip.x + clip.width + 10f, clip.y + clip.height + 10f),
+                additive = false,
+            )
+            assertTrue(unet.id in state.selectedNodeIds && clip.id in state.selectedNodeIds)
+            assertFalse(ks.id in state.selectedNodeIds)
+
+            // 2. Node rename, color, pin (persists in workflow flags), properties, and align
+            state.renameNode(ks.id, "Main Sampler")
+            assertEquals("Main Sampler", ks.title)
+            state.setNodeColor(ks.id, "#22334D", "#1B2434")
+            assertEquals("#22334D", ks.color)
+            state.togglePinNode(ks.id)
+            assertTrue(ks.pinned)
+            state.setNodeProperty(ks.id, "notes_tag", "hero_pass")
+            state.setNodeProperty(ks.id, "priority", "5")
+            assertEquals("hero_pass", ks.properties["notes_tag"]?.jsonPrimitive?.content)
+            assertEquals("5", ks.properties["priority"]?.jsonPrimitive?.content)
+            val exported = state.exportLiteGraphWorkflow()
+            val expKs = exported.nodes.first { it.id == ks.id }
+            assertEquals("true", expKs.flags["pinned"]?.jsonPrimitive?.content)
+            assertEquals("hero_pass", expKs.properties["notes_tag"]?.jsonPrimitive?.content)
+
+            // Align left on two unpinned nodes
+            val posNode = state.nodes.first { it.title.contains("Positive") }
+            val negNode = state.nodes.first { it.title.contains("Negative") }
+            negNode.x = posNode.x + 85f
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.addAll(listOf(posNode.id, negNode.id))
+            state.alignSelectedNodes("left")
+            assertEquals(posNode.x, negNode.x, 0.01f)
+
+            // 3. Wire hit-test, Insert Reroute on link, and Alt+drag wire cutter (with undo!)
+            val sampleLink = state.links.first { it.originId == unet.id }
+            val p0 = ai.komfyui.ui.canvas.outputSlotWorldPos(unet, sampleLink.originSlot)
+            val tgtNode = state.nodes.first { it.id == sampleLink.targetId }
+            val p1 = ai.komfyui.ui.canvas.inputSlotWorldPos(tgtNode, sampleLink.targetSlot)
+            val midWorld = androidx.compose.ui.geometry.Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
+            assertEquals(sampleLink.id, ai.komfyui.ui.canvas.hitTestLink(state, midWorld)?.id)
+
+            val linkCountBefore = state.links.size
+            val reroute = state.insertRerouteOnLink(sampleLink.id, midWorld)
+            assertNotNull(reroute)
+            assertEquals(linkCountBefore + 1, state.links.size)
+
+            // Cut both links through the newly inserted reroute using a vertical cut segment!
+            val newLinkToCut = state.links.first { it.originId == unet.id && it.targetId == reroute!!.id }
+            val cutA = androidx.compose.ui.geometry.Offset((p0.x + reroute!!.x) * 0.5f, p0.y - 60f)
+            val cutB = androidx.compose.ui.geometry.Offset((p0.x + reroute.x) * 0.5f, p0.y + 60f)
+            val hitByCut = ai.komfyui.ui.canvas.findLinksIntersectingSegment(state, cutA, cutB)
+            assertTrue(newLinkToCut.id in hitByCut, "Wire cutter segment must intersect link")
+            assertEquals(hitByCut.size, state.disconnectLinksByIds(hitByCut))
+            assertTrue(state.links.none { it.id == newLinkToCut.id })
+            assertTrue(state.undo(), "Undo must restore sliced wire")
+            assertTrue(state.links.any { it.id == newLinkToCut.id })
+
+            // 4. Export API JSON
+            val apiJson = state.exportApiPromptJson()
+            assertTrue(apiJson.contains("\"class_type\""), "API JSON must contain prompt graph nodes")
+            assertTrue(apiJson.contains("KSampler"))
+
+            // 5. Multi-tab workflow switching
+            val tab1NodeCount = state.nodes.size
+            val tab2Idx = state.newWorkflowTab()
+            assertEquals(1, tab2Idx)
+            assertEquals(2, state.workflowTabs.size)
+            state.loadSdxlTemplate()
+            assertEquals("sdxl_vpred.json", state.currentWorkflowName)
+            state.switchWorkflowTab(0)
+            assertEquals("anima.json", state.currentWorkflowName)
+            assertEquals(tab1NodeCount, state.nodes.size)
+
+            // 6. Missing node detection
+            val wfWithMissing = state.exportLiteGraphWorkflow().let { wf ->
+                wf.copy(
+                    nodes = wf.nodes + ai.komfyui.core.LiteGraphNode(
+                        id = 999,
+                        type = "NonExistentCustomNodeXYZ",
+                        pos = kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(1180.0)); add(kotlinx.serialization.json.JsonPrimitive(480.0)) },
+                        size = kotlinx.serialization.json.buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(240.0)); add(kotlinx.serialization.json.JsonPrimitive(90.0)) },
+                    )
+                )
+            }
+            state.loadLiteGraphWorkflow(wfWithMissing)
+            assertTrue("NonExistentCustomNodeXYZ" in state.missingNodeTypes)
+            assertTrue(state.showMissingNodesDialog)
+            val missingUiNode = state.nodes.first { it.id == 999 }
+            assertTrue(missingUiNode.isMissingType)
+            state.showMissingNodesDialog = false
+
+            // 7. Focus node (Ctrl+F target) + Per-node execution timing & cached badges
+            val ksReloaded = state.nodes.first { it.type == "KSampler" }
+            val unetReloaded = state.nodes.first { it.type == "UNETLoader" }
+            ksReloaded.lastExecMs = 1420L
+            ksReloaded.lastExecCached = false
+            unetReloaded.lastExecMs = 0L
+            unetReloaded.lastExecCached = true
+            state.focusNodeOnCanvas(ksReloaded.id, 1440f, 820f)
+            assertEquals(listOf(ksReloaded.id), state.selectedNodeIds.toList())
+
+            // 8. Render full Skia UI screenshot verifying tabs, minimap, queue panel, timing/cached/pinned/missing badges, and Node Context Menu!
+            val w = 1440
+            val h = 820
+            state.fitView(w.toFloat(), h.toFloat())
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.addAll(listOf(ksReloaded.id, unetReloaded.id))
+            val ksScreen = state.worldToScreen(androidx.compose.ui.geometry.Offset(ksReloaded.x + 40f, ksReloaded.y + 40f))
+            state.contextMenu = ai.komfyui.ui.state.GraphContextMenuState(
+                screenPos = ksScreen,
+                worldPos = androidx.compose.ui.geometry.Offset(ksReloaded.x + 40f, ksReloaded.y + 40f),
+                targetNodeId = ksReloaded.id,
+            )
+
+            val scene = ImageComposeScene(width = w, height = h, density = Density(1f)) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = LiteGraphTheme.AccentBlue,
+                        background = LiteGraphTheme.CanvasBg,
+                        surface = LiteGraphTheme.PanelBg,
+                    )
+                ) {
+                    Box(Modifier.fillMaxSize().background(LiteGraphTheme.CanvasBg)) {
+                        NodeGraphCanvas(state = state, modifier = Modifier.fillMaxSize())
+                        ai.komfyui.ui.overlays.WorkflowTabBarOverlay(
+                            state = state,
+                            modifier = Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(start = 56.dp, top = 12.dp),
+                        )
+                        ai.komfyui.ui.overlays.ClassicFloatingQueuePanel(
+                            state = state,
+                            viewportSize = IntSize(w, h),
+                            modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd).padding(12.dp),
+                        )
+                        ai.komfyui.ui.overlays.CanvasMinimapOverlay(
+                            state = state,
+                            viewportSize = IntSize(w, h),
+                            modifier = Modifier.align(androidx.compose.ui.Alignment.BottomEnd).padding(12.dp),
+                        )
+                        ai.komfyui.ui.overlays.CanvasContextMenuOverlay(state = state, viewportSize = IntSize(w, h))
+                    }
+                }
+            }
+            try {
+                val img = scene.render(0L)
+                val outFile = File("build/ui_parity_ux.png")
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(img.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+                assertTrue(outFile.length() > 20_000L, "Rendered parity UX PNG should not be empty")
+            } finally {
+                scene.close()
+            }
+
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+            server.close()
+        }
+    }
 }

@@ -7,6 +7,9 @@ package ai.komfyui.models.tokenizers
  * - `\(escaped\)` -> literal parentheses
  */
 object PromptParser {
+    fun evaluateDynamicPrompts(text: String, rng: kotlin.random.Random = kotlin.random.Random.Default): String =
+        ai.komfyui.core.DynamicPromptEvaluator.evaluate(text, rng)
+
     fun parsePromptWeights(text: String): List<Pair<String, Float>> {
         val result = mutableListOf<Pair<String, Float>>()
         val roundBrackets = ArrayDeque<Int>()

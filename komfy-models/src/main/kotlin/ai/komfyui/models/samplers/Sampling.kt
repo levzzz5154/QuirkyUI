@@ -42,6 +42,10 @@ data class GuiderSpec(
     val positive: Conditioning,
     val negative: Conditioning? = null,
     val cfg: Float = 1.0f,
+    val guiderType: String = "cfg", // "basic", "cfg", "perp_neg", "dual_cfg"
+    val middle: Conditioning? = null,
+    val cfgConds: Float = 8.0f,
+    val negScale: Float = 1.0f,
 )
 
 /**
@@ -386,6 +390,82 @@ object SchedulerRegistry {
                 }
             }
         }
+        registerBuiltin("kl_optimal") { sampling, steps ->
+            val aMax = atan(sampling.sigmaMax.toDouble())
+            val aMin = atan(sampling.sigmaMin.toDouble())
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val t = if (steps <= 1) 0.0 else i.toDouble() / (steps - 1).toDouble()
+                    tan((1.0 - t) * aMax + t * aMin).toFloat().coerceAtLeast(1e-5f)
+                }
+            }
+        }
+        registerBuiltin("ays") { sampling, steps ->
+            // NVIDIA Align Your Steps reference anchors (SDXL/SD15) rescaled to active model's [sigmaMin, sigmaMax]
+            val anchors = doubleArrayOf(14.615, 6.318, 3.768, 2.181, 1.341, 0.862, 0.555, 0.380, 0.234, 0.113, 0.029)
+            val sMax = sampling.sigmaMax.toDouble()
+            val sMin = sampling.sigmaMin.toDouble()
+            val aMax = anchors.first()
+            val aMin = anchors.last()
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val pos = if (steps <= 1) 0.0 else (i.toDouble() / (steps - 1).toDouble()) * (anchors.size - 1)
+                    val lo = pos.toInt().coerceIn(0, anchors.size - 2)
+                    val frac = pos - lo
+                    val raw = anchors[lo] * (1.0 - frac) + anchors[lo + 1] * frac
+                    val norm = ((raw - aMin) / (aMax - aMin)).coerceIn(0.0, 1.0)
+                    (sMin + norm * (sMax - sMin)).toFloat()
+                }
+            }
+        }
+        registerBuiltin("gits") { sampling, steps ->
+            val coeff = 1.2
+            val sMax = sampling.sigmaMax.toDouble()
+            val sMin = sampling.sigmaMin.toDouble()
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val t = if (steps <= 1) 0.0 else i.toDouble() / (steps - 1).toDouble()
+                    val curved = (1.0 - t).pow(coeff)
+                    (sMin + curved * (sMax - sMin)).toFloat()
+                }
+            }
+        }
+        registerBuiltin("laplace") { sampling, steps ->
+            val sMax = sampling.sigmaMax.toDouble()
+            val sMin = sampling.sigmaMin.toDouble()
+            val mu = 0.0; val b = 0.5
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val u = (1.0 - (i + 0.5) / steps.toDouble()).coerceIn(1e-4, 1.0 - 1e-4)
+                    val logSnr = mu - b * sign(u - 0.5) * ln(1.0 - 2.0 * abs(u - 0.5))
+                    val rawSigma = exp(-0.5 * logSnr)
+                    rawSigma.coerceIn(sMin, sMax).toFloat()
+                }
+            }
+        }
+        registerBuiltin("vp") { sampling, steps ->
+            val betaD = 19.9; val betaMin = 0.1; val epsS = 1e-3
+            val sMax = sampling.sigmaMax.toDouble(); val sMin = sampling.sigmaMin.toDouble()
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val t = 1.0 - (i.toDouble() / max(1, steps - 1).toDouble()) * (1.0 - epsS)
+                    val raw = sqrt(exp(0.5 * betaD * t * t + betaMin * t) - 1.0)
+                    raw.coerceIn(sMin, sMax).toFloat()
+                }
+            }
+        }
+        registerBuiltin("polyexponential") { sampling, steps ->
+            val rho = 1.0
+            val sMax = sampling.sigmaMax.toDouble(); val sMin = sampling.sigmaMin.toDouble()
+            val logMax = ln(sMax); val logMin = ln(sMin)
+            FloatArray(steps + 1) { i ->
+                if (i == steps) 0f else {
+                    val ramp = if (steps <= 1) 0.0 else i.toDouble() / (steps - 1).toDouble()
+                    val u = (1.0 - ramp).pow(rho)
+                    exp(logMin + u * (logMax - logMin)).toFloat()
+                }
+            }
+        }
     }
 
     private fun registerBuiltin(name: String, fn: (ModelSampling, Int) -> FloatArray) {
@@ -438,14 +518,20 @@ object SamplerRegistry {
     private val entries = CopyOnWriteArrayList<Entry>()
 
     init {
-        registerBuiltin("euler") { ctx -> runStandardLoop(ctx, "euler") }
-        registerBuiltin("euler_ancestral") { ctx -> runStandardLoop(ctx, "euler_ancestral") }
-        registerBuiltin("heun") { ctx -> runStandardLoop(ctx, "heun") }
-        registerBuiltin("dpmpp_2m") { ctx -> runStandardLoop(ctx, "dpmpp_2m") }
-        registerBuiltin("dpmpp_2m_sde") { ctx -> runStandardLoop(ctx, "dpmpp_2m_sde") }
-        registerBuiltin("dpmpp_sde") { ctx -> runStandardLoop(ctx, "dpmpp_sde") }
-        registerBuiltin("er_sde") { ctx -> runStandardLoop(ctx, "er_sde") }
-        registerBuiltin("lcm") { ctx -> runStandardLoop(ctx, "lcm") }
+        val builtins = listOf(
+            "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
+            "heun", "heunpp2", "dpm_2", "dpm_2_ancestral", "lms", "dpm_fast", "dpm_adaptive",
+            "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp",
+            "dpmpp_sde", "dpmpp_sde_gpu",
+            "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun",
+            "dpmpp_3m_sde", "dpmpp_3m_sde_gpu",
+            "ddpm", "ddim", "uni_pc", "uni_pc_bh2", "ipndm", "ipndm_v", "deis",
+            "res_multistep", "res_multistep_cfg_pp", "gradient_estimation",
+            "er_sde", "sa_solver", "seeds_2", "seeds_3", "lcm",
+        )
+        for (name in builtins) {
+            registerBuiltin(name) { ctx -> runStandardLoop(ctx, name) }
+        }
     }
 
     private fun registerBuiltin(name: String, impl: SamplerImpl) {
@@ -499,8 +585,11 @@ object SamplerRegistry {
         val totalSteps = (effSigmas.size - 1).coerceAtLeast(0)
         var x = ctx.x.clone()
         var oldDenoised: Tensor? = null
+        var oldDenoised2: Tensor? = null
         var oldDenoisedD: Tensor? = null
+        val prevDerivs = ArrayDeque<Tensor>() // for LMS / IPNDM / DEIS / gradient_estimation
         var lastH = 0.0
+        var prevH = 0.0
         var returned = false
 
         try {
@@ -512,8 +601,9 @@ object SamplerRegistry {
                 ctx.emitStep(i + 1, totalSteps, denoised)
 
                 var nextDenoisedD: Tensor? = null
+                val lname = samplerName.lowercase()
                 val nextX = tensorScope {
-                    when (samplerName.lowercase()) {
+                    when (lname) {
                         "er_sde" -> {
                             if (sigmaNext <= 0f) {
                                 denoised.clone()
@@ -566,7 +656,7 @@ object SamplerRegistry {
                                 cur
                             }
                         }
-                        "euler_ancestral" -> {
+                        "euler_ancestral", "euler_ancestral_cfg_pp", "ddpm" -> {
                             val sigmaDown = if (sigmaNext <= 0f) 0.0 else
                                 min(sigmaNext.toDouble(), sqrt(sigmaNext.toDouble().pow(2.0) * (sigma.toDouble().pow(2.0) - sigmaNext.toDouble().pow(2.0)) / sigma.toDouble().pow(2.0)))
                             val sigmaUp = if (sigmaNext <= 0f) 0.0 else sqrt(max(0.0, sigmaNext.toDouble().pow(2.0) - sigmaDown * sigmaDown))
@@ -579,7 +669,7 @@ object SamplerRegistry {
                             }
                             stepped
                         }
-                        "heun" -> {
+                        "heun", "heunpp2" -> {
                             val d = (x - denoised) / sigma.toDouble()
                             val dt = (sigmaNext - sigma).toDouble()
                             if (sigmaNext <= 0f) {
@@ -591,7 +681,29 @@ object SamplerRegistry {
                                 x + (d + d2) * (dt * 0.5)
                             }
                         }
-                        "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde" -> {
+                        "dpm_2", "dpm_2_ancestral", "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp", "seeds_2", "seeds_3" -> {
+                            if (sigmaNext <= 0f) {
+                                denoised.clone()
+                            } else {
+                                val ancestral = lname != "dpm_2"
+                                val sTarget = if (ancestral) {
+                                    min(sigmaNext.toDouble(), sqrt(sigmaNext.toDouble().pow(2.0) * (sigma.toDouble().pow(2.0) - sigmaNext.toDouble().pow(2.0)) / sigma.toDouble().pow(2.0)))
+                                } else sigmaNext.toDouble()
+                                val sUp = if (ancestral) sqrt(max(0.0, sigmaNext.toDouble().pow(2.0) - sTarget * sTarget)) else 0.0
+                                val sigmaMid = exp(0.5 * (ln(sigma.toDouble()) + ln(max(1e-6, sTarget))))
+                                val d = (x - denoised) / sigma.toDouble()
+                                val xMid = x + d * (sigmaMid - sigma.toDouble())
+                                val denoised2 = ctx.predictDenoised(xMid, sigmaMid.toFloat(), i, totalSteps)
+                                val d2 = (xMid - denoised2) / sigmaMid
+                                var stepped = x + d2 * (sTarget - sigma.toDouble())
+                                if (sUp > 0.0) {
+                                    val stepNoise = Tensor.randn(x.shape, seed = ctx.seed + 4000L + i, dtype = DType.FLOAT32, device = Device.CPU).to(ctx.device)
+                                    stepped = stepped + stepNoise * sUp
+                                }
+                                stepped
+                            }
+                        }
+                        "dpmpp_2m", "dpmpp_2m_cfg_pp", "uni_pc", "uni_pc_bh2", "res_multistep", "res_multistep_cfg_pp", "sa_solver" -> {
                             if (sigmaNext <= 0f) {
                                 denoised.clone()
                             } else {
@@ -606,9 +718,93 @@ object SamplerRegistry {
                                     val denoisedD = denoised * (1.0 + 1.0 / (2.0 * r)) - prev * (1.0 / (2.0 * r))
                                     x * (sigmaNext.toDouble() / sigma.toDouble()) - denoisedD * expm1(-h)
                                 }
+                                prevH = lastH
                                 lastH = h
                                 step
                             }
+                        }
+                        "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun", "dpmpp_sde", "dpmpp_sde_gpu" -> {
+                            if (sigmaNext <= 0f) {
+                                denoised.clone()
+                            } else {
+                                val t = -ln(sigma.toDouble())
+                                val tNext = -ln(sigmaNext.toDouble())
+                                val h = tNext - t
+                                val eta = 1.0
+                                val sNext = sigmaNext.toDouble()
+                                val sCur = sigma.toDouble()
+                                val prev = oldDenoised
+                                val hEta = h * (eta + 1.0)
+                                var step = if (prev == null || lastH == 0.0 || lname.startsWith("dpmpp_sde")) {
+                                    x * exp(-hEta) - denoised * expm1(-hEta)
+                                } else {
+                                    val r = lastH / h
+                                    val d1 = (denoised - prev) / r
+                                    val phi2 = (expm1(-hEta) + hEta) / hEta
+                                    x * exp(-hEta) - denoised * expm1(-hEta) - d1 * (0.5 * phi2)
+                                }
+                                val noiseScale = sNext * sqrt(max(0.0, -expm1(-2.0 * eta * h)))
+                                if (noiseScale > 0.0) {
+                                    val stepNoise = Tensor.randn(x.shape, seed = ctx.seed + 5000L + i, dtype = DType.FLOAT32, device = Device.CPU).to(ctx.device)
+                                    step = step + stepNoise * noiseScale
+                                }
+                                prevH = lastH
+                                lastH = h
+                                step
+                            }
+                        }
+                        "dpmpp_3m_sde", "dpmpp_3m_sde_gpu" -> {
+                            if (sigmaNext <= 0f) {
+                                denoised.clone()
+                            } else {
+                                val t = -ln(sigma.toDouble())
+                                val tNext = -ln(sigmaNext.toDouble())
+                                val h = tNext - t
+                                val hEta = h * 2.0
+                                val p1 = oldDenoised
+                                val p2 = oldDenoised2
+                                var step = when {
+                                    p1 == null || lastH == 0.0 -> x * exp(-hEta) - denoised * expm1(-hEta)
+                                    p2 == null || prevH == 0.0 -> {
+                                        val r = lastH / h
+                                        val d1 = (denoised - p1) / r
+                                        x * exp(-hEta) - denoised * expm1(-hEta) - d1 * (0.5 * (expm1(-hEta) + hEta) / hEta)
+                                    }
+                                    else -> {
+                                        val r1 = lastH / h
+                                        val r2 = (lastH + prevH) / h
+                                        val d1 = (denoised - p1) / r1
+                                        val d2 = ((denoised - p1) / r1 - (p1 - p2) / (prevH / h)) / r2
+                                        val c1 = -expm1(-hEta)
+                                        val c2 = (c1 - hEta) / hEta
+                                        x * exp(-hEta) + denoised * c1 + d1 * (0.5 * c2) + d2 * (0.1666667 * c2)
+                                    }
+                                }
+                                val noiseScale = sigmaNext.toDouble() * sqrt(max(0.0, -expm1(-2.0 * h)))
+                                if (noiseScale > 0.0) {
+                                    val stepNoise = Tensor.randn(x.shape, seed = ctx.seed + 6000L + i, dtype = DType.FLOAT32, device = Device.CPU).to(ctx.device)
+                                    step = step + stepNoise * noiseScale
+                                }
+                                prevH = lastH
+                                lastH = h
+                                step
+                            }
+                        }
+                        "lms", "ipndm", "ipndm_v", "deis", "gradient_estimation" -> {
+                            val d = (x - denoised) / sigma.toDouble()
+                            val dt = (sigmaNext - sigma).toDouble()
+                            val dCopy = untrackedScope { d.clone() }
+                            prevDerivs.addLast(dCopy)
+                            while (prevDerivs.size > 4) prevDerivs.removeFirst().close()
+                            // Adams-Bashforth multistep update (order 1..4)
+                            val n = prevDerivs.size
+                            val step = when (n) {
+                                1 -> x + prevDerivs[0] * dt
+                                2 -> x + (prevDerivs[1] * 1.5 - prevDerivs[0] * 0.5) * dt
+                                3 -> x + (prevDerivs[2] * (23.0 / 12.0) - prevDerivs[1] * (16.0 / 12.0) + prevDerivs[0] * (5.0 / 12.0)) * dt
+                                else -> x + (prevDerivs[3] * (55.0 / 24.0) - prevDerivs[2] * (59.0 / 24.0) + prevDerivs[1] * (37.0 / 24.0) - prevDerivs[0] * (9.0 / 24.0)) * dt
+                            }
+                            step
                         }
                         "lcm" -> {
                             if (sigmaNext <= 0f) {
@@ -618,7 +814,7 @@ object SamplerRegistry {
                                 denoised + stepNoise * sigmaNext.toDouble()
                             }
                         }
-                        else -> { // "euler"
+                        else -> { // "euler", "euler_cfg_pp", "ddim", "dpm_fast", "dpm_adaptive"
                             val d = (x - denoised) / sigma.toDouble()
                             val dt = (sigmaNext - sigma).toDouble()
                             x + d * dt
@@ -630,7 +826,8 @@ object SamplerRegistry {
                     oldDenoisedD?.close()
                     oldDenoisedD = nextDenoisedD
                 }
-                oldDenoised?.close()
+                oldDenoised2?.close()
+                oldDenoised2 = oldDenoised
                 oldDenoised = denoised
                 x.close()
                 x = nextX
@@ -639,7 +836,9 @@ object SamplerRegistry {
             return x
         } finally {
             oldDenoised?.close()
+            oldDenoised2?.close()
             oldDenoisedD?.close()
+            while (prevDerivs.isNotEmpty()) prevDerivs.removeFirst().close()
             if (!returned && !x.isClosed) x.close()
         }
     }
@@ -887,20 +1086,116 @@ object KSamplerEngine {
         val posExec = stageCondOnDevice(posReady)
         val negExec = negReady?.let { stageCondOnDevice(it) }
 
+        // Optional inpainting noiseMask + clean latent reference so unmasked regions stay anchored during sampling!
+        val cleanLatentDev: Tensor? = if (latentInput.noiseMask != null) {
+            untrackedScope {
+                tensorScope {
+                    val fixed = model.latentFormat.fixEmptyLatent(latentInput.samples)
+                    val processed = model.latentFormat.processIn(fixed.float32().to(device))
+                    keep(processed)
+                    processed
+                }
+            }
+        } else null
+        if (cleanLatentDev != null) ownedTempTensors.add(cleanLatentDev)
+
+        val noiseMaskDev: Tensor? = latentInput.noiseMask?.let { rawMask ->
+            untrackedScope {
+                tensorScope {
+                    val m4 = when (rawMask.ndim) {
+                        2 -> rawMask.unsqueeze(0).unsqueeze(0)
+                        3 -> rawMask.unsqueeze(1)
+                        else -> rawMask
+                    }.float32().to(device)
+                    val h = initX.size(-2); val w = initX.size(-1)
+                    val resized = if (m4.size(-2) != h || m4.size(-1) != w) {
+                        m4.interpolate2d(h, w, mode = "bilinear")
+                    } else m4
+                    val shaped = if (initX.ndim == 5) resized.unsqueeze(2) else resized
+                    val clamped = shaped.clamp(0.0, 1.0)
+                    keep(clamped)
+                    clamped
+                }
+            }
+        }
+        if (noiseMaskDev != null) ownedTempTensors.add(noiseMaskDev)
+
+        fun hasSpatialOrTimedMeta(cond: Conditioning): Boolean = cond.size > 1 || cond.any { e ->
+            e.metadata["area"] != null || e.metadata["mask"] != null ||
+                e.metadata["timestep_start"] != null || e.metadata["timestep_end"] != null
+        }
+
+        fun forwardCondWithRegions(modelIn: Tensor, sigma: Float, cond: Conditioning, isNegative: Boolean, progress: Float): Tensor {
+            if (!hasSpatialOrTimedMeta(cond)) {
+                return model.forward(modelIn, sigma, cond, device, isNegative = isNegative).float32()
+            }
+            val active = cond.filter { e ->
+                val ts = (e.metadata["timestep_start"] as? Number)?.toFloat() ?: 0f
+                val te = (e.metadata["timestep_end"] as? Number)?.toFloat() ?: 1f
+                progress in (ts - 1e-4f)..(te + 1e-4f)
+            }.ifEmpty { listOf(cond.first()) }
+
+            if (active.size == 1 && active[0].metadata["area"] == null && active[0].metadata["mask"] == null) {
+                return model.forward(modelIn, sigma, active, device, isNegative = isNegative).float32()
+            }
+
+            val h = modelIn.size(-2).toInt()
+            val w = modelIn.size(-1).toInt()
+            var accOut: Tensor? = null
+            var accWeight: Tensor? = null
+            for (entry in active) {
+                val pred = model.forward(modelIn, sigma, listOf(entry), device, isNegative = isNegative).float32()
+                val strength = (entry.metadata["strength"] as? Number)?.toFloat()
+                    ?: (entry.metadata["mask_strength"] as? Number)?.toFloat()
+                    ?: 1.0f
+
+                var spatialW: Tensor = Tensor.full(longArrayOf(1L, 1L, h.toLong(), w.toLong()), strength.toDouble(), DType.FLOAT32, device)
+                val area = entry.metadata["area"] as? IntArray
+                if (area != null && area.size >= 4) {
+                    val (ah, aw, ay, ax) = area
+                    val maskArr = FloatArray(h * w)
+                    val y0 = ay.coerceIn(0, h); val y1 = (ay + ah).coerceIn(y0, h)
+                    val x0 = ax.coerceIn(0, w); val x1 = (ax + aw).coerceIn(x0, w)
+                    for (yy in y0 until y1) {
+                        val row = yy * w
+                        for (xx in x0 until x1) maskArr[row + xx] = strength
+                    }
+                    spatialW = Tensor.fromFloatArray(maskArr, 1L, 1L, h.toLong(), w.toLong()).to(device, DType.FLOAT32)
+                }
+                val entryMask = entry.metadata["mask"] as? Tensor
+                if (entryMask != null && !entryMask.isClosed) {
+                    val m4 = when (entryMask.ndim) {
+                        2 -> entryMask.unsqueeze(0).unsqueeze(0)
+                        3 -> entryMask.unsqueeze(1)
+                        else -> entryMask
+                    }.float32().to(device)
+                    val mResized = if (m4.size(-2) != h.toLong() || m4.size(-1) != w.toLong()) {
+                        m4.interpolate2d(h.toLong(), w.toLong(), mode = "bilinear")
+                    } else m4
+                    spatialW = spatialW * mResized.clamp(0.0, 1.0)
+                }
+                val wShaped = if (pred.ndim == 5) spatialW.unsqueeze(2) else spatialW
+                accOut = if (accOut == null) pred * wShaped else accOut + pred * wShaped
+                accWeight = if (accWeight == null) wShaped else accWeight + wShaped
+            }
+            return accOut!! / (accWeight!! + 1e-6)
+        }
+
         fun predictDenoised(curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int): Tensor = tensorScope {
+            val progress = if (totalSteps <= 1) 0f else stepIndex.toFloat() / totalSteps.toFloat()
             val modelIn = sampling.calculateInput(sigma, curX)
             val posOut: Tensor
             val negOut: Tensor?
-            if (batchedCond != null) {
+            if (batchedCond != null && !hasSpatialOrTimedMeta(posExec) && (negExec == null || !hasSpatialOrTimedMeta(negExec))) {
                 val modelIn2 = Tensor.cat(listOf(modelIn, modelIn), dim = 0)
                 val out2 = model.forward(modelIn2, sigma, batchedCond, device, isNegative = false).float32()
                 val split = out2.chunk(2, dim = 0)
                 posOut = split[0]
                 negOut = split[1]
             } else {
-                posOut = model.forward(modelIn, sigma, posExec, device, isNegative = false).float32()
+                posOut = forwardCondWithRegions(modelIn, sigma, posExec, isNegative = false, progress = progress)
                 negOut = if (negExec != null) {
-                    model.forward(modelIn, sigma, negExec, device, isNegative = true).float32()
+                    forwardCondWithRegions(modelIn, sigma, negExec, isNegative = true, progress = progress)
                 } else null
             }
             val posDenoised = sampling.calculateDenoised(sigma, posOut, curX)
@@ -942,6 +1237,11 @@ object KSamplerEngine {
                 }
             }
 
+            // Apply inpainting noiseMask blending in denoised space so unmasked pixels remain faithfully preserved
+            if (noiseMaskDev != null && cleanLatentDev != null) {
+                result = result * noiseMaskDev + cleanLatentDev * (noiseMaskDev * -1.0 + 1.0)
+            }
+
             for (postPatch in postCfgPatches) {
                 result = postPatch(
                     PostCfgPatchContext(
@@ -979,7 +1279,7 @@ object KSamplerEngine {
                 val preview = when (KomfyRuntimeSettings.previewMode) {
                     LatentPreviewMode.NONE -> null
                     LatentPreviewMode.FAST_EVERY_STEP -> model.latentFormat.toPreviewImage(denoised)
-                    LatentPreviewMode.FAST_EVERY_2 -> if (step == total || (step - 1) % 2 == 0) {
+                    LatentPreviewMode.FAST_EVERY_2, LatentPreviewMode.TAESD -> if (step == total || (step - 1) % 2 == 0) {
                         model.latentFormat.toPreviewImage(denoised)
                     } else null
                 }

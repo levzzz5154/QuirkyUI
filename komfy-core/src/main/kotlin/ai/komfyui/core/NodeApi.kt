@@ -20,11 +20,15 @@ sealed class InputSpec {
         override val type: String,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val lazy: Boolean = false,
     ) : InputSpec() {
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             add(type)
-            if (tooltip != null) {
-                add(buildJsonObject { put("tooltip", tooltip) })
+            if (tooltip != null || lazy) {
+                add(buildJsonObject {
+                    if (tooltip != null) put("tooltip", tooltip)
+                    if (lazy) put("lazy", true)
+                })
             }
         }
     }
@@ -199,10 +203,123 @@ class NodeInputs(private val values: Map<String, Any?>) {
     }
 }
 
+/**
+ * ComfyUI Execution v2 sentinel returned from a node output to halt downstream execution
+ * cleanly without triggering an error (e.g. inactive branch of a Switch/Router node).
+ */
+data class ExecutionBlocker(
+    val message: String? = null,
+)
+
+/**
+ * Evaluates ComfyUI dynamic prompt syntax `{opt1|opt2|{nested1|nested2}}` and `{2$$opt1|opt2|opt3}`
+ * with escaped brace support (`\{`, `\}`, `\|`).
+ */
+object DynamicPromptEvaluator {
+    fun containsDynamicSyntax(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            if (text[i] == '\\') {
+                i += 2
+                continue
+            }
+            if (text[i] == '{') return true
+            i++
+        }
+        return false
+    }
+
+    fun evaluate(text: String, rng: kotlin.random.Random = kotlin.random.Random.Default): String {
+        if (!containsDynamicSyntax(text)) return text
+        val (out, _) = parseSegment(text, 0, stopAtBrace = false, rng = rng)
+        return out
+    }
+
+    private fun parseSegment(
+        text: String,
+        start: Int,
+        stopAtBrace: Boolean,
+        rng: kotlin.random.Random,
+    ): Pair<String, Int> {
+        val sb = StringBuilder()
+        var i = start
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c == '\\' && i + 1 < text.length -> {
+                    val next = text[i + 1]
+                    if (next == '{' || next == '}' || next == '|') {
+                        sb.append(next)
+                    } else {
+                        sb.append(c).append(next)
+                    }
+                    i += 2
+                }
+                c == '{' -> {
+                    val (chosen, nextIdx) = parseChoiceBlock(text, i + 1, rng)
+                    sb.append(chosen)
+                    i = nextIdx
+                }
+                stopAtBrace && (c == '}' || c == '|') -> {
+                    return sb.toString() to i
+                }
+                else -> {
+                    sb.append(c)
+                    i++
+                }
+            }
+        }
+        return sb.toString() to i
+    }
+
+    private fun parseChoiceBlock(
+        text: String,
+        start: Int,
+        rng: kotlin.random.Random,
+    ): Pair<String, Int> {
+        val options = mutableListOf<String>()
+        var i = start
+        while (i <= text.length) {
+            val (seg, endIdx) = parseSegment(text, i, stopAtBrace = true, rng = rng)
+            options.add(seg)
+            if (endIdx >= text.length) {
+                // Unclosed brace: return literal reconstruction
+                return ("{" + options.joinToString("|")) to endIdx
+            }
+            when (text[endIdx]) {
+                '|' -> i = endIdx + 1
+                '}' -> {
+                    val first = options.firstOrNull().orEmpty()
+                    val ddIdx = first.indexOf("$$")
+                    val chosen = if (ddIdx > 0) {
+                        val countSpec = first.substring(0, ddIdx).trim()
+                        val cleanedFirst = first.substring(ddIdx + 2)
+                        val pool = listOf(cleanedFirst) + options.drop(1)
+                        val rangeParts = countSpec.split('-')
+                        val minC = rangeParts.getOrNull(0)?.trim()?.toIntOrNull() ?: 1
+                        val maxC = rangeParts.getOrNull(1)?.trim()?.toIntOrNull() ?: minC
+                        val lo = minC.coerceIn(0, pool.size)
+                        val hi = maxC.coerceIn(lo, pool.size)
+                        val k = if (lo == hi) lo else rng.nextInt(lo, hi + 1)
+                        pool.shuffled(rng).take(k).joinToString(", ")
+                    } else {
+                        options[rng.nextInt(options.size)]
+                    }
+                    return chosen to (endIdx + 1)
+                }
+            }
+        }
+        return "" to i
+    }
+}
+
 data class NodeResult(
     val outputs: List<Any?> = emptyList(),
     val ui: JsonObject? = null,
-)
+    val expand: PromptGraph? = null,
+) {
+    constructor(outputs: List<Any?>, ui: JsonObject?) : this(outputs, ui, null)
+}
 
 /**
  * Definition of an executable ComfyUI-compatible node (used by both built-in nodes and `.komfy.kts` custom nodes).
@@ -213,9 +330,13 @@ data class NodeDefinition(
     val category: String = "custom",
     val description: String = "",
     val isOutputNode: Boolean = false,
+    val inputIsList: Boolean = false,
     val inputs: List<InputSpec> = emptyList(),
     val outputs: List<OutputSpec> = emptyList(),
     val source: String = "builtin",
+    val isChanged: ((inputs: NodeInputs) -> Any?)? = null,
+    val checkLazyStatus: ((inputs: NodeInputs, needed: List<String>) -> List<String>)? = null,
+    val validateInputs: ((inputs: NodeInputs) -> String?)? = null,
     val execute: suspend (ctx: NodeExecutionContext, inputs: NodeInputs) -> NodeResult,
 ) {
     fun toObjectInfoJson(): JsonObject = buildJsonObject {
@@ -245,6 +366,7 @@ data class NodeDefinition(
         put("description", description)
         put("category", category)
         put("output_node", isOutputNode)
+        if (inputIsList) put("input_is_list", true)
     }
 
     /** Returns widget inputs (non-link primitive/combo inputs) in declaration order. */
@@ -262,14 +384,22 @@ class NodeBuilder(private val classType: String) {
     var category: String = "custom"
     var description: String = ""
     var isOutputNode: Boolean = false
+    var inputIsList: Boolean = false
     var source: String = "builtin"
 
     private val inputs = mutableListOf<InputSpec>()
     private val outputs = mutableListOf<OutputSpec>()
+    private var isChangedFn: ((NodeInputs) -> Any?)? = null
+    private var checkLazyStatusFn: ((NodeInputs, List<String>) -> List<String>)? = null
+    private var validateInputsFn: ((NodeInputs) -> String?)? = null
     private var executor: (suspend (NodeExecutionContext, NodeInputs) -> NodeResult)? = null
 
     fun input(name: String, type: String, required: Boolean = true, tooltip: String? = null) {
-        inputs.add(InputSpec.Link(name, type, required, tooltip))
+        inputs.add(InputSpec.Link(name, type, required, tooltip, lazy = false))
+    }
+
+    fun input(name: String, type: String, required: Boolean = true, tooltip: String? = null, lazy: Boolean) {
+        inputs.add(InputSpec.Link(name, type, required, tooltip, lazy = lazy))
     }
 
     fun intInput(
@@ -342,6 +472,18 @@ class NodeBuilder(private val classType: String) {
         outputs.add(OutputSpec(name, type, isList))
     }
 
+    fun isChanged(block: (NodeInputs) -> Any?) {
+        isChangedFn = block
+    }
+
+    fun checkLazyStatus(block: (NodeInputs, List<String>) -> List<String>) {
+        checkLazyStatusFn = block
+    }
+
+    fun validateInputs(block: (NodeInputs) -> String?) {
+        validateInputsFn = block
+    }
+
     fun execute(block: suspend NodeExecutionContext.(NodeInputs) -> NodeResult) {
         executor = { ctx, inp -> ctx.block(inp) }
     }
@@ -352,9 +494,13 @@ class NodeBuilder(private val classType: String) {
         category = category,
         description = description,
         isOutputNode = isOutputNode,
+        inputIsList = inputIsList,
         inputs = inputs.toList(),
         outputs = outputs.toList(),
         source = source,
+        isChanged = isChangedFn,
+        checkLazyStatus = checkLazyStatusFn,
+        validateInputs = validateInputsFn,
         execute = executor ?: error("Node '$classType' must define an execute { ... } block"),
     )
 }

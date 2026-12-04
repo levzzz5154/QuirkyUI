@@ -20,12 +20,55 @@ object MossLoader {
     private val logger = LoggerFactory.getLogger(MossLoader::class.java)
 
     fun loadDiffusionModelAuto(file: File, weightDtype: String = "default"): DiffusionModel {
-        val (_, entries) = SafetensorsFile.inspectKeys(file)
-        ModelLoaderRegistry.tryLoadDiffusion(file, entries, weightDtype)?.let { return it }
-        return when {
-            Krea2Loader.isKrea2Diffusion(entries) -> Krea2Loader.loadKrea2Model(file)
-            "shared_block_modulation.weight" in entries && "layers.0.proj.ffn_up_gate.weight" in entries -> loadMossImage(file)
-            else -> AnimaLoader.loadDiffusionModel(file, weightDtype)
+        val loaded = if (GgufFile.isGgufFile(file)) {
+            loadDiffusionModelFromGguf(file)
+        } else {
+            val (_, entries) = SafetensorsFile.inspectKeys(file)
+            ModelLoaderRegistry.tryLoadDiffusion(file, entries, weightDtype) ?: when {
+                Krea2Loader.isKrea2Diffusion(entries) -> Krea2Loader.loadKrea2Model(file)
+                "shared_block_modulation.weight" in entries && "layers.0.proj.ffn_up_gate.weight" in entries -> loadMossImage(file)
+                else -> AnimaLoader.loadDiffusionModel(file, weightDtype)
+            }
+        }
+        val fp8Target = when (weightDtype.trim().lowercase()) {
+            "fp8_e4m3fn", "fp8_e4m3fn_fast" -> DType.FLOAT8_E4M3FN
+            "fp8_e5m2" -> DType.FLOAT8_E5M2
+            else -> null
+        }
+        if (fp8Target != null) {
+            loaded.weightStore?.let { WeightStore.quantizeLinearsToFp8InPlace(it, fp8Target) }
+        }
+        return loaded
+    }
+
+    private fun loadDiffusionModelFromGguf(file: File): DiffusionModel {
+        logger.info("Loading GGUF diffusion model: {}", file.name)
+        GgufFile(file).use { gguf ->
+            val keys = gguf.keys
+            val ws = WeightStore.loadFromGguf(gguf, file.name, floatTargetDtype = DType.BFLOAT16)
+            return when {
+                "shared_block_modulation.weight" in keys && "layers.0.proj.ffn_up_gate.weight" in keys -> {
+                    val layerIndices = keys.filter { it.startsWith("layers.") }
+                        .mapNotNull { it.removePrefix("layers.").substringBefore('.').toIntOrNull() }
+                    val numLayers = (layerIndices.maxOrNull() ?: 41) + 1
+                    val dim = ws.opt("video_embedder.weight")?.size(0)?.toInt() ?: 3072
+                    val latentCh = ws.opt("video_embedder.weight")?.size(1)?.toInt() ?: 128
+                    val ffnDim = ws.opt("layers.0.proj.ffn_down.weight")?.size(1)?.toInt() ?: 8192
+                    MossImageModel(
+                        weights = ws, dim = dim, ffnDim = ffnDim, numHeads = dim / 128,
+                        numLayers = numLayers, latentChannels = latentCh,
+                        fusedQkv = "layers.0.proj.qkv.weight" in keys,
+                        modelSampling = ModelSamplingDiscreteFlow(shift = 5.0f, multiplier = 1.0f),
+                        computeDtype = DType.BFLOAT16, name = "${file.name} (MOSS-Image GGUF)",
+                    )
+                }
+                else -> AnimaModel(
+                    weights = ws,
+                    modelSampling = ModelSamplingDiscreteFlow(shift = 3.0f, multiplier = 1.0f),
+                    computeDtype = DType.BFLOAT16,
+                    name = "${file.name} (GGUF)",
+                )
+            }
         }
     }
 
@@ -71,6 +114,35 @@ object MossLoader {
     }
 
     fun loadTextEncoderAuto(file: File, clipType: String = "auto"): TextEncoderModel {
+        if (GgufFile.isGgufFile(file)) {
+            logger.info("Loading GGUF text encoder: {}", file.name)
+            GgufFile(file).use { gguf ->
+                val isQwen35 = clipType.equals("moss_image", ignoreCase = true) ||
+                    gguf.keys.any { it.contains("linear_attn.A_log") }
+                val ws = WeightStore.loadFromGguf(
+                    gguf = gguf,
+                    name = file.name,
+                    keyFilter = { k -> !k.startsWith("model.visual.") && !k.startsWith("mtp.") && !k.startsWith("lm_head.") },
+                    keyRename = { k ->
+                        when {
+                            k.startsWith("model.language_model.") -> "model." + k.removePrefix("model.language_model.")
+                            k.startsWith("model.") -> k
+                            else -> "model.$k"
+                        }
+                    },
+                    floatTargetDtype = DType.BFLOAT16,
+                )
+                return if (isQwen35) {
+                    val layerIndices = ws.keys.filter { it.startsWith("model.layers.") }
+                        .mapNotNull { it.removePrefix("model.layers.").substringBefore('.').toIntOrNull() }
+                    val numLayers = (layerIndices.maxOrNull() ?: 31) + 1
+                    val hiddenSize = ws.opt("model.norm.weight")?.size(0)?.toInt() ?: 4096
+                    Qwen35MossTextEncoder(ws, numLayers = numLayers, hiddenSize = hiddenSize, computeDtype = DType.BFLOAT16, name = "${file.name} (Qwen3.5 GGUF)")
+                } else {
+                    ai.komfyui.models.anima.Qwen3AnimaTextEncoder(ws, computeDtype = DType.BFLOAT16, name = "${file.name} (Qwen3 GGUF)")
+                }
+            }
+        }
         val (_, entries) = SafetensorsFile.inspectKeys(file)
         ModelLoaderRegistry.tryLoadTextEncoder(file, entries, clipType)?.let { return it }
         val isQwen35 = clipType.equals("moss_image", ignoreCase = true) ||
@@ -190,55 +262,49 @@ object MossLoader {
             }?.removeSuffix(".weight")
         }
 
-        SafetensorsFile(loraFile).use { st ->
-            val pairs = mutableListOf<Triple<String, String, String>>() // (layerBase, downKey, upKey)
-            for (k in st.keys) {
-                when {
-                    k.endsWith(".lora_A.weight") -> {
-                        val base = k.removeSuffix(".lora_A.weight")
-                        val up = "$base.lora_B.weight"
-                        if (up in st.keys) pairs.add(Triple(base, k, up))
-                    }
-                    k.endsWith(".lora_down.weight") -> {
-                        val base = k.removeSuffix(".lora_down.weight")
-                        val up = "$base.lora_up.weight"
-                        if (up in st.keys) pairs.add(Triple(base, k, up))
-                    }
-                }
+        val resolvedTargets = LinkedHashMap<String, Pair<Boolean, String>>() // base -> (isModel, targetPrefix)
+        val parsedPatches = LycorisCodec.parseSafetensors(loraFile) { base ->
+            val targetModel = if (modelStore != null && strengthModel != 0f) lookupPrefix(modelStore, base) else null
+            val targetClip = if (targetModel == null && clipStore != null && strengthClip != 0f) lookupPrefix(clipStore, base) else null
+            when {
+                targetModel != null -> { resolvedTargets[base] = true to targetModel; strengthModel }
+                targetClip != null -> { resolvedTargets[base] = false to targetClip; strengthClip }
+                else -> null
             }
-
-            var appliedModel = 0
-            var appliedClip = 0
-            for ((base, downKey, upKey) in pairs) {
-                val targetModel = if (modelStore != null && strengthModel != 0f) lookupPrefix(modelStore, base) else null
-                val targetClip = if (targetModel == null && clipStore != null && strengthClip != 0f) lookupPrefix(clipStore, base) else null
-                if (targetModel == null && targetClip == null) continue
-
-                val alphaKey = "$base.alpha"
-                val down = st.loadTensor(downKey, device = Device.CPU, dtype = DType.BFLOAT16, autoTrack = false)
-                val up = st.loadTensor(upKey, device = Device.CPU, dtype = DType.BFLOAT16, autoTrack = false)
-                if (down.ndim != 2 || up.ndim != 2) {
-                    down.close(); up.close()
-                    continue
-                }
-                val rank = down.size(0).toDouble()
-                val alpha = if (alphaKey in st.keys) {
-                    st.loadTensor(alphaKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false).use { it.itemDouble() }
-                } else rank
-                val strength = if (targetModel != null) strengthModel else strengthClip
-                val scale = ((alpha / rank) * strength).toFloat()
-                val adapter = LoraAdapter(down = down, up = up, scale = scale)
-
-                if (targetModel != null) {
-                    modelAdapters.getOrPut(targetModel) { mutableListOf() }.add(adapter)
-                    appliedModel++
-                } else if (targetClip != null) {
-                    clipAdapters.getOrPut(targetClip) { mutableListOf() }.add(adapter)
-                    appliedClip++
-                }
-            }
-            logger.info("Applied runtime LoRA '{}': {} model layers, {} clip layers", loraFile.name, appliedModel, appliedClip)
         }
+
+        var appliedModel = 0
+        var appliedClip = 0
+        for (patch in parsedPatches) {
+            val (isModel, targetPrefix) = resolvedTargets[patch.baseKey] ?: continue
+            val adapter: LoraAdapter? = when (patch) {
+                is LycorisCodec.ParsedLayerPatch.LowRank -> {
+                    if (patch.down.ndim == 2 && patch.up.ndim == 2) {
+                        LoraAdapter(down = patch.down, up = patch.up, scale = patch.scale, doraScale = patch.doraScale)
+                    } else {
+                        patch.down.close(); patch.up.close(); patch.doraScale?.close()
+                        null
+                    }
+                }
+                is LycorisCodec.ParsedLayerPatch.DenseDelta -> {
+                    if (!patch.isBias && patch.delta.ndim == 2) {
+                        LoraAdapter(deltaWeight = patch.delta, scale = patch.scale, doraScale = patch.doraScale)
+                    } else {
+                        patch.delta.close(); patch.doraScale?.close()
+                        null
+                    }
+                }
+            }
+            if (adapter == null) continue
+            if (isModel) {
+                modelAdapters.getOrPut(targetPrefix) { mutableListOf() }.add(adapter)
+                appliedModel++
+            } else {
+                clipAdapters.getOrPut(targetPrefix) { mutableListOf() }.add(adapter)
+                appliedClip++
+            }
+        }
+        logger.info("Applied runtime LoRA/LyCORIS '{}': {} model layers, {} clip layers", loraFile.name, appliedModel, appliedClip)
 
         val outModel: DiffusionModel? = if (modelAdapters.isNotEmpty() && model != null) {
             val suffix = "+${loraFile.nameWithoutExtension}"

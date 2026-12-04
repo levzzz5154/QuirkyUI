@@ -2312,4 +2312,102 @@ JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fftLowPass2d(
     KOMFY_CATCH(0)
 }
 
+JNIEXPORT jlong JNICALL Java_ai_komfyui_torch_NativeTorch_fp8Linear(
+    JNIEnv* env, jclass,
+    jlong inputH,
+    jlong qWeightH,
+    jlong weightScaleH,
+    jlong inputScaleH,
+    jlong biasH,
+    jint outDtypeCode,
+    jint inputAct
+) {
+    KOMFY_TRY
+    at::Tensor x = unboxTensor(inputH);
+    const at::Tensor& qW = unboxTensor(qWeightH);
+    const auto outDtype = (outDtypeCode >= 0) ? toScalarType(outDtypeCode) : x.scalar_type();
+
+    // Optional fused pre-activation matching WeightStore.linear(..., inputAct)
+    if (inputAct == 1) {
+        x = at::gelu(x, "none");
+    } else if (inputAct == 2) {
+        x = at::silu(x);
+    } else if (inputAct == 3) {
+        auto chunks = x.chunk(2, -1);
+        x = at::silu(chunks[0]) * chunks[1];
+    }
+
+    auto origSizes = x.sizes().vec();
+    const int64_t inFeatures = origSizes.back();
+    const int64_t outFeatures = qW.size(0);
+    int64_t m = 1;
+    for (size_t i = 0; i + 1 < origSizes.size(); ++i) m *= origSizes[i];
+    at::Tensor x2d = x.reshape({m, inFeatures}).contiguous();
+
+    at::Tensor qWDev = (qW.device() == x2d.device()) ? qW : qW.to(x2d.device());
+    std::optional<at::Tensor> bOpt;
+    if (biasH != 0) {
+        const auto& b = unboxTensor(biasH);
+        bOpt = (b.device() == x2d.device() && b.scalar_type() == outDtype)
+            ? b : b.to(at::TensorOptions().device(x2d.device()).dtype(outDtype));
+    }
+
+    // Hardware FP8 TensorCore GEMM via cuBLASLt at::_scaled_mm on CUDA SM89+
+    // Requires: Float8_e4m3fn, 2D row-major A [M, K], col-major B [K, N] (= qW.t()), K & N multiples of 16, scalar scales
+    bool usedScaledMm = false;
+    at::Tensor y2d;
+    if (x2d.is_cuda() &&
+        qWDev.scalar_type() == at::kFloat8_e4m3fn &&
+        (outDtype == at::kBFloat16 || outDtype == at::kHalf) &&
+        m > 0 && (inFeatures % 16 == 0) && (outFeatures % 16 == 0) &&
+        (weightScaleH == 0 || unboxTensor(weightScaleH).numel() == 1) &&
+        (inputScaleH == 0 || unboxTensor(inputScaleH).numel() == 1)) {
+        try {
+            at::Tensor scaleB = (weightScaleH != 0)
+                ? unboxTensor(weightScaleH).to(at::TensorOptions().device(x2d.device()).dtype(at::kFloat)).reshape({1})
+                : at::ones({1}, at::TensorOptions().device(x2d.device()).dtype(at::kFloat));
+            at::Tensor scaleA;
+            if (inputScaleH != 0) {
+                scaleA = unboxTensor(inputScaleH).to(at::TensorOptions().device(x2d.device()).dtype(at::kFloat)).reshape({1});
+            } else {
+                at::Tensor amax = x2d.abs().amax().to(at::kFloat);
+                scaleA = (amax / 448.0f).clamp_min(1e-12f).reshape({1});
+            }
+            at::Tensor xFp8 = (x2d.to(at::kFloat) / scaleA).clamp(-448.0, 448.0).to(at::kFloat8_e4m3fn).contiguous();
+            at::Tensor qWContig = qWDev.is_contiguous() ? qWDev : qWDev.contiguous();
+            y2d = at::_scaled_mm(
+                xFp8,
+                qWContig.t(),
+                scaleA,
+                scaleB,
+                bOpt,
+                std::nullopt,
+                outDtype,
+                /*use_fast_accum=*/true
+            );
+            usedScaledMm = true;
+        } catch (...) {
+            usedScaledMm = false;
+        }
+    }
+
+    if (!usedScaledMm) {
+        // Universal fallback (older GPUs, CPU, E5M2, per-channel scales, or non-16-aligned dims)
+        at::Tensor wDense = qWDev.to(outDtype);
+        if (weightScaleH != 0) {
+            at::Tensor ws = unboxTensor(weightScaleH).to(at::TensorOptions().device(x2d.device()).dtype(outDtype));
+            if (ws.numel() == outFeatures && ws.dim() == 1) {
+                ws = ws.unsqueeze(1);
+            }
+            wDense = wDense * ws;
+        }
+        at::Tensor xCast = (x2d.scalar_type() == outDtype) ? x2d : x2d.to(outDtype);
+        y2d = at::linear(xCast, wDense, bOpt);
+    }
+
+    origSizes.back() = outFeatures;
+    return boxTensor(y2d.reshape(origSizes));
+    KOMFY_CATCH(0)
+}
+
 } // extern "C"
