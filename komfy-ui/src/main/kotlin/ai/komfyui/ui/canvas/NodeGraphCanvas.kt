@@ -1,8 +1,7 @@
 package ai.komfyui.ui.canvas
 
-import ai.komfyui.ui.components.BBOX_NODE_TYPES
-import ai.komfyui.ui.components.BoundingBoxEditorWidget
 import ai.komfyui.ui.components.LiteGraphOptionMenu
+import ai.komfyui.ui.ext.NodeRenderContext
 import ai.komfyui.ui.state.*
 import ai.komfyui.ui.theme.LiteGraphTheme
 import androidx.compose.foundation.*
@@ -1048,9 +1047,12 @@ private fun LiteGraphNodeView(
                 }
 
                 // ---- Inline LiteGraph Widgets ----
-                val isBboxNode = node.type in BBOX_NODE_TYPES
+                @Suppress("UNUSED_VARIABLE")
+                val extRev = state.frontendExtensions.revision
+                val customRenderer = state.frontendExtensions.rendererFor(node.type)
+                val hiddenWidgets = customRenderer?.hiddenWidgetNames(node).orEmpty()
                 val visibleWidgets = node.widgets.filter { w ->
-                    !w.isConvertedToInput && !(isBboxNode && w.name == "box_data")
+                    !w.isConvertedToInput && w.name !in hiddenWidgets
                 }
                 if (z >= 0.30f && visibleWidgets.isNotEmpty()) {
                     Column(
@@ -1072,18 +1074,23 @@ private fun LiteGraphNodeView(
                     }
                 }
 
-                // ---- Embedded Silveroxides Interactive Bounding Box Editor ----
-                if (isBboxNode && z >= 0.30f) {
-                    BoundingBoxEditorWidget(
-                        node = node,
-                        state = state,
-                        density = density,
+                // ---- Custom Frontend Extension Node Body (Built-in & Plugin KomfyUiExtensions) ----
+                if (customRenderer != null && z >= 0.30f) {
+                    customRenderer.RenderBody(
+                        ctx = NodeRenderContext(
+                            node = node,
+                            state = state,
+                            zoom = z,
+                            density = density,
+                            extraMultilineHeight = extraPerMultiline,
+                        ),
                         modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                     )
                 }
 
                 // ---- Live Latent Preview OR Generated Output Image Thumbnail ----
-                val displayBmp = if (isBboxNode) null else (node.livePreview ?: node.previewImages.lastOrNull())
+                val suppressDefaultPreview = customRenderer?.suppressesDefaultPreview(node) == true
+                val displayBmp = if (suppressDefaultPreview) null else (node.livePreview ?: node.previewImages.lastOrNull())
                 if (displayBmp != null) {
                     val hasMask = state.hasMaskApplied(node)
                     Box(
@@ -1183,7 +1190,9 @@ private fun LiteGraphNodeView(
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
-                                val minW = if (node.type == "Reroute") 70f else 180f
+                                val minW = state.frontendExtensions.rendererFor(node.type)?.minWidth(node)
+                                    ?: state.frontendExtensions.virtualNode(node.type)?.minWidth
+                                    ?: 180f
                                 val minH = state.computeNodeMinHeight(node)
                                 // Inside graphicsLayer(scaleX = z, scaleY = z), dragAmount is already in world coords
                                 node.width = (node.width + dragAmount.x).coerceAtLeast(minW)

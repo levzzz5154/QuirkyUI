@@ -28,6 +28,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import kotlinx.serialization.json.jsonPrimitive
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -650,6 +652,159 @@ class Nodes10UiRenderTest {
             // Cleanup temp uploaded files
             listOf(plainPng, secondPng, wfPng).forEach { it.delete() }
             listOf(plainPng.name, secondPng.name).forEach { File(ai.komfyui.core.FolderPaths.inputDir, it).delete() }
+        } finally {
+            scope.cancel()
+            client.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun `frontend node extension API loads plugin JAR UI extensions and renders custom nodes`() {
+        val port = 18294
+        val server = KomfyServer(host = "127.0.0.1", port = port)
+        server.start(wait = false)
+        val client = KomfyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val state = GraphEditorState(client, scope)
+            runBlocking { state.refreshFromServer(loadTemplateIfEmpty = false) }
+
+            // 1. Verify built-in + external JAR KomfyUiExtension (`rgthree.jar`) loaded cleanly!
+            val loadedIds = state.frontendExtensions.loadedExtensions().map { it.id }.toSet()
+            assertTrue("komfy.core.frontend_nodes" in loadedIds, "CoreFrontendNodesExtension should be loaded ($loadedIds)")
+            assertTrue("komfy.builtin.bbox_editor" in loadedIds, "BoundingBoxUiExtension should be loaded ($loadedIds)")
+            assertTrue("rgthree-comfy.ui" in loadedIds, "RgthreeUiExtension should be dynamically loaded from custom_nodes/rgthree.jar ($loadedIds)")
+
+            // 2. Verify virtual nodes from both core & rgthree plugin JAR exist in registry
+            assertNotNull(state.frontendExtensions.virtualNode("Reroute"))
+            assertNotNull(state.frontendExtensions.virtualNode("Note"))
+            assertNotNull(state.frontendExtensions.virtualNode("MarkdownNote"))
+            assertNotNull(state.frontendExtensions.virtualNode("Fast Groups Bypasser (rgthree)"))
+            assertNotNull(state.frontendExtensions.virtualNode("Fast Groups Muter (rgthree)"))
+
+            // 3. Build a canvas showcasing all frontend node extensions together
+            val unet = state.addNode("UNETLoader", 60f, 90f)
+            val reroute = state.addNode("Reroute", 440f, 115f)
+            val ks = state.addNode("KSampler", 580f, 90f)
+            assertEquals("*", reroute.inputs[0].type, "Unconnected Reroute should start wildcard '*'")
+            assertTrue(state.connect(unet.id, 0, reroute.id, 0))
+            assertEquals("MODEL", reroute.inputs[0].type, "Reroute onLinksChanged should propagate MODEL type to input")
+            assertEquals("MODEL", reroute.outputs[0].type, "Reroute onLinksChanged should propagate MODEL type to output")
+            assertTrue(state.connect(reroute.id, 0, ks.id, 0))
+
+            // Add groups for Fast Groups Bypasser to control
+            state.groups.add(
+                ai.komfyui.core.LiteGraphGroup(
+                    id = 1,
+                    title = "Model Loader",
+                    bounding = listOf(40f, 40f, 380f, 200f),
+                    color = "#3B82F6",
+                )
+            )
+            state.groups.add(
+                ai.komfyui.core.LiteGraphGroup(
+                    id = 2,
+                    title = "Sampling Stage",
+                    bounding = listOf(550f, 40f, 340f, 340f),
+                    color = "#10B981",
+                )
+            )
+
+            val bypasser = state.addNode("Fast Groups Bypasser (rgthree)", 60f, 300f)
+            val mdNote = state.addNode(
+                "MarkdownNote",
+                360f,
+                300f,
+                mapOf("text" to "# Frontend Node API\n- Virtual nodes (Reroute, Note, Fast Groups)\n- Plugin JAR Compose UIs (rgthree.jar)"),
+            )
+
+            // Test Fast Groups Bypasser context menu action -> bypasses all grouped nodes!
+            val bypasserRenderer = state.frontendExtensions.rendererFor(bypasser.type)
+            assertNotNull(bypasserRenderer)
+            val actions = bypasserRenderer!!.contextMenuActions(bypasser, state)
+            assertTrue(actions.any { it.label == "Bypass All" })
+            actions.first { it.label == "Bypass All" }.onClick()
+            assertEquals(4, unet.mode, "Bypass All should set Model Loader group nodes to mode=4")
+            assertEquals(4, ks.mode, "Bypass All should set Sampling Stage group nodes to mode=4")
+            actions.first { it.label == "Enable All Groups" }.onClick()
+            assertEquals(0, unet.mode, "Enable All Groups should restore mode=0")
+
+            // Test Display Any (rgthree) custom onExecuted UI payload
+            val displayAny = state.addNode("Display Any (rgthree)", 940f, 90f)
+            val displayRenderer = state.frontendExtensions.rendererFor(displayAny.type)!!
+            displayRenderer.onExecuted(
+                displayAny,
+                kotlinx.serialization.json.buildJsonObject {
+                    put("text", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("Seed: 424242\nThroughput: 3.49 it/s\nVRAM: 5.5 GB"))
+                    })
+                },
+                state,
+            )
+            assertTrue((displayAny.extState["rgthree.displayText"] as? String)?.contains("3.49 it/s") == true)
+
+            // Test Image Comparer (rgthree) custom A/B split-slider widget with two synthetic bitmaps
+            val comparer = state.addNode("Image Comparer (rgthree)", 940f, 260f)
+            fun makeSolidBitmap(r: Int, g: Int, b: Int): androidx.compose.ui.graphics.ImageBitmap {
+                val bi = java.awt.image.BufferedImage(128, 128, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                for (yy in 0 until 128) for (xx in 0 until 128) {
+                    val dr = (r + (xx * 60 / 128)).coerceIn(0, 255)
+                    val dg = (g + (yy * 60 / 128)).coerceIn(0, 255)
+                    bi.setRGB(xx, yy, (dr shl 16) or (dg shl 8) or b)
+                }
+                val baos = java.io.ByteArrayOutputStream()
+                javax.imageio.ImageIO.write(bi, "png", baos)
+                return org.jetbrains.skia.Image.makeFromEncoded(baos.toByteArray()).toComposeImageBitmap()
+            }
+            comparer.extState["rgthree.compareA"] = makeSolidBitmap(30, 110, 200)
+            comparer.extState["rgthree.compareB"] = makeSolidBitmap(210, 95, 45)
+            comparer.height = kotlin.math.max(comparer.height, state.computeNodeMinHeight(comparer))
+
+            // 4. Verify prompt compilation omits virtual OMIT nodes and passes through Reroute!
+            val compiled = state.buildPromptGraph()
+            assertFalse(bypasser.id.toString() in compiled, "Fast Groups Bypasser must be omitted from compiled PromptGraph")
+            assertFalse(mdNote.id.toString() in compiled, "MarkdownNote must be omitted from compiled PromptGraph")
+            assertFalse(reroute.id.toString() in compiled, "Reroute must be omitted from compiled PromptGraph")
+            val ksPromptNode = compiled[ks.id.toString()]
+            assertNotNull(ksPromptNode, "KSampler must be in compiled PromptGraph")
+            val ksModelInput = ksPromptNode!!.inputs["model"] as? kotlinx.serialization.json.JsonArray
+            assertNotNull(ksModelInput, "KSampler.model must resolve directly through Reroute to UNETLoader")
+            assertEquals(unet.id.toString(), ksModelInput!![0].jsonPrimitive.content)
+
+            // 5. Verify properties round-trip through LiteGraph JSON export/import
+            bypasser.properties["custom_flag"] = kotlinx.serialization.json.JsonPrimitive("hello")
+            val exportedWf = state.exportLiteGraphWorkflow()
+            val exportedBypasser = exportedWf.nodes.first { it.id == bypasser.id }
+            assertEquals("hello", exportedBypasser.properties["custom_flag"]?.jsonPrimitive?.content)
+
+            // 6. Render visual screenshot via Skia to verify all custom frontend extensions visually!
+            val w = 1440
+            val h = 760
+            state.fitView(w.toFloat(), h.toFloat())
+            val scene = ImageComposeScene(width = w, height = h, density = Density(1f)) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = LiteGraphTheme.AccentBlue,
+                        background = LiteGraphTheme.CanvasBg,
+                        surface = LiteGraphTheme.PanelBg,
+                    )
+                ) {
+                    Box(Modifier.fillMaxSize().background(LiteGraphTheme.CanvasBg)) {
+                        NodeGraphCanvas(state = state, modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+            try {
+                val img = scene.render(0L)
+                val outFile = File("build/ui_frontend_extensions.png")
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(img.encodeToData(EncodedImageFormat.PNG)!!.bytes)
+                assertTrue(outFile.length() > 15_000L, "Rendered frontend extensions PNG should not be empty")
+            } finally {
+                scene.close()
+            }
+            state.extensionManager.close()
         } finally {
             scope.cancel()
             client.close()

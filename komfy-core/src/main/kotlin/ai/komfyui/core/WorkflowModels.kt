@@ -222,8 +222,13 @@ object WorkflowJson {
         }
     }
 
+    val DEFAULT_VIRTUAL_OMIT_TYPES: Set<String> = setOf("Note", "MarkdownNote")
+    val DEFAULT_VIRTUAL_PASSTHROUGH_TYPES: Set<String> = setOf("Reroute")
+
     fun toPromptGraph(
         workflow: LiteGraphWorkflow,
+        virtualOmitTypes: Set<String> = DEFAULT_VIRTUAL_OMIT_TYPES,
+        virtualPassthroughTypes: Set<String> = DEFAULT_VIRTUAL_PASSTHROUGH_TYPES,
         widgetSpecsFor: (classType: String) -> List<WidgetSpecInfo>?,
     ): PromptGraph {
         val subgraphsById = workflow.definitions?.subgraphs?.associateBy { it.id } ?: emptyMap()
@@ -280,8 +285,8 @@ object WorkflowJson {
                 val originNode = nodeById[link.originId] ?: return null
                 if (originNode.mode == 2) return null // Muted
 
-                // Reroute or Bypass (mode == 4): pass through first matching input link
-                if (originNode.type == "Reroute" || originNode.mode == 4) {
+                // Virtual passthrough (e.g. Reroute) or Bypass (mode == 4): pass through first matching input link
+                if (originNode.type in virtualPassthroughTypes || originNode.mode == 4) {
                     val outType = originNode.outputs.getOrNull(link.originSlot)?.typeString()
                     val matchingIn = originNode.inputs.firstOrNull { inp ->
                         inp.link != null && (outType == null || outType == "*" || inp.typeString() == outType)
@@ -301,7 +306,7 @@ object WorkflowJson {
 
             for (node in nodes) {
                 if (node.mode == 2 || node.mode == 4) continue
-                if (node.type == "Note" || node.type == "Reroute" || node.type == "MarkdownNote") continue
+                if (node.type in virtualOmitTypes || node.type in virtualPassthroughTypes) continue
                 if (node.type == "SubgraphInput" || node.type == "SubgraphOutput") continue
 
                 val sgDef = subgraphsById[node.type]

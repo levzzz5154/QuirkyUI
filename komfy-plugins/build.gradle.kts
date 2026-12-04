@@ -1,6 +1,8 @@
 plugins {
     kotlin("jvm")
     kotlin("plugin.serialization")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.compose")
 }
 
 dependencies {
@@ -8,12 +10,18 @@ dependencies {
     implementation(project(":komfy-core"))
     implementation(project(":komfy-models"))
     implementation(project(":komfy-nodes"))
+    compileOnly(project(":komfy-ui"))
+    compileOnly(compose.desktop.currentOs)
+    compileOnly(compose.foundation)
+    compileOnly(compose.material3)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     implementation("org.slf4j:slf4j-api:2.0.17")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
+    testImplementation(project(":komfy-ui"))
+    testImplementation(compose.desktop.currentOs)
     testRuntimeOnly("ch.qos.logback:logback-classic:1.5.18")
 }
 
@@ -40,11 +48,17 @@ val pluginPacks: Map<String, Pair<String, String>> = linkedMapOf(
     "anima-lllite" to ("ai/komfyui/plugins/animalllite/**" to "ai.komfyui.plugins.animalllite.AnimaLLLitePlugin"),
 )
 
+// Optional frontend KomfyUiExtension SPI implementations packaged into the same plugin JAR
+val pluginUiExtensions: Map<String, String> = mapOf(
+    "rgthree" to "ai.komfyui.plugins.rgthree.RgthreeUiExtension",
+)
+
 val customNodesOutDir = rootProject.layout.projectDirectory.dir("custom_nodes")
 val packTasks = mutableListOf<TaskProvider<Jar>>()
 
 for ((packId, spec) in pluginPacks) {
     val (pkgPattern, pluginClass) = spec
+    val uiExtClass = pluginUiExtensions[packId]
     val genServicesDir = layout.buildDirectory.dir("generated-services/$packId")
     val genTask = tasks.register("generateServices_$packId") {
         outputs.dir(genServicesDir)
@@ -52,6 +66,10 @@ for ((packId, spec) in pluginPacks) {
             val f = genServicesDir.get().asFile.resolve("META-INF/services/ai.komfyui.nodes.scripting.KomfyPlugin")
             f.parentFile.mkdirs()
             f.writeText("$pluginClass\n")
+            if (uiExtClass != null) {
+                val uf = genServicesDir.get().asFile.resolve("META-INF/services/ai.komfyui.ui.ext.KomfyUiExtension")
+                uf.writeText("$uiExtClass\n")
+            }
         }
     }
     val jarTask = tasks.register<Jar>("pluginJar_$packId") {

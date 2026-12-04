@@ -2,8 +2,8 @@ package ai.komfyui.ui.overlays
 
 import ai.komfyui.ui.client.RemoteInputDef
 import ai.komfyui.ui.client.RemoteNodeSchema
-import ai.komfyui.ui.components.BBOX_NODE_TYPES
 import ai.komfyui.ui.state.GraphEditorState
+import ai.komfyui.ui.state.UiNode
 import ai.komfyui.ui.theme.LiteGraphTheme
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -171,28 +171,30 @@ fun NodeSearchPopupCard(
     val pendingLink = state.pendingLinkConnection
     var filterByPendingLink by remember(pendingLink) { mutableStateOf(pendingLink != null) }
 
-    val allEntries = remember(state.schemas, state.subgraphs.size) {
+    val extRev = state.frontendExtensions.revision
+    val allEntries = remember(state.schemas, state.subgraphs.size, extRev) {
         val sgEntries = state.subgraphs.values.map { sg ->
             AddNodeEntry(sg.id, sg.name, "subgraphs", schema = null, isSubgraph = true)
         }
         val base = state.schemas.values
-            .filterNot { it.classType == "CreateBoundingBoxesNodes1" }
+            .filterNot { state.frontendExtensions.isHiddenFromSearch(it.classType) }
             .sortedBy { it.displayName.lowercase() }
             .map { schema ->
                 AddNodeEntry(schema.classType, schema.displayName, schema.category.ifBlank { "misc" }, schema = schema)
             }
-        val builtins = listOf(
-            AddNodeEntry("Reroute", "Reroute", "utils", schema = null),
-            AddNodeEntry("Note", "Note", "utils", schema = null),
-        )
-        sgEntries + base + builtins
+        val schemaTypes = state.schemas.keys
+        val virtuals = state.frontendExtensions.virtualNodes()
+            .filterNot { it.classType in schemaTypes || state.frontendExtensions.isHiddenFromSearch(it.classType) }
+            .map { spec ->
+                AddNodeEntry(spec.classType, spec.displayName, spec.category.ifBlank { "utils" }, schema = null)
+            }
+        sgEntries + base + virtuals
     }
 
     /** Returns match priority for [pendingLink]: 0 = direct slot match, 1 = convertible widget match, 2 = wildcard/Reroute, -1 = incompatible. */
     fun compatibilityRank(entry: AddNodeEntry): Int {
         val link = if (filterByPendingLink) pendingLink else null
         if (link == null || link.type == "*") return 0
-        if (entry.classType == "Reroute") return 2
         if (entry.isSubgraph) {
             val sg = state.subgraphs[entry.classType] ?: return -1
             val slots = if (link.isFromOutput) sg.inputs else sg.outputs
@@ -202,11 +204,20 @@ fun NodeSearchPopupCard(
                 else -> -1
             }
         }
+        val vSpec = state.frontendExtensions.virtualNode(entry.classType)
+        if (entry.schema == null && vSpec != null) {
+            val slots = if (link.isFromOutput) vSpec.inputs else vSpec.outputs
+            return when {
+                slots.any { it.type == link.type } -> 0
+                slots.any { it.type == "*" || it.type.equals("ANY", ignoreCase = true) } -> 2
+                else -> -1
+            }
+        }
         val sc = entry.schema ?: return -1
         return if (link.isFromOutput) {
             when {
                 sc.linkInputs().any { it.type == link.type } -> 0
-                sc.widgetInputs().any { it.type == link.type && !(entry.classType in BBOX_NODE_TYPES && it.name == "box_data") } -> 1
+                sc.widgetInputs().any { it.type == link.type } -> 1
                 sc.linkInputs().any { it.type == "*" } -> 2
                 else -> -1
             }
@@ -304,8 +315,9 @@ fun NodeSearchPopupCard(
             if (link.isFromOutput) {
                 var targetSlot = added.inputs.indexOfFirst { it.type == link.type }
                 if (targetSlot < 0) {
+                    val hidden = state.frontendExtensions.rendererFor(added.type)?.hiddenWidgetNames(added).orEmpty()
                     val matchWidget = added.widgets.firstOrNull {
-                        it.type == link.type && !(added.type in BBOX_NODE_TYPES && it.name == "box_data")
+                        it.type == link.type && it.name !in hidden
                     }
                     if (matchWidget != null) {
                         targetSlot = state.convertWidgetToInput(added.id, matchWidget.name) ?: -1
@@ -846,30 +858,54 @@ private fun AuthenticLiteGraphNodePreview(
 ) {
     val sgDef = if (entry.isSubgraph) state.subgraphs[entry.classType] else null
     val schema = entry.schema
+    val virtualSpec = state.frontendExtensions.virtualNode(entry.classType)
+    val renderer = state.frontendExtensions.rendererFor(entry.classType)
 
     val inputs: List<Pair<String, String>> = when {
         sgDef != null -> sgDef.inputs.map { it.name to it.type }
         schema != null -> schema.linkInputs().map { it.name to it.type }
-        entry.classType == "Reroute" -> listOf("" to "*")
+        virtualSpec != null -> virtualSpec.inputs.map { it.name to it.type }
         else -> emptyList()
     }
     val outputs: List<Pair<String, String>> = when {
         sgDef != null -> sgDef.outputs.map { it.name to it.type }
         schema != null -> schema.outputs.map { it.name to it.type }
-        entry.classType == "Reroute" -> listOf("" to "*")
+        virtualSpec != null -> virtualSpec.outputs.map { it.name to it.type }
         else -> emptyList()
     }
-    val isBbox = entry.classType in BBOX_NODE_TYPES
+    val dummyPreviewNode = remember(entry.classType) {
+        UiNode(id = -1, type = entry.classType, title = entry.displayName, x = 0f, y = 0f, width = 220f, height = 100f)
+    }
+    val hiddenWidgetNames = renderer?.hiddenWidgetNames(dummyPreviewNode).orEmpty()
     val widgets: List<RemoteInputDef> = when {
-        schema != null -> schema.widgetInputs().filterNot { isBbox && it.name == "box_data" }
-        entry.classType == "Note" -> listOf(
-            RemoteInputDef("text", "STRING", required = true, isWidget = true, defaultValue = JsonPrimitive("Note..."), multiline = true)
-        )
+        schema != null -> schema.widgetInputs().filterNot { it.name in hiddenWidgetNames }
+        virtualSpec != null -> virtualSpec.widgets.filterNot { it.name in hiddenWidgetNames }.map { w ->
+            RemoteInputDef(
+                name = w.name,
+                type = w.type,
+                required = true,
+                isWidget = true,
+                defaultValue = JsonPrimitive(w.defaultValue),
+                comboOptions = w.options,
+                min = w.min,
+                max = w.max,
+                step = w.step,
+                multiline = w.multiline,
+            )
+        }
         else -> emptyList()
     }
 
-    val headerColor = if (sgDef != null) Color(0xFF1F364A) else LiteGraphTheme.NodeHeaderBg
-    val bodyColor = if (sgDef != null) Color(0xFF283A4A) else LiteGraphTheme.NodeBg
+    val headerColor = when {
+        sgDef != null -> Color(0xFF1F364A)
+        virtualSpec?.defaultColor != null -> LiteGraphTheme.parseHexColor(virtualSpec.defaultColor, LiteGraphTheme.NodeHeaderBg)
+        else -> LiteGraphTheme.NodeHeaderBg
+    }
+    val bodyColor = when {
+        sgDef != null -> Color(0xFF283A4A)
+        virtualSpec?.defaultBgColor != null -> LiteGraphTheme.parseHexColor(virtualSpec.defaultBgColor, LiteGraphTheme.NodeBg)
+        else -> LiteGraphTheme.NodeBg
+    }
     val cardShape = RoundedCornerShape(7.dp)
 
     Column(
@@ -922,10 +958,11 @@ private fun AuthenticLiteGraphNodePreview(
         }
 
         // Typed Input & Output Slots (hollow rings matching unconnected canvas slots!)
+        val hasCustomPreview = renderer?.hasSearchPreview == true
         val slotRows = max(inputs.size, outputs.size)
         if (slotRows > 0) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 3.dp, bottom = if (widgets.isEmpty() && !isBbox) 5.dp else 1.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 3.dp, bottom = if (widgets.isEmpty() && !hasCustomPreview) 5.dp else 1.dp),
             ) {
                 for (r in 0 until slotRows) {
                     val inp = inputs.getOrNull(r)
@@ -1111,41 +1148,12 @@ private fun AuthenticLiteGraphNodePreview(
             }
         }
 
-        // Special mini bounding-box canvas preview for UC_CreateBoundingBoxes
-        if (isBbox) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 7.dp, end = 7.dp, bottom = 7.dp)
-                    .height(64.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color(0xFF17191D))
-                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(4.dp)),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .offset(14.dp, 10.dp)
-                        .size(64.dp, 44.dp)
-                        .background(Color(0x28FF6B6B))
-                        .border(1.2.dp, Color(0xFFFF6B6B)),
-                )
-                Box(
-                    modifier = Modifier
-                        .offset(96.dp, 22.dp)
-                        .size(56.dp, 32.dp)
-                        .background(Color(0x284ECDC4))
-                        .border(1.2.dp, Color(0xFF4ECDC4)),
-                )
-                Text(
-                    text = "Interactive BBox Canvas",
-                    color = Color(0xAAFFFFFF),
-                    fontSize = 8.5.sp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp),
-                )
-            }
+        // Custom hover card mini preview contributed by registered NodeUiRenderer
+        if (hasCustomPreview) {
+            renderer!!.RenderSearchPreview(entry.classType, Modifier)
         }
 
-        if (slotRows == 0 && widgets.isEmpty() && !isBbox) {
+        if (slotRows == 0 && widgets.isEmpty() && !hasCustomPreview) {
             Spacer(Modifier.height(10.dp))
         }
     }

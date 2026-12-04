@@ -2,11 +2,10 @@ package ai.komfyui.ui.state
 
 import ai.komfyui.core.*
 import ai.komfyui.ui.client.*
-import ai.komfyui.ui.components.BBOX_NODE_TYPES
 import ai.komfyui.ui.components.BboxDataCodec
 import ai.komfyui.ui.components.UiBboxEditorData
 import ai.komfyui.ui.components.UiBoxRegion
-import ai.komfyui.ui.components.computeBboxEditorWorldHeight
+import ai.komfyui.ui.ext.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
@@ -38,9 +37,14 @@ class UiNode(
     inputs: MutableList<UiSlot> = mutableListOf(),
     outputs: MutableList<UiSlot> = mutableListOf(),
     val widgets: MutableList<UiWidget> = mutableListOf(),
+    initialProperties: Map<String, JsonElement> = emptyMap(),
 ) {
     val inputs: MutableList<UiSlot> = mutableStateListOf<UiSlot>().apply { addAll(inputs) }
     val outputs: MutableList<UiSlot> = mutableStateListOf<UiSlot>().apply { addAll(outputs) }
+    /** Persistent LiteGraph node `properties` saved into and restored from workflow `.json` files. */
+    val properties = mutableStateMapOf<String, JsonElement>().apply { putAll(initialProperties) }
+    /** Reactive transient runtime state bag for custom [KomfyUiExtension] / [NodeUiRenderer] components. */
+    val extState = mutableStateMapOf<String, Any?>()
     var title by mutableStateOf(title)
     var x by mutableStateOf(x)
     var y by mutableStateOf(y)
@@ -54,8 +58,19 @@ class UiNode(
     var previewImageRef by mutableStateOf<ImageRef?>(null)
     var originalUnmaskedImageValue by mutableStateOf<String?>(null)
     var livePreview by mutableStateOf<ImageBitmap?>(null)
-    var bboxBackgroundBitmap by mutableStateOf<ImageBitmap?>(null)
-    var bboxDims by mutableStateOf<Pair<Int, Int>?>(null)
+
+    var bboxBackgroundBitmap: ImageBitmap?
+        get() = extState["bbox.backgroundBitmap"] as? ImageBitmap
+        set(value) {
+            if (value == null) extState.remove("bbox.backgroundBitmap") else extState["bbox.backgroundBitmap"] = value
+        }
+
+    @Suppress("UNCHECKED_CAST")
+    var bboxDims: Pair<Int, Int>?
+        get() = extState["bbox.dims"] as? Pair<Int, Int>
+        set(value) {
+            if (value == null) extState.remove("bbox.dims") else extState["bbox.dims"] = value
+        }
 }
 
 data class MaskEditorSession(
@@ -67,14 +82,14 @@ data class MaskEditorSession(
 )
 
 class UiSlot(
-    val name: String,
-    val type: String,
+    name: String,
+    type: String,
     linkId: Int? = null,
     val fromWidget: Boolean = false,
     val isAddPlaceholder: Boolean = false,
 ) {
-    var nameState by mutableStateOf(name)
-    var typeState by mutableStateOf(type)
+    var name by mutableStateOf(name)
+    var type by mutableStateOf(type)
     var linkId by mutableStateOf(linkId)
 }
 
@@ -155,6 +170,15 @@ class GraphEditorState(
     // Schemas fetched from `/object_info`
     var schemas by mutableStateOf<Map<String, RemoteNodeSchema>>(emptyMap())
 
+    // Frontend node & custom UI extension registry (built-ins + custom_nodes/*.jar KomfyUiExtensions)
+    val extensionManager = FrontendExtensionManager()
+    val frontendExtensions: FrontendExtensionRegistry get() = extensionManager.registry
+
+    init {
+        extensionManager.loadBuiltins()
+        runCatching { extensionManager.reloadExternalExtensions() }
+    }
+
     // Interaction state
     val selectedNodeIds = mutableStateListOf<Int>()
     var draggingLink by mutableStateOf<DraggingLink?>(null)
@@ -180,6 +204,7 @@ class GraphEditorState(
         val type: String,
         val title: String,
         val color: String?,
+        val bgColor: String?,
         val x: Float,
         val y: Float,
         val width: Float,
@@ -187,6 +212,7 @@ class GraphEditorState(
         val mode: Int,
         val collapsed: Boolean,
         val widgets: List<CopiedWidget>,
+        val properties: Map<String, JsonElement> = emptyMap(),
     )
     private data class CopiedLink(
         val originOldId: Int,
@@ -426,47 +452,12 @@ class GraphEditorState(
                         historyItems = client.fetchHistory()
                     }
                 }
-                // Handle Silveroxides UC_CreateBoundingBoxes editor UI sync payload
-                val bboxPayload = event.rawOutput?.get("uc_bounding_boxes_editor")?.jsonArray?.firstOrNull() as? JsonObject
-                if (nid != null && bboxPayload != null) {
+                // Dispatch custom backend -> frontend `ui` payload to any registered NodeUiRenderer
+                val rawOut = event.rawOutput
+                if (nid != null && rawOut != null) {
                     val target = nodes.firstOrNull { it.id == nid }
                     if (target != null) {
-                        val dimsArr = bboxPayload["dims"] as? JsonArray
-                        if (dimsArr != null && dimsArr.size == 2) {
-                            val dw = dimsArr[0].jsonPrimitive.intOrNull
-                            val dh = dimsArr[1].jsonPrimitive.intOrNull
-                            if (dw != null && dh != null) target.bboxDims = dw to dh
-                        }
-                        val bgObj = bboxPayload["background"] as? JsonObject
-                        if (bgObj != null) {
-                            val fn = bgObj["filename"]?.jsonPrimitive?.contentOrNull
-                            if (fn != null) {
-                                val ref = ImageRef(
-                                    filename = fn,
-                                    subfolder = bgObj["subfolder"]?.jsonPrimitive?.contentOrNull ?: "",
-                                    type = bgObj["type"]?.jsonPrimitive?.contentOrNull ?: "temp",
-                                )
-                                scope.launch {
-                                    val key = "${ref.type}/${ref.subfolder}/${ref.filename}"
-                                    val bmp = imageCache[key] ?: client.fetchImage(ref)?.also { putCachedImage(key, it) }
-                                    target.bboxBackgroundBitmap = bmp
-                                }
-                            }
-                        } else {
-                            target.bboxBackgroundBitmap = null
-                        }
-                        val inRegions = bboxPayload["input_regions"] as? JsonArray
-                        val upstreamChanged = bboxPayload["upstream_changed"]?.jsonPrimitive?.booleanOrNull == true
-                        val boxWidget = target.widgets.firstOrNull { it.name == "box_data" }
-                        if (inRegions != null && boxWidget != null) {
-                            val cur = BboxDataCodec.parse(boxWidget.value)
-                            if (upstreamChanged || cur.boxes.isEmpty()) {
-                                val parsedIn = BboxDataCodec.parse(Json.encodeToString(JsonArray.serializer(), inRegions))
-                                boxWidget.value = BboxDataCodec.serialize(
-                                    cur.copy(boxes = parsedIn.boxes, lastIncoming = inRegions)
-                                )
-                            }
-                        }
+                        frontendExtensions.rendererFor(target.type)?.onExecuted(target, rawOut, this)
                     }
                 }
             }
@@ -530,6 +521,8 @@ class GraphEditorState(
 
     fun addNode(classType: String, worldX: Float, worldY: Float, presetWidgets: Map<String, String> = emptyMap()): UiNode {
         val schema = schemas[classType]
+        val virtualSpec = frontendExtensions.virtualNode(classType)
+        val renderer = frontendExtensions.rendererFor(classType)
         val id = nextNodeId++
         val inputs = mutableListOf<UiSlot>()
         val outputs = mutableListOf<UiSlot>()
@@ -564,11 +557,23 @@ class GraphEditorState(
                     )
                 )
             }
-        } else if (classType == "Reroute") {
-            inputs.add(UiSlot("", "*"))
-            outputs.add(UiSlot("", "*"))
-        } else if (classType == "Note") {
-            widgets.add(UiWidget("text", "STRING", presetWidgets["text"] ?: "Note...", multiline = true))
+        } else if (virtualSpec != null) {
+            virtualSpec.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
+            virtualSpec.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
+            virtualSpec.widgets.forEach { w ->
+                widgets.add(
+                    UiWidget(
+                        name = w.name,
+                        type = w.type,
+                        value = presetWidgets[w.name] ?: w.defaultValue,
+                        options = w.options,
+                        min = w.min,
+                        max = w.max,
+                        step = w.step,
+                        multiline = w.multiline,
+                    )
+                )
+            }
         } else if (classType in subgraphs) {
             val sg = subgraphs[classType]!!
             sg.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
@@ -576,28 +581,31 @@ class GraphEditorState(
         }
 
         val sgDef = subgraphs[classType]
-        val width = when {
-            classType == "Reroute" -> 90f
-            classType in BBOX_NODE_TYPES -> 560f
-            sgDef != null -> 250f
-            widgets.any { it.multiline } -> 340f
-            classType.contains("Loader") -> 330f
-            classType == "SaveImage" || classType == "PreviewImage" -> 300f
-            else -> 270f
-        }
+        val width = renderer?.defaultWidth(classType)
+            ?: virtualSpec?.defaultWidth
+            ?: when {
+                sgDef != null -> 250f
+                widgets.any { it.multiline } -> 340f
+                classType.contains("Loader") -> 330f
+                classType == "SaveImage" || classType == "PreviewImage" -> 300f
+                else -> 270f
+            }
         val node = UiNode(
             id = id,
             type = classType,
-            title = sgDef?.name ?: schema?.displayName ?: classType,
+            title = sgDef?.name ?: schema?.displayName ?: virtualSpec?.displayName ?: classType,
             x = worldX,
             y = worldY,
             width = width,
             height = 100f,
-            color = if (sgDef != null) "#23394D" else null,
+            color = virtualSpec?.defaultColor ?: if (sgDef != null) "#23394D" else null,
+            bgColor = virtualSpec?.defaultBgColor,
             inputs = inputs,
             outputs = outputs,
             widgets = widgets,
+            initialProperties = virtualSpec?.defaultProperties ?: emptyMap(),
         )
+        renderer?.onNodeCreated(node, this)
         node.height = computeNodeMinHeight(node)
         nodes.add(node)
         return node
@@ -638,11 +646,12 @@ class GraphEditorState(
 
     fun computeNodeMinHeight(node: UiNode): Float {
         if (node.collapsed) return 30f
-        val isBbox = node.type in BBOX_NODE_TYPES
+        val renderer = frontendExtensions.rendererFor(node.type)
+        val hiddenWidgets = renderer?.hiddenWidgetNames(node).orEmpty()
         val slotRows = max(node.inputs.size, node.outputs.size)
         var h = 30f + 3f + slotRows * 24f
         val visibleWidgets = node.widgets.filter { w ->
-            !w.isConvertedToInput && !(isBbox && w.name == "box_data")
+            !w.isConvertedToInput && w.name !in hiddenWidgets
         }
         if (visibleWidgets.isNotEmpty()) {
             h += 8f // 4f top + 4f bottom padding of widgets Column
@@ -657,10 +666,12 @@ class GraphEditorState(
             }
             if (rowCount > 1) h += (rowCount - 1) * 4f
         }
-        if (isBbox) {
-            val boxCount = BboxDataCodec.parse(node.widgets.firstOrNull { it.name == "box_data" }?.value).boxes.size
-            h += computeBboxEditorWorldHeight(node.width, boxCount)
-        } else if (node.previewImages.isNotEmpty() || node.livePreview != null || node.type == "SaveImage" || node.type == "PreviewImage") {
+        val customBodyH = renderer?.extraBodyHeight(node, this) ?: 0f
+        if (customBodyH > 0f) {
+            h += customBodyH
+        }
+        val suppressDefaultPreview = renderer?.suppressesDefaultPreview(node) == true
+        if (!suppressDefaultPreview && (node.previewImages.isNotEmpty() || node.livePreview != null || node.type == "SaveImage" || node.type == "PreviewImage")) {
             h += 200f
         }
         return max(58f, h + 3f)
@@ -723,6 +734,8 @@ class GraphEditorState(
         val link = LiteGraphLink(nextLinkId++, originNodeId, actualOriginSlot, targetNodeId, actualTargetSlot, linkType)
         links.add(link)
         inSlot.linkId = link.id
+        frontendExtensions.rendererFor(origin.type)?.onLinksChanged(origin, this)
+        frontendExtensions.rendererFor(target.type)?.onLinksChanged(target, this)
         if (activeSubgraphId != null) commitActiveSubgraph()
         return true
     }
@@ -731,8 +744,15 @@ class GraphEditorState(
         val node = nodes.firstOrNull { it.id == nodeId } ?: return
         val slot = node.inputs.getOrNull(slotIndex) ?: return
         val lid = slot.linkId ?: return
+        val removed = links.firstOrNull { it.id == lid }
         links.removeAll { it.id == lid }
         slot.linkId = null
+        frontendExtensions.rendererFor(node.type)?.onLinksChanged(node, this)
+        removed?.let { l ->
+            nodes.firstOrNull { it.id == l.originId }?.let { orig ->
+                frontendExtensions.rendererFor(orig.type)?.onLinksChanged(orig, this)
+            }
+        }
     }
 
     fun deleteSelectedNodes() {
@@ -741,13 +761,20 @@ class GraphEditorState(
             n != null && !isBoundaryNode(n)
         }.toSet()
         if (toDelete.isEmpty()) return
-        val removedLinks = links.filter { it.originId in toDelete || it.targetId in toDelete }.map { it.id }.toSet()
+        val affectedLinkObjs = links.filter { it.originId in toDelete || it.targetId in toDelete }
+        val removedLinks = affectedLinkObjs.map { it.id }.toSet()
+        val affectedNeighborIds = affectedLinkObjs.flatMap { listOf(it.originId, it.targetId) }.filter { it !in toDelete }.toSet()
         links.removeAll { it.id in removedLinks }
         nodes.forEach { n ->
             n.inputs.forEach { if (it.linkId in removedLinks) it.linkId = null }
         }
         nodes.removeAll { it.id in toDelete }
         selectedNodeIds.clear()
+        for (nid in affectedNeighborIds) {
+            nodes.firstOrNull { it.id == nid }?.let { neighbor ->
+                frontendExtensions.rendererFor(neighbor.type)?.onLinksChanged(neighbor, this)
+            }
+        }
     }
 
     fun copySelectedNodes(): Int {
@@ -759,6 +786,7 @@ class GraphEditorState(
                 type = n.type,
                 title = n.title,
                 color = n.color,
+                bgColor = n.bgColor,
                 x = n.x,
                 y = n.y,
                 width = n.width,
@@ -766,6 +794,7 @@ class GraphEditorState(
                 mode = n.mode,
                 collapsed = n.collapsed,
                 widgets = n.widgets.map { CopiedWidget(it.name, it.value, it.controlMode) },
+                properties = n.properties.toMap(),
             )
         }
         if (copiedNodes.isEmpty()) return 0
@@ -812,6 +841,9 @@ class GraphEditorState(
             val created = addNode(cn.type, cn.x + offsetX, cn.y + offsetY, presets)
             created.title = cn.title
             created.color = cn.color
+            created.bgColor = cn.bgColor
+            created.properties.clear()
+            created.properties.putAll(cn.properties)
             created.width = cn.width
             created.height = max(cn.height, computeNodeMinHeight(created))
             created.mode = cn.mode
@@ -1610,6 +1642,7 @@ class GraphEditorState(
                 LiteGraphOutputSlot(s.name, JsonPrimitive(s.type), outLinks, slotIndex = sIdx)
             },
             title = n.title,
+            properties = JsonObject(n.properties.toMap()),
             widgetsValues = widgetVals,
             color = n.color,
             bgcolor = n.bgColor,
@@ -1620,6 +1653,8 @@ class GraphEditorState(
         val (px, py) = lg.posXY()
         val (sw, sh) = lg.sizeWH()
         val schema = schemas[lg.type]
+        val virtualSpec = frontendExtensions.virtualNode(lg.type)
+        val renderer = frontendExtensions.rendererFor(lg.type)
         val sgDef = subgraphs[lg.type]
         val inputs = lg.inputs.map {
             UiSlot(it.name, it.typeString(), it.link, fromWidget = it.widget != null)
@@ -1674,6 +1709,29 @@ class GraphEditorState(
                     )
                 )
             }
+        } else if (virtualSpec != null) {
+            if (inputs.isEmpty()) virtualSpec.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
+            if (outputs.isEmpty()) virtualSpec.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
+            val arr = rawVals as? JsonArray
+            virtualSpec.widgets.forEachIndexed { idx, wSpec ->
+                val v = when {
+                    arr != null && idx < arr.size -> (arr[idx] as? JsonPrimitive)?.content ?: arr[idx].toString()
+                    rawVals is JsonObject && wSpec.name in rawVals -> (rawVals[wSpec.name] as? JsonPrimitive)?.content ?: rawVals[wSpec.name].toString()
+                    else -> wSpec.defaultValue
+                }
+                widgets.add(
+                    UiWidget(
+                        name = wSpec.name,
+                        type = wSpec.type,
+                        value = v,
+                        options = wSpec.options,
+                        min = wSpec.min,
+                        max = wSpec.max,
+                        step = wSpec.step,
+                        multiline = wSpec.multiline,
+                    )
+                )
+            }
         } else if (rawVals is JsonArray) {
             rawVals.forEachIndexed { idx, el ->
                 widgets.add(UiWidget("arg_$idx", "STRING", (el as? JsonPrimitive)?.content ?: el.toString()))
@@ -1690,22 +1748,29 @@ class GraphEditorState(
         }
         inputs.removeAll { it.fromWidget && it.linkId == null && it.name !in schemaLinkNames }
 
+        val mergedProps = LinkedHashMap<String, JsonElement>()
+        virtualSpec?.defaultProperties?.let { mergedProps.putAll(it) }
+        mergedProps.putAll(lg.properties)
+
+        val minLoadedW = renderer?.minLoadedWidth(lg.type) ?: virtualSpec?.minWidth ?: 120f
         val uiNode = UiNode(
             id = lg.id,
             type = lg.type,
-            title = lg.title ?: sgDef?.name ?: schema?.displayName ?: lg.type,
+            title = lg.title ?: sgDef?.name ?: schema?.displayName ?: virtualSpec?.displayName ?: lg.type,
             x = px,
             y = py,
-            width = max(if (lg.type in BBOX_NODE_TYPES) 560f else 120f, sw),
+            width = max(minLoadedW, sw),
             height = max(58f, sh),
             mode = lg.mode,
             collapsed = lg.isCollapsed,
-            color = lg.color ?: if (sgDef != null) "#23394D" else null,
-            bgColor = lg.bgcolor,
+            color = lg.color ?: virtualSpec?.defaultColor ?: if (sgDef != null) "#23394D" else null,
+            bgColor = lg.bgcolor ?: virtualSpec?.defaultBgColor,
             inputs = inputs,
             outputs = outputs,
             widgets = widgets,
+            initialProperties = mergedProps,
         )
+        renderer?.onNodeCreated(uiNode, this)
         uiNode.height = max(uiNode.height, computeNodeMinHeight(uiNode))
         return uiNode
     }
@@ -1725,6 +1790,9 @@ class GraphEditorState(
         groups.addAll(lgGroups)
         for (lg in lgNodes) {
             nodes.add(liteGraphNodeToUiNode(lg, parsedLinks))
+        }
+        for (n in nodes) {
+            frontendExtensions.rendererFor(n.type)?.onLinksChanged(n, this)
         }
         nextNodeId = (nodes.filter { it.id > 0 }.maxOfOrNull { it.id } ?: 0) + 1
         nextLinkId = (links.maxOfOrNull { it.id } ?: 0) + 1
@@ -1861,6 +1929,7 @@ class GraphEditorState(
                 client.toggleCustomNodePack(id, enabled).onSuccess { inv ->
                     customNodesInventory = inv
                     runCatching { schemas = client.fetchObjectInfo() }
+                    runCatching { extensionManager.reloadExternalExtensions() }
                     statusMessage = "${if (enabled) "Enabled" else "Disabled"} $id (${inv.totalRegisteredNodes} nodes)"
                 }.onFailure { err ->
                     lastError = err.message
@@ -1879,6 +1948,7 @@ class GraphEditorState(
                 client.reloadCustomNodePack(id).onSuccess { inv ->
                     customNodesInventory = inv
                     runCatching { schemas = client.fetchObjectInfo() }
+                    runCatching { extensionManager.reloadExternalExtensions() }
                     statusMessage = if (id == null) {
                         "Reloaded all custom nodes (${inv.totalRegisteredNodes} nodes)"
                     } else {
@@ -1920,6 +1990,7 @@ class GraphEditorState(
                 client.installCustomNodeFile(file).onSuccess { inv ->
                     customNodesInventory = inv
                     runCatching { schemas = client.fetchObjectInfo() }
+                    runCatching { extensionManager.reloadExternalExtensions() }
                     statusMessage = "Installed & loaded ${file.name} (${inv.totalRegisteredNodes} nodes)"
                 }.onFailure { err ->
                     lastError = err.message
@@ -1938,6 +2009,7 @@ class GraphEditorState(
                 client.deleteCustomNodePack(id).onSuccess { inv ->
                     customNodesInventory = inv
                     runCatching { schemas = client.fetchObjectInfo() }
+                    runCatching { extensionManager.reloadExternalExtensions() }
                     statusMessage = "Deleted $id (${inv.totalRegisteredNodes} nodes)"
                 }.onFailure { err ->
                     lastError = err.message
@@ -1972,7 +2044,13 @@ class GraphEditorState(
             node.widgets.any { it.name == "image" && it.type == "COMBO" }
 
     fun isImageDropTargetNode(node: UiNode): Boolean =
-        isImageLoaderNode(node) || node.type in BBOX_NODE_TYPES
+        isImageLoaderNode(node) || frontendExtensions.rendererFor(node.type)?.fileDropHint(node, this) != null
+
+    fun externalDropHintForNode(node: UiNode?): String = when {
+        node == null -> "Drop image to load workflow (or create Load Image)"
+        else -> frontendExtensions.rendererFor(node.type)?.fileDropHint(node, this)
+            ?: "Drop image into ${node.title}"
+    }
 
     fun hitTestNodeWorld(world: Offset): UiNode? {
         for (n in nodes.asReversed()) {
@@ -2311,12 +2389,20 @@ class GraphEditorState(
     private fun decodeBitmap(bytes: ByteArray): ImageBitmap? =
         runCatching { SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap() }.getOrNull()
 
+    fun isImageFilename(name: String): Boolean = isImageExtension(name)
+
     private fun isImageExtension(name: String): Boolean {
         val ext = name.substringAfterLast('.', "").lowercase()
         return ext in setOf("png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff")
     }
 
-    private fun applyUploadedImageToNode(
+    suspend fun uploadAndDecodeInputImage(filename: String, bytes: ByteArray): Pair<String, ImageBitmap?> {
+        val bmp = decodeBitmap(bytes)
+        val uploadedName = uploadOrSaveInput(filename, bytes)
+        return uploadedName to bmp
+    }
+
+    fun applyUploadedImageToNode(
         node: UiNode,
         uploadedName: String,
         bmp: ImageBitmap?,
@@ -2378,7 +2464,15 @@ class GraphEditorState(
             return
         }
 
-        // 2. Dropped directly onto an image-loading node (e.g. LoadImage) -> load image into that node
+        // 2. Dropped directly onto a node with a custom frontend file drop handler (e.g. BoundingBoxEditor)
+        if (hitNode != null) {
+            val renderer = frontendExtensions.rendererFor(hitNode.type)
+            if (renderer != null && renderer.onFilesDropped(NodeFileDropContext(hitNode, this, valid, worldPos))) {
+                return
+            }
+        }
+
+        // 3. Dropped directly onto an image-loading node (e.g. LoadImage) -> load image into that node
         if (hitNode != null && isImageLoaderNode(hitNode)) {
             val file = imageFiles.first()
             scope.launch {
@@ -2389,27 +2483,6 @@ class GraphEditorState(
                 selectedNodeIds.clear()
                 selectedNodeIds.add(hitNode.id)
                 statusMessage = "Loaded '$uploadedName' into ${hitNode.title}"
-                client.fetchObjectInfo()?.let { schemas = it }
-            }
-            return
-        }
-
-        // 3. Dropped onto Create Bounding Boxes -> create wired LoadImage -> background + set live canvas bg
-        if (hitNode != null && hitNode.type in BBOX_NODE_TYPES) {
-            val file = imageFiles.first()
-            scope.launch {
-                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return@launch
-                val bmp = decodeBitmap(bytes)
-                val uploadedName = uploadOrSaveInput(file.name, bytes)
-                val loadNode = addNode("LoadImage", hitNode.x - 330f, hitNode.y)
-                applyUploadedImageToNode(loadNode, uploadedName, bmp)
-                val bgSlot = hitNode.inputs.indexOfFirst { it.name == "background" }
-                if (bgSlot >= 0) connect(loadNode.id, 0, hitNode.id, bgSlot)
-                if (bmp != null) {
-                    hitNode.bboxBackgroundBitmap = bmp
-                    hitNode.bboxDims = bmp.width to bmp.height
-                }
-                statusMessage = "Loaded '$uploadedName' as background for ${hitNode.title}"
                 client.fetchObjectInfo()?.let { schemas = it }
             }
             return
@@ -2456,8 +2529,15 @@ class GraphEditorState(
         updateExternalDragHover(null)
         val worldPos = screenToWorld(dropScreenPos)
         val hitNode = hitTestNodeWorld(worldPos)
-        val bmp = decodeBitmap(bytes)
 
+        if (hitNode != null) {
+            val renderer = frontendExtensions.rendererFor(hitNode.type)
+            if (renderer != null && renderer.onImageBytesDropped(NodeImageBytesDropContext(hitNode, this, filename, bytes, worldPos))) {
+                return
+            }
+        }
+
+        val bmp = decodeBitmap(bytes)
         scope.launch {
             val uploadedName = uploadOrSaveInput(filename, bytes)
             when {
@@ -2465,17 +2545,6 @@ class GraphEditorState(
                     applyUploadedImageToNode(hitNode, uploadedName, bmp)
                     selectedNodeIds.clear(); selectedNodeIds.add(hitNode.id)
                     statusMessage = "Loaded '$uploadedName' into ${hitNode.title}"
-                }
-                hitNode != null && hitNode.type in BBOX_NODE_TYPES -> {
-                    val loadNode = addNode("LoadImage", hitNode.x - 330f, hitNode.y)
-                    applyUploadedImageToNode(loadNode, uploadedName, bmp)
-                    val bgSlot = hitNode.inputs.indexOfFirst { it.name == "background" }
-                    if (bgSlot >= 0) connect(loadNode.id, 0, hitNode.id, bgSlot)
-                    if (bmp != null) {
-                        hitNode.bboxBackgroundBitmap = bmp
-                        hitNode.bboxDims = bmp.width to bmp.height
-                    }
-                    statusMessage = "Loaded '$uploadedName' as background for ${hitNode.title}"
                 }
                 else -> {
                     val loadNode = addNode("LoadImage", worldPos.x, worldPos.y)
@@ -2516,7 +2585,11 @@ class GraphEditorState(
 
     fun buildPromptGraph(): PromptGraph {
         val wf = exportLiteGraphWorkflow()
-        return WorkflowJson.toPromptGraph(wf) { classType ->
+        return WorkflowJson.toPromptGraph(
+            workflow = wf,
+            virtualOmitTypes = frontendExtensions.virtualOmitTypes(),
+            virtualPassthroughTypes = frontendExtensions.virtualPassthroughTypes(),
+        ) { classType ->
             schemas[classType]?.widgetInputs()?.map { wDef ->
                 WorkflowJson.WidgetSpecInfo(
                     name = wDef.name,

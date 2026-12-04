@@ -388,7 +388,8 @@ private fun NodeLibrarySidebarPanel(state: GraphEditorState, viewportSize: IntSi
             state = state,
         )
 
-        val grouped = remember(query, state.schemas, state.subgraphs.size) {
+        val extRev = state.frontendExtensions.revision
+        val grouped = remember(query, state.schemas, state.subgraphs.size, extRev) {
             val q = query.trim().lowercase()
             val items = mutableListOf<Triple<String, String, String>>() // (category, classType, displayName)
             state.subgraphs.values.forEach { sg ->
@@ -396,14 +397,20 @@ private fun NodeLibrarySidebarPanel(state: GraphEditorState, viewportSize: IntSi
                     items.add(Triple("subgraphs", sg.id, "${sg.name} [SG]"))
                 }
             }
-            listOf("Reroute" to "Reroute", "Note" to "Note").forEach { (cls, disp) ->
-                if (q.isEmpty() || cls.lowercase().contains(q) || "utils".contains(q)) {
-                    items.add(Triple("utils", cls, disp))
+            val schemaTypes = state.schemas.keys
+            state.frontendExtensions.virtualNodes().forEach { spec ->
+                if (spec.classType !in schemaTypes && !state.frontendExtensions.isHiddenFromSearch(spec.classType)) {
+                    val cat = spec.category.ifBlank { "utils" }
+                    if (q.isEmpty() || spec.classType.lowercase().contains(q) || spec.displayName.lowercase().contains(q) || cat.lowercase().contains(q)) {
+                        items.add(Triple(cat, spec.classType, spec.displayName))
+                    }
                 }
             }
             state.schemas.values.forEach { s ->
-                if (q.isEmpty() || s.classType.lowercase().contains(q) || s.displayName.lowercase().contains(q) || s.category.lowercase().contains(q)) {
-                    items.add(Triple(s.category.ifBlank { "other" }, s.classType, s.displayName))
+                if (!state.frontendExtensions.isHiddenFromSearch(s.classType)) {
+                    if (q.isEmpty() || s.classType.lowercase().contains(q) || s.displayName.lowercase().contains(q) || s.category.lowercase().contains(q)) {
+                        items.add(Triple(s.category.ifBlank { "other" }, s.classType, s.displayName))
+                    }
                 }
             }
             items.groupBy { it.first }.toSortedMap()

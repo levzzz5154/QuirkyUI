@@ -573,7 +573,20 @@ fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
                     state.cloneSelectedNodes()
                     state.contextMenu = null
                 }
-                val convertibleWidgets = targetNode.widgets.filter { !it.isConvertedToInput && it.name != "box_data" }
+                // ---- Custom Frontend Extension Context Actions ----
+                val nodeRenderer = state.frontendExtensions.rendererFor(targetNode.type)
+                val customActions = nodeRenderer?.contextMenuActions(targetNode, state).orEmpty()
+                if (customActions.isNotEmpty()) {
+                    for (act in customActions) {
+                        ContextMenuItem(act.label, color = act.color ?: LiteGraphTheme.TextPrimary) {
+                            act.onClick()
+                            state.contextMenu = null
+                        }
+                    }
+                    HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
+                }
+                val hiddenWidgets = nodeRenderer?.hiddenWidgetNames(targetNode).orEmpty()
+                val convertibleWidgets = targetNode.widgets.filter { !it.isConvertedToInput && it.name !in hiddenWidgets }
                 val convertibleInputs = targetNode.inputs.filter { it.fromWidget }
                 if (convertibleWidgets.isNotEmpty() || convertibleInputs.isNotEmpty()) {
                     HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
@@ -644,13 +657,12 @@ fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
                         state.contextMenu = null
                     }
                 }
-                ContextMenuItem("Add Reroute") {
-                    state.addNode("Reroute", menu.worldPos.x, menu.worldPos.y)
-                    state.contextMenu = null
-                }
-                ContextMenuItem("Add Note") {
-                    state.addNode("Note", menu.worldPos.x, menu.worldPos.y)
-                    state.contextMenu = null
+                val canvasVirtualNodes = state.frontendExtensions.virtualNodes().filter { it.addToCanvasContextMenu }
+                for (vSpec in canvasVirtualNodes) {
+                    ContextMenuItem(vSpec.contextMenuLabel ?: "Add ${vSpec.displayName}") {
+                        state.addNode(vSpec.classType, menu.worldPos.x, menu.worldPos.y)
+                        state.contextMenu = null
+                    }
                 }
                 ContextMenuItem("Add Group") {
                     state.addGroupAroundSelection()

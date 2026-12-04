@@ -2,7 +2,6 @@ package ai.komfyui.ui
 
 import ai.komfyui.ui.canvas.NodeGraphCanvas
 import ai.komfyui.ui.client.KomfyApiClient
-import ai.komfyui.ui.components.BBOX_NODE_TYPES
 import ai.komfyui.ui.overlays.*
 import ai.komfyui.ui.state.GraphEditorState
 import ai.komfyui.ui.theme.LiteGraphTheme
@@ -173,7 +172,10 @@ fun KomfyMainScreen(serverUrl: String) {
     DisposableEffect(client) {
         state.requestCanvasFocus = { runCatching { rootFocus.requestFocus() } }
         state.start()
-        onDispose { client.close() }
+        onDispose {
+            state.extensionManager.close()
+            client.close()
+        }
     }
 
     LaunchedEffect(state.isTextInputFocused, state.showSearchBox, state.contextMenu) {
@@ -334,14 +336,7 @@ fun KomfyMainScreen(serverUrl: String) {
             // Live OS drag-and-drop visual indicator pill near cursor
             state.externalDragScreenPos?.let { dragPos ->
                 val targetNode = state.externalDragTargetNodeId?.let { id -> state.nodes.firstOrNull { it.id == id } }
-                val hintText = when {
-                    targetNode != null && targetNode.type in BBOX_NODE_TYPES ->
-                        "Drop image as background for ${targetNode.title}"
-                    targetNode != null ->
-                        "Drop image into ${targetNode.title}"
-                    else ->
-                        "Drop image to load workflow (or create Load Image)"
-                }
+                val hintText = state.externalDropHintForNode(targetNode)
                 Box(
                     modifier = Modifier
                         .offset {
