@@ -1118,10 +1118,20 @@ bool ensureComfyKitchenInt8AttnLoaded() {
     if (const char* torchDir = std::getenv("QUIRKY_TORCH_DIR"); torchDir && *torchDir) {
         candidates.emplace_back(std::string(torchDir) + "/../comfy_kitchen/backends/cuda/_C.abi3.so");
     }
-    candidates.emplace_back("/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+    if (const char* torchLib = std::getenv("QUIRKY_TORCH_LIB"); torchLib && *torchLib) {
+        candidates.emplace_back(std::string(torchLib) + "/../../comfy_kitchen/backends/cuda/_C.abi3.so");
+    }
+    if (const char* condaPrefix = std::getenv("CONDA_PREFIX"); condaPrefix && *condaPrefix) {
+        for (const char* py : {"python3.12", "python3.11", "python3.13", "python3.10"}) {
+            candidates.emplace_back(std::string(condaPrefix) + "/lib/" + py + "/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+        }
+    }
     if (const char* home = std::getenv("HOME"); home && *home) {
-        candidates.emplace_back(std::string(home) + "/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
-        candidates.emplace_back(std::string(home) + "/ComfyUI/venv/lib/python3.12/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+        for (const char* py : {"python3.12", "python3.11", "python3.13"}) {
+            candidates.emplace_back(std::string(home) + "/miniconda3/envs/comfyui/lib/" + py + "/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+            candidates.emplace_back(std::string(home) + "/miniforge3/envs/comfyui/lib/" + py + "/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+            candidates.emplace_back(std::string(home) + "/ComfyUI/venv/lib/" + py + "/site-packages/comfy_kitchen/backends/cuda/_C.abi3.so");
+        }
     }
 
     for (const auto& path : candidates) {

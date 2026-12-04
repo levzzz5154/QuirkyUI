@@ -5,18 +5,86 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Locate JNI headers from JDK 21 (or JAVA_HOME)
+# Locate JNI headers from JDK 21+ (or JAVA_HOME)
 if(NOT DEFINED ENV{JAVA_HOME})
-    set(ENV{JAVA_HOME} "/usr/lib/jvm/java-21-openjdk")
+    foreach(_jdk IN ITEMS
+        "/usr/lib/jvm/java-21-openjdk"
+        "/usr/lib/jvm/java-21-openjdk-amd64"
+        "/usr/lib/jvm/default-java"
+        "/usr/lib/jvm/default"
+    )
+        if(EXISTS "${_jdk}/include/jni.h")
+            set(ENV{JAVA_HOME} "${_jdk}")
+            break()
+        endif()
+    endforeach()
 endif()
 find_package(JNI REQUIRED)
 
-# Locate local LibTorch (default: local ComfyUI conda env)
-if(DEFINED ENV{QUIRKY_TORCH_DIR})
+# Auto-locate LibTorch:
+# 1. Explicit QUIRKY_TORCH_DIR / LIBTORCH_HOME / LIBTORCH env or CMake variable
+# 2. Active Python's `torch` installation (via python3 / python)
+# 3. Common Conda / venv / system LibTorch paths under $HOME, /opt, /usr/local
+if(DEFINED QUIRKY_TORCH_DIR AND NOT "${QUIRKY_TORCH_DIR}" STREQUAL "")
+    set(TORCH_ROOT "${QUIRKY_TORCH_DIR}")
+elseif(DEFINED ENV{QUIRKY_TORCH_DIR} AND NOT "$ENV{QUIRKY_TORCH_DIR}" STREQUAL "")
     set(TORCH_ROOT "$ENV{QUIRKY_TORCH_DIR}")
+elseif(DEFINED ENV{LIBTORCH_HOME} AND NOT "$ENV{LIBTORCH_HOME}" STREQUAL "")
+    set(TORCH_ROOT "$ENV{LIBTORCH_HOME}")
+elseif(DEFINED ENV{LIBTORCH} AND NOT "$ENV{LIBTORCH}" STREQUAL "")
+    set(TORCH_ROOT "$ENV{LIBTORCH}")
 else()
-    set(TORCH_ROOT "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch")
+    set(TORCH_ROOT "")
+    find_program(_QUIRKY_PYTHON NAMES python3 python)
+    if(_QUIRKY_PYTHON)
+        execute_process(
+            COMMAND "${_QUIRKY_PYTHON}" -c "import os, torch; print(os.path.dirname(torch.__file__))"
+            OUTPUT_VARIABLE _PY_TORCH_DIR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _PY_TORCH_RC
+        )
+        if(_PY_TORCH_RC EQUAL 0 AND EXISTS "${_PY_TORCH_DIR}/lib/libtorch.so")
+            set(TORCH_ROOT "${_PY_TORCH_DIR}")
+        endif()
+    endif()
+    if("${TORCH_ROOT}" STREQUAL "")
+        set(_TORCH_GLOBS
+            "$ENV{CONDA_PREFIX}/lib/python*/site-packages/torch"
+            "$ENV{HOME}/miniconda3/envs/*/lib/python*/site-packages/torch"
+            "$ENV{HOME}/miniforge3/envs/*/lib/python*/site-packages/torch"
+            "$ENV{HOME}/mambaforge/envs/*/lib/python*/site-packages/torch"
+            "$ENV{HOME}/anaconda3/envs/*/lib/python*/site-packages/torch"
+            "$ENV{HOME}/ComfyUI/venv/lib/python*/site-packages/torch"
+            "$ENV{HOME}/.venv/lib/python*/site-packages/torch"
+            "$ENV{HOME}/libtorch"
+            "/opt/libtorch"
+            "/usr/local/libtorch"
+        )
+        foreach(_pattern IN LISTS _TORCH_GLOBS)
+            file(GLOB _matches "${_pattern}")
+            foreach(_cand IN LISTS _matches)
+                if(EXISTS "${_cand}/lib/libtorch.so" AND EXISTS "${_cand}/include/torch/csrc/api/include")
+                    set(TORCH_ROOT "${_cand}")
+                    break()
+                endif()
+            endforeach()
+            if(NOT "${TORCH_ROOT}" STREQUAL "")
+                break()
+            endif()
+        endforeach()
+    endif()
 endif()
+
+if("${TORCH_ROOT}" STREQUAL "" OR NOT EXISTS "${TORCH_ROOT}/lib/libtorch.so")
+    message(FATAL_ERROR
+        "Could not locate LibTorch (libtorch.so + headers).\n"
+        "Set QUIRKY_TORCH_DIR (or LIBTORCH_HOME) to your LibTorch or PyTorch package directory, e.g.:\n"
+        "  export QUIRKY_TORCH_DIR=/path/to/libtorch\n"
+        "  export QUIRKY_TORCH_DIR=$(python3 -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
+    )
+endif()
+message(STATUS "QuirkyUI using LibTorch at: ${TORCH_ROOT}")
 
 set(TORCH_INCLUDE_DIRS
     "${TORCH_ROOT}/include"

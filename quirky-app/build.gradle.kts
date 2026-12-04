@@ -1,3 +1,5 @@
+import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+
 plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.compose")
@@ -14,10 +16,52 @@ dependencies {
     implementation("ch.qos.logback:logback-classic:1.5.18")
 }
 
+fun resolveRuntimeSubdir(explicitEnvVars: List<String>, subPath: String, markerFile: String): String? {
+    for (envKey in explicitEnvVars) {
+        val raw = System.getenv(envKey)?.takeIf { it.isNotBlank() } ?: continue
+        val f = file(raw)
+        if (f.resolve(markerFile).isFile) return f.absolutePath
+        if (f.resolve("lib").resolve(markerFile).isFile) return f.resolve("lib").absolutePath
+    }
+    val home = System.getProperty("user.home").orEmpty()
+    val roots = buildList {
+        System.getenv("CONDA_PREFIX")?.takeIf { it.isNotBlank() }?.let { add(file(it)) }
+        for (base in listOf("miniconda3", "miniforge3", "mambaforge", "anaconda3")) {
+            val envsDir = file("$home/$base/envs")
+            if (envsDir.isDirectory) {
+                envsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { if (it.name.contains("comfy", true)) 0 else 1 }?.let { addAll(it) }
+            }
+        }
+        add(file("$home/ComfyUI/venv"))
+        add(file("$home/.venv"))
+    }
+    for (envRoot in roots) {
+        val libDir = envRoot.resolve("lib")
+        if (!libDir.isDirectory) continue
+        val pyDirs = libDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("python3.") } ?: continue
+        for (py in pyDirs) {
+            val cand = py.resolve("site-packages").resolve(subPath)
+            if (cand.resolve(markerFile).isFile) return cand.absolutePath
+        }
+    }
+    for (sysCand in listOf("$home/libtorch/lib", "/opt/libtorch/lib", "/usr/local/libtorch/lib", "/usr/local/lib")) {
+        val f = file(sysCand)
+        if (f.resolve(markerFile).isFile) return f.absolutePath
+    }
+    return null
+}
+
 compose.desktop {
     application {
         mainClass = "ai.quirkyui.app.MainKt"
         jvmArgs("-Xmx3g")
+        nativeDistributions {
+            targetFormats(TargetFormat.Deb, TargetFormat.AppImage)
+            packageName = "QuirkyUI"
+            packageVersion = "0.1.0"
+            description = "Native Kotlin + Compose/Skia + LibTorch desktop node graph for ComfyUI workflows"
+            licenseFile.set(rootProject.file("LICENSE"))
+        }
     }
 }
 
@@ -26,20 +70,112 @@ tasks.withType<JavaExec>().configureEach {
         dependsOn(":buildNative", ":quirky-plugins:installPlugins")
         workingDir = rootProject.projectDir
         val nativeDir = rootProject.layout.projectDirectory.dir("native/build").asFile.absolutePath
-        val torchLibDir = System.getenv("QUIRKY_TORCH_LIB")
-            ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib"
-        val aimdoDir = System.getenv("QUIRKY_AIMDO_DIR")
-            ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo"
+        val torchLibDir = resolveRuntimeSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", "libtorch.so")
+        val aimdoDir = resolveRuntimeSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", "aimdo.so")
         systemProperty("quirky.root.dir", rootProject.projectDir.absolutePath)
         systemProperty("quirky.custom_nodes.dir", rootProject.layout.projectDirectory.dir("custom_nodes").asFile.absolutePath)
         systemProperty("quirky.native.dir", nativeDir)
-        systemProperty("quirky.torch.lib", torchLibDir)
-        systemProperty("quirky.aimdo.dir", aimdoDir)
+        if (torchLibDir != null) systemProperty("quirky.torch.lib", torchLibDir)
+        if (aimdoDir != null) systemProperty("quirky.aimdo.dir", aimdoDir)
         environment("LD_LIBRARY_PATH", listOfNotNull(
             nativeDir,
             torchLibDir,
             aimdoDir,
             System.getenv("LD_LIBRARY_PATH")
         ).joinToString(":"))
+    }
+}
+
+val stageLinuxDist by tasks.registering(Sync::class) {
+    group = "distribution"
+    description = "Stages a self-contained Linux x86_64 QuirkyUI directory (requires JDK 21 + LibTorch at runtime)"
+    dependsOn("jar", ":buildNative", ":quirky-plugins:installPlugins")
+
+    val stageDir = layout.buildDirectory.dir("distributions/quirkyui-${project.version}-linux-x86_64")
+    into(stageDir)
+
+    from(tasks.named("jar")) { into("lib") }
+    from(configurations.runtimeClasspath) { into("lib") }
+    from(rootProject.layout.projectDirectory.file("native/build/libquirky_native.so")) { into("native") }
+    from(rootProject.layout.projectDirectory.dir("custom_nodes")) {
+        include("*.jar", "*.quirky.kts")
+        into("custom_nodes")
+    }
+    from(rootProject.layout.projectDirectory.file("LICENSE"))
+    from(rootProject.layout.projectDirectory.file("THIRD_PARTY_NOTICES.md"))
+    from(rootProject.layout.projectDirectory.file("README.md"))
+
+    doLast {
+        val binDir = stageDir.get().asFile.resolve("bin").apply { mkdirs() }
+        val launcher = binDir.resolve("quirkyui")
+        launcher.writeText(
+            """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            APP_DIR="$(cd "$(dirname "${'$'}{BASH_SOURCE[0]}")/.." && pwd)"
+
+            # Auto-detect LibTorch if not explicitly configured
+            TORCH_LIB="${'$'}{QUIRKY_TORCH_LIB:-}"
+            if [[ -z "${'$'}TORCH_LIB" && -n "${'$'}{QUIRKY_TORCH_DIR:-}" && -f "${'$'}{QUIRKY_TORCH_DIR}/lib/libtorch.so" ]]; then
+                TORCH_LIB="${'$'}{QUIRKY_TORCH_DIR}/lib"
+            fi
+            if [[ -z "${'$'}TORCH_LIB" && -n "${'$'}{LIBTORCH_HOME:-}" && -f "${'$'}{LIBTORCH_HOME}/lib/libtorch.so" ]]; then
+                TORCH_LIB="${'$'}{LIBTORCH_HOME}/lib"
+            fi
+            if [[ -z "${'$'}TORCH_LIB" ]] && command -v python3 >/dev/null 2>&1; then
+                PY_TORCH="$(python3 -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib"))' 2>/dev/null || true)"
+                if [[ -n "${'$'}PY_TORCH" && -f "${'$'}PY_TORCH/libtorch.so" ]]; then
+                    TORCH_LIB="${'$'}PY_TORCH"
+                fi
+            fi
+            if [[ -z "${'$'}TORCH_LIB" ]]; then
+                for cand in "${'$'}HOME"/miniconda3/envs/*/lib/python*/site-packages/torch/lib \
+                            "${'$'}HOME"/miniforge3/envs/*/lib/python*/site-packages/torch/lib \
+                            "${'$'}HOME"/anaconda3/envs/*/lib/python*/site-packages/torch/lib \
+                            "${'$'}HOME"/ComfyUI/venv/lib/python*/site-packages/torch/lib \
+                            "${'$'}HOME"/libtorch/lib /opt/libtorch/lib /usr/local/libtorch/lib; do
+                    if [[ -f "${'$'}cand/libtorch.so" ]]; then
+                        TORCH_LIB="${'$'}cand"
+                        break
+                    fi
+                done
+            fi
+
+            AIMDO_DIR="${'$'}{QUIRKY_AIMDO_DIR:-}"
+            if [[ -z "${'$'}AIMDO_DIR" && -n "${'$'}TORCH_LIB" ]]; then
+                CAND_AIMDO="$(cd "${'$'}TORCH_LIB/../.." && pwd)/comfy_aimdo"
+                if [[ -f "${'$'}CAND_AIMDO/aimdo.so" ]]; then
+                    AIMDO_DIR="${'$'}CAND_AIMDO"
+                fi
+            fi
+
+            EXTRA_LD="${'$'}APP_DIR/native"
+            [[ -n "${'$'}TORCH_LIB" ]] && EXTRA_LD="${'$'}EXTRA_LD:${'$'}TORCH_LIB"
+            [[ -n "${'$'}AIMDO_DIR" ]] && EXTRA_LD="${'$'}EXTRA_LD:${'$'}AIMDO_DIR"
+            export LD_LIBRARY_PATH="${'$'}EXTRA_LD:${'$'}{LD_LIBRARY_PATH:-}"
+
+            JVM_OPTS=("-Xmx3g" "-Dquirky.root.dir=${'$'}APP_DIR" "-Dquirky.custom_nodes.dir=${'$'}APP_DIR/custom_nodes" "-Dquirky.native.dir=${'$'}APP_DIR/native")
+            [[ -n "${'$'}TORCH_LIB" ]] && JVM_OPTS+=("-Dquirky.torch.lib=${'$'}TORCH_LIB")
+            [[ -n "${'$'}AIMDO_DIR" ]] && JVM_OPTS+=("-Dquirky.aimdo.dir=${'$'}AIMDO_DIR")
+
+            exec java "${'$'}{JVM_OPTS[@]}" -cp "${'$'}APP_DIR/lib/*" ai.quirkyui.app.MainKt "${'$'}@"
+            """.trimIndent() + "\n"
+        )
+        launcher.setExecutable(true)
+    }
+}
+
+val packageLinuxTar by tasks.registering(Tar::class) {
+    group = "distribution"
+    description = "Builds release archive quirky-app/build/distributions/quirkyui-<version>-linux-x86_64.tar.gz"
+    dependsOn(stageLinuxDist)
+    archiveBaseName.set("quirkyui")
+    archiveVersion.set(project.version.toString())
+    archiveClassifier.set("linux-x86_64")
+    archiveExtension.set("tar.gz")
+    compression = Compression.GZIP
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    from(layout.buildDirectory.dir("distributions")) {
+        include("quirkyui-${project.version}-linux-x86_64/**")
     }
 }

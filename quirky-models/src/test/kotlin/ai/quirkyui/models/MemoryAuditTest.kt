@@ -60,9 +60,10 @@ class MemoryAuditTest {
 
     @Test
     fun `MOSS-Image + Qwen35 + Flux2Vae multi-cycle RAM and VRAM stays bounded`() {
-        val mossFile = File("/home/levzzz/ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors")
-        val qwen35File = File("/home/levzzz/ComfyUI/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors")
-        val flux2VaeFile = File("/home/levzzz/ComfyUI/models/vae/flux2-vae.safetensors")
+        val comfyModels = File(System.getProperty("user.home"), "ComfyUI/models")
+        val mossFile = File(comfyModels, "diffusion_models/moss_image_sft_int8_convrot.safetensors")
+        val qwen35File = File(comfyModels, "text_encoders/qwen3.5_9b_int8_convrot.safetensors")
+        val flux2VaeFile = File(comfyModels, "vae/flux2-vae.safetensors")
         if (!mossFile.isFile || !qwen35File.isFile || !flux2VaeFile.isFile || !TorchRuntime.cudaAvailable) return
 
         AimdoManager.init(0)

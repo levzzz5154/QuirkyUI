@@ -30,9 +30,51 @@ val buildNative by tasks.registering(Exec::class) {
     )
 }
 
+fun resolveSitePackageSubdir(explicitEnvVars: List<String>, subPath: String, markerFile: String): String? {
+    for (envKey in explicitEnvVars) {
+        val raw = System.getenv(envKey)?.takeIf { it.isNotBlank() } ?: continue
+        val f = file(raw)
+        if (f.resolve(markerFile).isFile) return f.absolutePath
+        if (f.resolve("lib").resolve(markerFile).isFile) return f.resolve("lib").absolutePath
+    }
+    val home = System.getProperty("user.home").orEmpty()
+    val roots = buildList {
+        System.getenv("CONDA_PREFIX")?.takeIf { it.isNotBlank() }?.let { add(file(it)) }
+        for (base in listOf("miniconda3", "miniforge3", "mambaforge", "anaconda3")) {
+            val envsDir = file("$home/$base/envs")
+            if (envsDir.isDirectory) {
+                envsDir.listFiles()?.filter { it.isDirectory }?.sortedBy { if (it.name.contains("comfy", true)) 0 else 1 }?.let { addAll(it) }
+            }
+        }
+        add(file("$home/ComfyUI/venv"))
+        add(file("$home/.venv"))
+    }
+    for (envRoot in roots) {
+        val libDir = envRoot.resolve("lib")
+        if (!libDir.isDirectory) continue
+        val pyDirs = libDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("python3.") } ?: continue
+        for (py in pyDirs) {
+            val cand = py.resolve("site-packages").resolve(subPath)
+            if (cand.resolve(markerFile).isFile) return cand.absolutePath
+        }
+    }
+    for (sysCand in listOf("$home/libtorch/lib", "/opt/libtorch/lib", "/usr/local/libtorch/lib", "/usr/local/lib")) {
+        val f = file(sysCand)
+        if (f.resolve(markerFile).isFile) return f.absolutePath
+    }
+    return null
+}
+
+val detectedTorchLibDir: String? by lazy {
+    resolveSitePackageSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", "libtorch.so")
+}
+val detectedAimdoDir: String? by lazy {
+    resolveSitePackageSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", "aimdo.so")
+}
+
 subprojects {
     group = "ai.quirkyui"
-    version = "0.1.0"
+    version = "0.1.0-alpha"
 
     apply(plugin = "org.jetbrains.kotlin.jvm")
     apply(plugin = "org.jetbrains.kotlin.plugin.serialization")
@@ -54,15 +96,14 @@ subprojects {
     }
 
     tasks.withType<Test>().configureEach {
+        dependsOn(rootProject.tasks.named("buildNative"))
         useJUnitPlatform()
         maxHeapSize = "6g"
-        val torchLibDir = System.getenv("QUIRKY_TORCH_LIB")
-            ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib"
-        val aimdoDir = System.getenv("QUIRKY_AIMDO_DIR")
-            ?: "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo"
+        val torchLibDir = detectedTorchLibDir
+        val aimdoDir = detectedAimdoDir
         systemProperty("quirky.native.dir", nativeBuildDir.asFile.absolutePath)
-        systemProperty("quirky.torch.lib", torchLibDir)
-        systemProperty("quirky.aimdo.dir", aimdoDir)
+        if (torchLibDir != null) systemProperty("quirky.torch.lib", torchLibDir)
+        if (aimdoDir != null) systemProperty("quirky.aimdo.dir", aimdoDir)
         environment("LD_LIBRARY_PATH", listOfNotNull(
             nativeBuildDir.asFile.absolutePath,
             torchLibDir,

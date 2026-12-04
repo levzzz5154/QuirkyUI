@@ -20,17 +20,14 @@ class CoreEngineTest {
         val vaes = FolderPaths.listFiles("vae")
         val encoders = FolderPaths.listFiles("text_encoders")
         println("Found checkpoints=${checkpoints.size}, diffusion=${diffusion.size}, vaes=${vaes.size}, text_encoders=${encoders.size}")
-        if (File("/home/levzzz/ComfyUI/models").isDirectory) {
-            assertTrue(checkpoints.any { it.contains("NoobAI") || it.contains("rouwei") })
-            assertTrue(diffusion.any { it.contains("anima-base") })
-            assertTrue(vaes.any { it.contains("wan_2.1_vae") })
-            assertTrue(encoders.any { it.contains("qwen_3_06b") })
+        if (File(FolderPaths.comfyUiDir, "models").isDirectory) {
+            assertTrue(checkpoints.isNotEmpty() || diffusion.isNotEmpty() || vaes.isNotEmpty() || encoders.isNotEmpty())
         }
     }
 
     @Test
     fun `test Nodes 1_0 workflow parsing on real ComfyUI default_workflow json`() {
-        val defaultWf = File("/home/levzzz/ComfyUI/default_workflow.json")
+        val defaultWf = File(FolderPaths.comfyUiDir, "default_workflow.json")
         if (!defaultWf.isFile) return
         val wf = WorkflowJson.parseWorkflow(defaultWf.readText())
         assertTrue(wf.nodes.isNotEmpty())

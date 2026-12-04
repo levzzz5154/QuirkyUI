@@ -451,7 +451,7 @@ class Nodes10UiRenderTest {
             state.settings = prevSettings.copy(
                 linkStyle = ai.quirkyui.core.LinkRenderStyle.ORTHOGONAL.name,
                 modelRoots = listOf(
-                    ai.quirkyui.core.ModelRootEntry("/home/levzzz/ComfyUI", ai.quirkyui.core.ModelRootFormat.COMFY.name, enabled = true),
+                    ai.quirkyui.core.ModelRootEntry(ai.quirkyui.core.FolderPaths.comfyUiDir.absolutePath, ai.quirkyui.core.ModelRootFormat.COMFY.name, enabled = true),
                     ai.quirkyui.core.ModelRootEntry("/data/stable-diffusion-webui", ai.quirkyui.core.ModelRootFormat.A1111.name, enabled = true),
                 ),
             )

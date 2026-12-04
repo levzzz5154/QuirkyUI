@@ -46,25 +46,65 @@ object NativeLibraryLoader {
     }
 
     fun findTorchLibDir(): File? {
-        val candidates = listOfNotNull(
+        val explicit = listOfNotNull(
             System.getProperty("quirky.torch.lib"),
             System.getenv("QUIRKY_TORCH_LIB"),
-            "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib",
-            "${System.getProperty("user.home")}/miniconda3/envs/comfyui/lib/python3.12/site-packages/torch/lib",
-        )
-        return candidates.map(::File).firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }
+            System.getenv("QUIRKY_TORCH_DIR")?.let { "$it/lib" },
+            System.getenv("LIBTORCH_HOME")?.let { "$it/lib" },
+            System.getenv("LIBTORCH")?.let { "$it/lib" },
+        ).map(::File)
+        explicit.firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }?.let { return it }
+
+        val home = System.getProperty("user.home").orEmpty()
+        findInPythonEnvs(home, "torch/lib", "libtorch.so")?.let { return it }
+
+        return listOf(
+            File(home, "libtorch/lib"),
+            File("/opt/libtorch/lib"),
+            File("/usr/local/libtorch/lib"),
+            File("/usr/local/lib"),
+        ).firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }
     }
 
     fun findAimdoLib(): File? {
-        val candidates = listOfNotNull(
+        val explicit = listOfNotNull(
             System.getProperty("quirky.aimdo.dir"),
             System.getenv("QUIRKY_AIMDO_DIR"),
-            "/home/levzzz/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo",
-            "${System.getProperty("user.home")}/miniconda3/envs/comfyui/lib/python3.12/site-packages/comfy_aimdo",
-        )
-        for (dir in candidates.map(::File)) {
+        ).map(::File)
+        for (dir in explicit) {
             val so = File(dir, "aimdo.so")
             if (so.isFile) return so
+        }
+        val home = System.getProperty("user.home").orEmpty()
+        findInPythonEnvs(home, "comfy_aimdo", "aimdo.so")?.let { dir ->
+            return File(dir, "aimdo.so")
+        }
+        return null
+    }
+
+    private fun findInPythonEnvs(home: String, subPath: String, markerFile: String): File? {
+        val envRoots = buildList {
+            System.getenv("CONDA_PREFIX")?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+            for (base in listOf("miniconda3", "miniforge3", "mambaforge", "anaconda3")) {
+                val envs = File(home, "$base/envs")
+                if (envs.isDirectory) {
+                    envs.listFiles()
+                        ?.filter { it.isDirectory }
+                        ?.sortedBy { if (it.name.contains("comfy", true)) 0 else 1 }
+                        ?.let { addAll(it) }
+                }
+            }
+            add(File(home, "ComfyUI/venv"))
+            add(File(home, ".venv"))
+        }
+        for (root in envRoots) {
+            val lib = File(root, "lib")
+            if (!lib.isDirectory) continue
+            val pyDirs = lib.listFiles()?.filter { it.isDirectory && it.name.startsWith("python3.") } ?: continue
+            for (py in pyDirs) {
+                val cand = File(py, "site-packages/$subPath")
+                if (File(cand, markerFile).isFile) return cand
+            }
         }
         return null
     }
@@ -73,6 +113,7 @@ object NativeLibraryLoader {
         val candidates = listOfNotNull(
             System.getProperty("quirky.native.dir")?.let { File(it, "libquirky_native.so") },
             System.getenv("QUIRKY_NATIVE_DIR")?.let { File(it, "libquirky_native.so") },
+            File("native/libquirky_native.so"),
             File("native/build/libquirky_native.so"),
             File("../native/build/libquirky_native.so"),
         )

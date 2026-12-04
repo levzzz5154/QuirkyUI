@@ -1,87 +1,119 @@
 # QuirkyUI
 
-A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** clone of ComfyUI (frontend + backend) designed around **Nodes 1.0 (LiteGraph)** workflows, minimal Python dependency, hardware **INT8 W8A8 ConvRot** quantization, **`comfy-aimdo` VBAR offloading**, and hot-reloadable **Kotlin Script (`.quirky.kts`)** + **`.jar` SPI** custom nodes.
+A native **Kotlin + Compose/Skia + LibTorch + `comfy-aimdo`** ComfyUI-compatible desktop node graph and local inference engine for Linux.
 
-## Supported Model Architectures & Quantization
+QuirkyUI works in **two modes**:
+1. **Standalone native engine**: runs ComfyUI-format workflows locally on your GPU (or CPU) with zero Python interpreter overhead — using a thin C++20/CUDA JNI bridge to LibTorch, native INT8 W8A8 ConvRot & FP8 kernels, and optional `comfy-aimdo` VBAR virtual VRAM streaming.
+2. **Native desktop client for ComfyUI (`--connect`)**: connects the Compose + Skia Nodes 1.0 desktop frontend directly to any vanilla ComfyUI server (`http://127.0.0.1:8188` or remote).
 
-- **MOSS-Image (INT8 W8A8 ConvRot + `comfy-aimdo` VBAR Offloading)**
-  - 42-layer single-stream DiT (`TextEmbedder` + 2 `TextBlock`s, 4D `(r,f,h,w)` split-half RoPE, `situ`, `ModelSamplingDiscreteFlow(shift=5.0)`), **Qwen3.5-9B INT8-ConvRot** hybrid text encoder (24 GatedDeltaNet + 8 GatedAttention layers with native C++ chunked gated-delta rule), and **Flux 2 VAE** (BN denorm `eps=1e-4` + 2×2 unpatchify `128ch → 32ch`).
-  - Streams layers cleanly over `comfy-aimdo` VBAR virtual memory on 12 GB VRAM GPUs without OOM.
-- **Anima (BF16 & INT8 W8A8 ConvRot)**
-  - Qwen3-0.6B GQA text encoder, 6-layer `LLMAdapter`, 28-block Cosmos `MiniTrainDIT` (AdaLN-LoRA + 3D VideoRoPE, `ModelSamplingDiscreteFlow(shift=3.0)`), and Wan 2.1 3D Causal VAE.
-- **SDXL (EPS & v-prediction + ZSNR + Kohya LoRA)**
-  - Dual CLIP (`CLIP-L` QuickGELU + `OpenCLIP-G` GELU), OpenAI UNet with 2816-dim ADM conditioning, AutoencoderKL, automatic `v_pred`/`ztsnr` detection, and Kohya LoRA weight patching.
-- **Native INT8 W8A8 ConvRot Engine (`at::_int_mm`)**
-  - Exact `comfy_kitchen` Regular Hadamard rotation ($H_{256} = H_4^{\otimes 4} / 16$), dynamic per-row INT8 activation quantization, hardware INT8 TensorCore GEMM (`at::_int_mm`), and sparse row-wise INT8 embeddings.
+---
+
+## Key Features
+
+### Desktop Frontend & Canvas (Compose + Skia, Nodes 1.0 LiteGraph)
+- **Infinite Skia Canvas**: pan, cursor-anchored scroll zoom, marquee multi-select (`Ctrl+drag` / `Shift+drag`), `Alt+drag` wire cutter, right-click wire menu (`Insert Reroute Here` / `Disconnect Link`), snap-to-grid, and 100-step **Undo / Redo** (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`).
+- **Node & Group Authoring**: inline rename (`F2` / double-click), 10-swatch node & group color pickers, node pinning (`flags.pinned`), key-value Properties editor, Align & Distribute (`L`/`T`/`R`/`B`/`H`/`V`), numeric pill drag-scrubbing, hover tooltips, per-node timing (`1.4s`) & `CACHED` badges, and full **Subgraphs** (convert, dive-in, breadcrumbs, unpack).
+- **Workspace & Queue UX**: interactive bottom-right Skia **Minimap**, `Ctrl+F` Find-in-Graph, **Multi-Tab Open Workflows** (top tab bar + `OPEN WORKFLOWS` sidebar section), Missing Nodes warning dialog, Export LiteGraph JSON & **Export API JSON**, **Queue Front**, **Auto-Queue**, live expandable Queue job list, drag-and-drop PNG workflow loading, and a built-in **Full-Resolution Mask Editor**.
+- **Native Frontend Extension API (`QuirkyUiExtension`)**: custom Compose node UIs loaded from `.jar` plugins (e.g., interactive Bounding Box Editor, `rgthree` Fast Groups Bypasser / Image Comparer / Display Any, `PreviewAny`, `Reroute`, `Note`, `MarkdownNote`).
+
+### Execution Engine v2, Models & Quantization
+- **ComfyUI Execution Engine v2**: demand-driven DAG evaluation with `IS_CHANGED` cache invalidation, lazy inputs (`checkLazyStatus`), `ExecutionBlocker`, `INPUT_IS_LIST` / `OUTPUT_IS_LIST`, dynamic runtime `expand`, `VALIDATE_INPUTS`, native `{a|b|{c|d}}` dynamic prompts, and configurable Classic / LRU / None cache policies.
+- **Built-in Model Stacks**:
+  - **SDXL** (EPS & v-prediction + ZSNR, Dual CLIP-L / OpenCLIP-G, AutoencoderKL)
+  - **Anima** (BF16 & INT8 W8A8 ConvRot, Qwen3-0.6B + LLMAdapter, Cosmos `MiniTrainDIT`, Wan 2.1 VAE)
+  - **MOSS-Image** (INT8 W8A8 ConvRot 42-layer DiT, Qwen3.5-9B hybrid GatedDeltaNet + GatedAttention, Flux 2 VAE, `comfy-aimdo` VBAR streaming)
+  - **Krea 2** (SingleStreamDiT INT8-ConvRot + Qwen3-VL-4B + Wan 2.1 VAE)
+  - **Microraptor / Nanosaur2** (via bundled plugin)
+- **Quantization, LoRAs & Prompting**:
+  - Native **INT8 W8A8 ConvRot** (`at::_int_mm` + fused CUDA kernels) and **FP8 Linear** (`at::_scaled_mm` on SM89+ CUDA with universal fallback)
+  - Pure-Kotlin **GGUF v2/v3** reader & block dequantizer (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`)
+  - **LyCORIS** adapter support: LoRA (2D/Conv2d), **DoRA**, **LoHa**, **LoKr**, and `diff`/`diff_b` patches
+  - **Textual Inversion** (`embedding:<name>`), `CLIPSetLastLayer` (CLIP-skip), and **TAESD** neural live previews (with automatic Fast RGB fallback)
+- **Samplers, Schedulers & Nodes**:
+  - **37 built-in samplers**, **13 built-in schedulers**, regional/scheduled conditioning, and inpaint `noiseMask` blending
+  - **130+ built-in core nodes** + **19 bundled Kotlin plugin packs** (`custom_nodes/*.jar`, ~290+ nodes total) + hot-reloadable `*.quirky.kts` scripts
+- **ComfyUI HTTP / WebSocket Server API**:
+  - Dual `/` and `/api/*` routes (`/prompt`, `/object_info`, `/queue`, `/history`, `/view` with `preview=` & `channel=`, `/upload/*`, `/models`, `/features`, `/users`, `/userdata`, `/settings`, `/view_metadata/{folder}`, `/jobs`, `/internal/*`, `/ws` with `progress_state`, `feature_flags`, and `PREVIEW_IMAGE_WITH_METADATA`).
+
+---
 
 ## Verified GPU Benchmarks (RTX 4070 SUPER 12 GB)
 
 | Pipeline | Resolution / Steps | Precision & Offload | Time |
 | --- | --- | --- | --- |
-| **SDXL v-pred + ZSNR** (`rouwei_080_vpred_fp16`) | 1024×1024, 20 steps | FP16/BF16 + `VramCoordinator` | **8.5 s** (12.0 s cold) |
-| **Anima Base** (`anima-base-v1.0`) | 512×512, 8 steps | BF16 + `VramCoordinator` | **7.6 s** |
-| **Anima INT8-ConvRot** (`anima-int8-convrot`, 426 layers) | 768×768, 12 steps | Fused CUDA INT8 W8A8 ConvRot (`at::_int_mm`) | **6.8–7.9 s** (**1.76×** faster linear vs BF16) |
-| **MOSS-Image INT8-ConvRot** (`moss_image_sft_int8_convrot` + `qwen3.5_9b_int8_convrot` + `flux2-vae`) | 768×768, 12 steps | Fused CUDA INT8 W8A8 ConvRot + **`comfy-aimdo` VBAR** | **15.3 s** (`1.04 it/s` sampling) |
+| **SDXL v-pred + ZSNR** | 1024×1024, 20 steps | FP16/BF16 + `VramCoordinator` | **8.5 s** |
+| **Anima Base** | 512×512, 8 steps | BF16 + `VramCoordinator` | **7.6 s** |
+| **Anima INT8-ConvRot** | 768×768, 12 steps | Fused CUDA INT8 W8A8 ConvRot (`at::_int_mm`) | **6.8–7.9 s** |
+| **MOSS-Image INT8-ConvRot** | 768×768, 12 steps | Fused CUDA INT8 W8A8 ConvRot + `comfy-aimdo` VBAR | **15.3 s** |
 
-## Architecture
+---
 
-| Module | Responsibility |
-| --- | --- |
-| `native/` | Thin C++20 JNI bridge (`libquirky_native.so`) linking directly against local LibTorch (`ATen` + CUDA + SDPA + `at::_int_mm` INT8 ConvRot + native `chunkGatedDeltaRule`) and `dlopen`ing `comfy-aimdo` (`aimdo.so`) with POSIX `mmap` safetensors loading and zero-copy `vbarStageTensor` staging |
-| `quirky-torch/` | Idiomatic Kotlin `Tensor`, `DType`, `Device`, deterministic RAII `tensorScope { ... }`, `SafetensorsFile`, `AimdoManager`, `ModelVbar`, and `VramCoordinator` |
-| `quirky-core/` | Content-addressed caching DAG `ExecutionEngine`, `NodeRegistry` + `quirkyNode { ... }` DSL, `FolderPaths` (reusing `/home/levzzz/ComfyUI/models` + `extra_model_paths.yaml`), Nodes 1.0 LiteGraph JSON codec (with Reroute, Bypass, Mute), and ComfyUI PNG `prompt`/`workflow` metadata codec |
-| `quirky-models/` | Pure Kotlin + LibTorch inference stacks: CLIP BPE / Qwen BPE / Qwen3.5 (with `<think>` special tokens) / T5 Unigram tokenizers, `KSamplerEngine` (`Euler`, `EulerA`, `Heun`, `DPM++ 2M`, `LCM`; `EPS`, `V_PREDICTION` + `ZSNR`, `DiscreteFlow`), **SDXL**, **Anima**, and **MOSS-Image** |
-| `quirky-nodes/` | 22 standard ComfyUI-compatible nodes (`CheckpointLoaderSimple`, `UNETLoader`, `CLIPLoader`, `VAELoader`, `LoraLoader`, `CLIPTextEncode`, `CLIPTextEncodeSDXL`, `EmptyLatentImage`, `EmptySD3LatentImage`, `EmptyFlux2LatentImage`, `KSampler`, `ModelSamplingDiscrete`, `ModelSamplingAuraFlow`, `VAEDecode`, `VAEEncode`, `SaveImage`, `PreviewImage`, `LoadImage`, etc.) + hot-reloadable `.quirky.kts` & `.jar` SPI plugin loader |
-| `quirky-server/` | ComfyUI-compatible Ktor HTTP + WebSocket server (`/prompt`, `/object_info`, `/queue`, `/history`, `/view`, `/upload/image`, `/models`, `/system_stats`, `/interrupt`, `/free`, `/quirky/reload_custom_nodes`, `/ws` with binary JPEG latent previews) |
-| `quirky-ui/` | Compose Multiplatform + Skia **Nodes 1.0 (LiteGraph)** desktop frontend: infinite pan/zoom canvas, cubic Bezier wires, color-coded typed slots, inline widgets, groups, reroutes, double-click node search, right-click context menus, live image previews, built-in templates (MOSS-Image INT8, Anima, SDXL v-pred, SDXL + KTS), and classic floating queue/history panel |
-| `quirky-app/` | Unified desktop & headless launcher (runs embedded Ktor server by default, or connects to remote/vanilla ComfyUI) |
+## Requirements (Linux x86_64)
+
+- **JDK 21+**
+- **CMake 3.22+** & **C++20 compiler** (`g++` / `clang++`) when building from source
+- **LibTorch (C++11 ABI)** — either standalone [LibTorch](https://pytorch.org/get-started/locally/) or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`)
+- **Optional**: NVIDIA CUDA Toolkit (`nvcc`) for fused INT8 CUDA kernels + `comfy-aimdo` (`aimdo.so`) for virtual VRAM streaming
+
+> QuirkyUI automatically detects an existing `~/ComfyUI` installation and reads `extra_model_paths.yaml` (configurable under **Settings → Paths**) so you never need to duplicate model files.
+
+---
 
 ## Quick Start
 
-### 1. Run Desktop App (with embedded Kotlin + LibTorch + `aimdo` backend)
+### 1. Run Desktop App (embedded native server)
 ```bash
+./quirkyui.sh
+# or directly via Gradle:
 ./gradlew :quirky-app:run
 ```
 
-### 2. Connect Compose+Skia UI to Vanilla ComfyUI (or a remote QuirkyUI server)
+### 2. Connect Native Desktop UI to Vanilla ComfyUI (or remote server)
 ```bash
-./gradlew :quirky-app:run --args="--connect http://127.0.0.1:8188"
+./quirkyui.sh --connect http://127.0.0.1:8188
 ```
 
 ### 3. Run Headless ComfyUI-Compatible Server
 ```bash
-./gradlew :quirky-app:run --args="--headless --host 127.0.0.1 --port 8189"
+./quirkyui.sh --headless --host 127.0.0.1 --port 8189
 ```
 
-### 4. Run Full Build & Verification Suite (native C++, Kotlin unit/server/UI tests, and real GPU pipelines)
+### 4. Build a Distributable Linux Release Archive
 ```bash
-./gradlew build --no-daemon
+./gradlew :quirky-app:packageLinuxTar
+# Produces: quirky-app/build/distributions/quirkyui-0.1.0-alpha-linux-x86_64.tar.gz
+```
+Extract and run `bin/quirkyui` (set `QUIRKY_TORCH_DIR=/path/to/libtorch` if LibTorch is not in a standard Python/Conda/system path).
+
+### 5. Run Verification Test Suite
+```bash
+./gradlew :quirky-torch:test :quirky-core:test :quirky-models:test --tests "ai.quirkyui.models.QuantLoraTiTest" :quirky-nodes:test :quirky-server:test :quirky-plugins:test :quirky-ui:test
 ```
 
-## Hot-Reloadable Custom Nodes (`.quirky.kts` & `.jar` SPI)
+---
 
-Drop any `*.quirky.kts` file in `custom_nodes/` (see `custom_nodes/color_grade.quirky.kts`) — QuirkyUI watches the folder via `WatchService` and hot-reloads nodes automatically on save:
+## Project Structure
 
-```kotlin
-node("MyCustomNode") {
-    displayName = "My Custom Node"
-    category = "custom"
-    input("image", "IMAGE")
-    floatInput("gain", default = 1.2, min = 0.0, max = 3.0, step = 0.05)
-    output("IMAGE", "IMAGE")
-    execute { inp ->
-        val img = inp.require<ImageBatch>("image")
-        val gain = inp.double("gain", 1.2)
-        val out = untrackedScope { (img.tensor * gain).clamp(0.0, 1.0).cpu() }
-        NodeResult(listOf(ImageBatch(out)))
-    }
-}
-```
+| Module | Responsibility |
+| --- | --- |
+| `native/` | C++20/CUDA JNI bridge (`libquirky_native.so`) for LibTorch, INT8 ConvRot, FP8 `_scaled_mm`, `chunkGatedDeltaRule`, POSIX `mmap`, and `comfy-aimdo` VBAR |
+| `quirky-torch/` | Kotlin `Tensor`, RAII `tensorScope`, `SafetensorsFile`, `GgufFile`, `AimdoManager`, `VramCoordinator` |
+| `quirky-core/` | Execution Engine v2, `NodeRegistry`, `FolderPaths`, `QuirkyRuntimeSettings`, LiteGraph JSON & PNG metadata codecs |
+| `quirky-models/` | Tokenizers, 37 samplers / 13 schedulers, `LycorisCodec`, `TextualInversion`, `TaesdPreviewDecoder`, SDXL, Anima, MOSS-Image, Krea 2 |
+| `quirky-nodes/` | 130+ built-in ComfyUI nodes + `.quirky.kts` / `.jar` SPI `CustomNodeManager` |
+| `quirky-plugins/` | 19 modular `QuirkyPlugin` / `QuirkyUiExtension` packs compiled to `custom_nodes/*.jar` |
+| `quirky-server/` | Ktor HTTP + WebSocket server with `/` and `/api/*` ComfyUI API parity |
+| `quirky-ui/` | Compose Multiplatform + Skia Nodes 1.0 canvas, overlays, MaskEditor, and `QuirkyUiExtension` registry |
+| `quirky-app/` | Desktop + headless launcher and Linux release packager |
 
-Compiled `.jar` plugins implementing `ai.quirkyui.nodes.scripting.QuirkyPlugin` (via `META-INF/services/ai.quirkyui.nodes.scripting.QuirkyPlugin`) dropped into `custom_nodes/` are also automatically loaded.
+---
 
-## Environment Overrides
+## Known Limitations (`v0.1.0-alpha`)
+- **Platform**: Linux x86_64 only (NVIDIA CUDA + CPU fallback); Windows/macOS and ROCm/Metal are not yet supported.
+- **Native Model Coverage**: SDXL, Anima, MOSS-Image, Krea 2, and Microraptor are implemented natively. Flux.1, SD 1.5, ControlNet, IP-Adapter, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
+- **Custom Nodes**: Embedded mode loads Kotlin `.quirky.kts` scripts and `.jar` plugins rather than Python `*.py` custom nodes. See [docs/COMFYUI_GAPS.md](docs/COMFYUI_GAPS.md) for the full parity audit.
 
-- `QUIRKY_COMFYUI_DIR` — Path to existing ComfyUI install (defaults to `~/ComfyUI`)
-- `QUIRKY_TORCH_DIR` / `QUIRKY_TORCH_LIB` — Path to local PyTorch / LibTorch libraries
-- `QUIRKY_AIMDO_DIR` — Path to `comfy_aimdo` directory containing `aimdo.so`
+---
+
+## License
+Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

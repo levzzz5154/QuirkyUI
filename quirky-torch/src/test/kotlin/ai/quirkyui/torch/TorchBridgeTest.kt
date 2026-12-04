@@ -276,7 +276,7 @@ class TorchBridgeTest {
 
     @Test
     fun `test mmap safetensors loading on local Anima weights`() {
-        val file = File("/home/levzzz/ComfyUI/models/diffusion_models/anima-base-v1.0.safetensors")
+        val file = File(System.getProperty("user.home"), "ComfyUI/models/diffusion_models/anima-base-v1.0.safetensors")
         if (!file.isFile) return
         SafetensorsFile(file).use { st ->
             assertTrue("net.x_embedder.proj.1.weight" in st.keys)

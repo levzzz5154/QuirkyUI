@@ -44,7 +44,7 @@ class ModelsEndToEndTest {
 
     @Test
     fun `test real SDXL v-pred 1024x1024 end-to-end GPU image generation`() {
-        val ckptFile = File("/home/levzzz/ComfyUI/models/checkpoints/rouwei_080_vpred_fp16.safetensors")
+        val ckptFile = File(System.getProperty("user.home"), "ComfyUI/models/checkpoints/rouwei_080_vpred_fp16.safetensors")
         if (!ckptFile.isFile || !TorchRuntime.cudaAvailable) return
 
         val t0 = System.currentTimeMillis()
@@ -85,9 +85,9 @@ class ModelsEndToEndTest {
 
     @Test
     fun `test real Anima INT8-ConvRot W8A8 end-to-end GPU image generation`() {
-        val animaInt8File = File("/home/levzzz/ComfyUI/models/diffusion_models/anima-int8-convrot.safetensors")
-        val qwenFile = File("/home/levzzz/ComfyUI/models/text_encoders/qwen_3_06b_base.safetensors")
-        val vaeFile = File("/home/levzzz/ComfyUI/models/vae/wan_2.1_vae.safetensors")
+        val animaInt8File = File(System.getProperty("user.home"), "ComfyUI/models/diffusion_models/anima-int8-convrot.safetensors")
+        val qwenFile = File(System.getProperty("user.home"), "ComfyUI/models/text_encoders/qwen_3_06b_base.safetensors")
+        val vaeFile = File(System.getProperty("user.home"), "ComfyUI/models/vae/wan_2.1_vae.safetensors")
         if (!animaInt8File.isFile || !qwenFile.isFile || !vaeFile.isFile || !TorchRuntime.cudaAvailable) return
 
         val t0 = System.currentTimeMillis()
@@ -133,9 +133,9 @@ class ModelsEndToEndTest {
 
     @Test
     fun `test Anima 1024x1024 INT8-ConvRot + Comfy Kitchen Attention speed and quality`() {
-        val animaInt8File = File("/home/levzzz/ComfyUI/models/diffusion_models/anima-int8-convrot.safetensors")
-        val qwenFile = File("/home/levzzz/ComfyUI/models/text_encoders/qwen_3_06b_base.safetensors")
-        val vaeFile = File("/home/levzzz/ComfyUI/models/vae/wan_2.1_vae.safetensors")
+        val animaInt8File = File(System.getProperty("user.home"), "ComfyUI/models/diffusion_models/anima-int8-convrot.safetensors")
+        val qwenFile = File(System.getProperty("user.home"), "ComfyUI/models/text_encoders/qwen_3_06b_base.safetensors")
+        val vaeFile = File(System.getProperty("user.home"), "ComfyUI/models/vae/wan_2.1_vae.safetensors")
         if (!animaInt8File.isFile || !qwenFile.isFile || !vaeFile.isFile || !TorchRuntime.cudaAvailable) return
 
         val te = AnimaLoader.loadQwen3TextEncoder(qwenFile)
@@ -204,9 +204,9 @@ class ModelsEndToEndTest {
 
     @Test
     fun `test real MOSS-Image INT8-ConvRot + Qwen3_5-9B + Flux2 VAE with aimdo VBAR offloading`() {
-        val mossFile = File("/home/levzzz/ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors")
-        val qwen35File = File("/home/levzzz/ComfyUI/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors")
-        val flux2VaeFile = File("/home/levzzz/ComfyUI/models/vae/flux2-vae.safetensors")
+        val mossFile = File(System.getProperty("user.home"), "ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors")
+        val qwen35File = File(System.getProperty("user.home"), "ComfyUI/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors")
+        val flux2VaeFile = File(System.getProperty("user.home"), "ComfyUI/models/vae/flux2-vae.safetensors")
         if (!mossFile.isFile || !qwen35File.isFile || !flux2VaeFile.isFile || !TorchRuntime.cudaAvailable) return
 
         val t0 = System.currentTimeMillis()
@@ -254,9 +254,9 @@ class ModelsEndToEndTest {
 
     @Test
     fun `test MOSS-Image 1024x1024 INT8-ConvRot speed and quality`() {
-        val mossFile = File("/home/levzzz/ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors")
-        val qwen35File = File("/home/levzzz/ComfyUI/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors")
-        val flux2VaeFile = File("/home/levzzz/ComfyUI/models/vae/flux2-vae.safetensors")
+        val mossFile = File(System.getProperty("user.home"), "ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors")
+        val qwen35File = File(System.getProperty("user.home"), "ComfyUI/models/text_encoders/qwen3.5_9b_int8_convrot.safetensors")
+        val flux2VaeFile = File(System.getProperty("user.home"), "ComfyUI/models/vae/flux2-vae.safetensors")
         if (!mossFile.isFile || !qwen35File.isFile || !flux2VaeFile.isFile || !TorchRuntime.cudaAvailable) return
 
         val te = MossLoader.loadQwen35TextEncoder(qwen35File)

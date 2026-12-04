@@ -6,7 +6,7 @@ import java.io.File
 
 /**
  * Resolves model, input, output, temp, tokenizer, and custom-node directories.
- * Automatically reuses a local ComfyUI installation (`/home/levzzz/ComfyUI` by default)
+ * Automatically reuses a local ComfyUI installation (`~/ComfyUI` by default)
  * and parses its `extra_model_paths.yaml` without duplicating any model weights.
  */
 object FolderPaths {
