@@ -1067,7 +1067,10 @@ class GraphEditorState(
             h += customBodyH
         }
         val suppressDefaultPreview = renderer?.suppressesDefaultPreview(node) == true
-        if (!suppressDefaultPreview && (node.previewImages.isNotEmpty() || node.livePreview != null || node.type == "SaveImage" || node.type == "PreviewImage")) {
+        val isPreviewNode = node.type in setOf(
+            "SaveImage", "PreviewImage", "SigmasPreview", "DetailDaemonGraphSigmasNode", "MaskPreview",
+        )
+        if (!suppressDefaultPreview && (node.previewImages.isNotEmpty() || node.livePreview != null || isPreviewNode)) {
             h += 200f
         }
         return max(58f, h + 3f)
@@ -2845,11 +2848,29 @@ class GraphEditorState(
     }
 
     fun openSavedWorkflow(name: String, viewportW: Float = 1280f, viewportH: Float = 760f) {
+        // If this workflow is already open in a tab, switch directly to it!
+        val existingIdx = workflowTabs.indexOfFirst { tab ->
+            val tabName = if (tab === workflowTabs.getOrNull(activeTabIndex)) currentWorkflowName else tab.name
+            tabName.equals(name, ignoreCase = true)
+        }
+        if (existingIdx >= 0) {
+            switchWorkflowTab(existingIdx)
+            statusMessage = "Switched to open workflow '$name'"
+            return
+        }
         scope.launch {
             val text = client.loadWorkflowJson(name)
             if (text != null) {
                 runCatching {
-                    loadLiteGraphWorkflow(WorkflowJson.parseWorkflow(text))
+                    val parsed = WorkflowJson.parseWorkflow(text)
+                    val currentIsBlankUntitled = nodes.isEmpty() && currentWorkflowName == "untitled.json"
+                    if (!currentIsBlankUntitled) {
+                        snapshotActiveTab()
+                        val tab = WorkflowTabSession(id = "tab-${nextTabSeq++}", name = name)
+                        workflowTabs.add(tab)
+                        activeTabIndex = workflowTabs.lastIndex
+                    }
+                    loadLiteGraphWorkflow(parsed)
                     currentWorkflowName = name
                     syncActiveTabMeta()
                     fitView(viewportW, viewportH)

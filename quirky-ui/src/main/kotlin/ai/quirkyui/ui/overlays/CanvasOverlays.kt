@@ -454,7 +454,10 @@ fun MissingNodesDialogOverlay(state: GraphEditorState) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0x99000000))
-            .clickable { state.showMissingNodesDialog = false },
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { state.showMissingNodesDialog = false },
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -553,7 +556,10 @@ fun NodePropertiesDialogOverlay(state: GraphEditorState) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0x88000000))
-            .clickable { close() },
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { close() },
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),

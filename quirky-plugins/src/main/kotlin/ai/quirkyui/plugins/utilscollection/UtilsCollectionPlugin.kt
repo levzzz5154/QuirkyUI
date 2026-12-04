@@ -317,7 +317,72 @@ class UtilsCollectionPlugin : QuirkyPlugin {
                 NodeResult(listOf(out))
             }
         },
+
+        ucSwitchInverseNode("UC_SwitchInverseNode", "Switch (Inverse)", soft = false),
+        ucSwitchInverseNode("ComfySwitchInverseNode", "Switch (Inverse) (Legacy)", soft = false),
+        ucSwitchInverseNode("UC_SoftSwitchInverseNode", "Soft Switch (Inverse)", soft = true),
+        ucSwitchInverseNode("ComfySoftSwitchInverseNode", "Soft Switch (Inverse) (Legacy)", soft = true),
+
+        quirkyNode("UC_SigmaRescale") {
+            displayName = "Sigma Rescale"
+            category = "UtilsCollection/sigmas"
+            input("sigmas", "SIGMAS")
+            floatInput("start_sigma", default = 1.0, min = 0.0, max = 1000.0, step = 0.01)
+            floatInput("end_sigma", default = 0.0, min = 0.0, max = 1000.0, step = 0.01)
+            output("Sigmas", "SIGMAS")
+            execute { inp ->
+                val s = inp.require<SigmasSpec>("sigmas")
+                val arr = s.sigmas.copyOf()
+                if (arr.size >= 2) {
+                    val mn = arr.minOrNull()?.toDouble() ?: 0.0
+                    val mx = arr.maxOrNull()?.toDouble() ?: 1.0
+                    val span = (mx - mn).takeIf { abs(it) > 1e-12 } ?: 1.0
+                    val startS = inp.double("start_sigma", 1.0)
+                    val endS = inp.double("end_sigma", 0.0)
+                    for (i in arr.indices) {
+                        arr[i] = (((arr[i] - mn) / span) * (startS - endS) + endS).toFloat()
+                    }
+                }
+                NodeResult(listOf(SigmasSpec(arr, s.denoise)))
+            }
+        },
+
+        quirkyNode("UC_DiscardPenultimateSigma") {
+            displayName = "Discard Penultimate Sigma"
+            category = "UtilsCollection/sigmas"
+            input("sigmas", "SIGMAS")
+            output("Sigmas", "SIGMAS")
+            execute { inp ->
+                val s = inp.require<SigmasSpec>("sigmas")
+                val out = if (s.sigmas.size > 2) {
+                    val res = FloatArray(s.sigmas.size - 1)
+                    for (i in 0 until s.sigmas.size - 2) res[i] = s.sigmas[i]
+                    res[res.lastIndex] = s.sigmas.last()
+                    res
+                } else s.sigmas.copyOf()
+                NodeResult(listOf(SigmasSpec(out, s.denoise)))
+            }
+        },
     )
+
+    private fun ucSwitchInverseNode(classType: String, title: String, soft: Boolean): NodeDefinition = quirkyNode(classType) {
+        displayName = title
+        category = "UtilsCollection/logic"
+        boolInput("switch", default = false)
+        input("on_true", "*", required = !soft, lazy = true)
+        input("on_false", "*", required = !soft, lazy = true)
+        output("output", "*")
+        checkLazyStatus { inp, needed ->
+            val pick = if (inp.bool("switch", false)) "on_true" else "on_false"
+            if (pick in needed) listOf(pick) else emptyList()
+        }
+        execute { inp ->
+            val sw = inp.bool("switch", false)
+            val chosen = if (sw) inp["on_true"] else inp["on_false"]
+            val fallback = if (chosen == null && soft) (if (sw) inp["on_false"] else inp["on_true"]) else chosen
+            NodeResult(listOf(fallback))
+        }
+    }
 
     private fun ucSystemPromptNode(classType: String, title: String, defaultSys: String): NodeDefinition = quirkyNode(classType) {
         displayName = title

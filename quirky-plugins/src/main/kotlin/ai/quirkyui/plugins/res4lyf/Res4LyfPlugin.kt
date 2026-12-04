@@ -4,6 +4,17 @@ import ai.quirkyui.core.*
 import ai.quirkyui.models.samplers.*
 import ai.quirkyui.nodes.scripting.QuirkyPlugin
 import ai.quirkyui.torch.*
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Font
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import java.io.File
+import javax.imageio.ImageIO
 import kotlin.math.*
 
 /**
@@ -17,6 +28,7 @@ import kotlin.math.*
  */
 class Res4LyfPlugin : QuirkyPlugin {
     override val name: String = "RES4LYF"
+    private val logger = LoggerFactory.getLogger(Res4LyfPlugin::class.java)
     private val ownerId = "plugin:res4lyf"
 
     override fun onLoad() {
@@ -200,27 +212,83 @@ class Res4LyfPlugin : QuirkyPlugin {
         },
 
         quirkyNode("SigmasRescale") {
-            displayName = "Sigmas Rescale"
+            displayName = "Sigmas Rescale (Alias)"
             category = "RES4LYF/sigmas"
             input("sigmas", "SIGMAS")
-            floatInput("start", default = 1.0, min = 0.0, max = 1000.0, step = 0.001)
-            floatInput("end", default = 0.0, min = 0.0, max = 1000.0, step = 0.001)
-            output("SIGMAS", "SIGMAS")
+            floatInput("start", default = 1.0, min = -10000.0, max = 10000.0, step = 0.01)
+            floatInput("end", default = 0.0, min = -10000.0, max = 10000.0, step = 0.01)
+            output("sigmas_rescaled", "SIGMAS")
+            execute { inp -> rescaleSigmasExec(inp) }
+        },
+
+        quirkyNode("Sigmas Rescale") {
+            displayName = "Sigmas Rescale"
+            category = "RES4LYF/sigmas"
+            description = "Linearly rescales a sigma schedule to [start, end] (flips if start < end)."
+            floatInput("start", default = 1.0, min = -10000.0, max = 10000.0, step = 0.01)
+            floatInput("end", default = 0.0, min = -10000.0, max = 10000.0, step = 0.01)
+            input("sigmas", "SIGMAS")
+            output("sigmas_rescaled", "SIGMAS")
+            execute { inp -> rescaleSigmasExec(inp) }
+        },
+
+        quirkyNode("Sigmas Count") {
+            displayName = "Sigmas Count"
+            category = "RES4LYF/sigmas"
+            input("sigmas", "SIGMAS")
+            output("count", "INT")
             execute { inp ->
                 val s = inp.require<SigmasSpec>("sigmas")
-                val arr = s.sigmas.copyOf()
-                if (arr.size >= 2) {
-                    val hi = arr.first().toDouble()
-                    val lo = arr.last().toDouble()
-                    val span = (hi - lo).takeIf { abs(it) > 1e-12 } ?: 1.0
-                    val newStart = inp.double("start", 1.0)
-                    val newEnd = inp.double("end", 0.0)
-                    for (i in arr.indices) {
-                        val norm = (arr[i] - lo) / span
-                        arr[i] = (newEnd + norm * (newStart - newEnd)).toFloat()
+                NodeResult(listOf(s.sigmas.size))
+            }
+        },
+
+        quirkyNode("SigmasPreview") {
+            displayName = "Sigmas Preview (Graph)"
+            category = "RES4LYF/sigmas"
+            description = "Plots a visual sigma schedule curve (step vs. sigma value) and outputs the graph image."
+            isOutputNode = true
+            input("sigmas", "SIGMAS")
+            boolInput("print_as_list", default = false)
+            stringInput("line_color", default = "blue")
+            output("IMAGE", "IMAGE")
+            execute { inp ->
+                val s = inp.require<SigmasSpec>("sigmas")
+                val arr = s.sigmas
+                if (inp.bool("print_as_list", false)) {
+                    val vals = arr.joinToString(", ") { "%.4f".format(it) }
+                    logger.info("SigmasPreview ({} values): [{}]", arr.size, vals)
+                }
+                val colorName = inp.string("line_color", "blue")
+                val img = plotSigmasGraph(arr, colorName)
+                val filename = "SigmasPreview_${System.currentTimeMillis()}.png"
+                val outFile = File(FolderPaths.tempDir, filename)
+                outFile.parentFile?.mkdirs()
+                ImageIO.write(img, "png", outFile)
+
+                val w = img.width
+                val h = img.height
+                val floats = FloatArray(w * h * 3)
+                var idx = 0
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val rgb = img.getRGB(x, y)
+                        floats[idx++] = ((rgb shr 16) and 0xFF) / 255f
+                        floats[idx++] = ((rgb shr 8) and 0xFF) / 255f
+                        floats[idx++] = (rgb and 0xFF) / 255f
                     }
                 }
-                NodeResult(listOf(SigmasSpec(arr, s.denoise)))
+                val tensor = untrackedScope { Tensor.fromFloatArray(floats, 1L, h.toLong(), w.toLong(), 3L) }
+                val ui = buildJsonObject {
+                    put("images", buildJsonArray {
+                        add(buildJsonObject {
+                            put("filename", filename)
+                            put("subfolder", "")
+                            put("type", "temp")
+                        })
+                    })
+                }
+                NodeResult(listOf(ImageBatch(tensor)), ui = ui)
             }
         },
 
@@ -741,6 +809,119 @@ class Res4LyfPlugin : QuirkyPlugin {
                 oldDeriv?.close()
                 if (!x.isClosed) x.close()
             }
+        }
+
+        private fun rescaleSigmasExec(inp: NodeInputs): NodeResult {
+            val s = inp.require<SigmasSpec>("sigmas")
+            val arr = s.sigmas.copyOf()
+            if (arr.size >= 2) {
+                val mn = arr.minOrNull()?.toDouble() ?: 0.0
+                val mx = arr.maxOrNull()?.toDouble() ?: 1.0
+                val span = (mx - mn).takeIf { abs(it) > 1e-12 } ?: 1.0
+                val newStart = inp.double("start", 1.0)
+                val newEnd = inp.double("end", 0.0)
+                for (i in arr.indices) {
+                    arr[i] = (((arr[i] - mn) / span) * (newStart - newEnd) + newEnd).toFloat()
+                }
+            }
+            return NodeResult(listOf(SigmasSpec(arr, s.denoise)))
+        }
+
+        private fun resolveLineColor(raw: String): Color {
+            val c = raw.trim().lowercase()
+            if (c.startsWith("#") && c.length == 7) {
+                runCatching { return Color.decode(c) }
+            }
+            return when (c) {
+                "red", "r" -> Color(239, 68, 68)
+                "green", "g" -> Color(34, 197, 94)
+                "cyan", "c" -> Color(56, 189, 248)
+                "orange" -> Color(249, 115, 22)
+                "yellow", "y" -> Color(250, 204, 21)
+                "purple", "magenta", "m" -> Color(192, 132, 252)
+                "pink" -> Color(244, 114, 182)
+                "white", "w" -> Color(240, 244, 248)
+                else -> Color(76, 154, 255)
+            }
+        }
+
+        fun plotSigmasGraph(sigmas: FloatArray, lineColorName: String = "blue"): BufferedImage {
+            val w = 640
+            val h = 420
+            val img = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+            val g = img.createGraphics()
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+
+            g.color = Color(22, 24, 30)
+            g.fillRect(0, 0, w, h)
+
+            val padL = 64; val padR = 26; val padT = 42; val padB = 46
+            val pw = w - padL - padR
+            val ph = h - padT - padB
+
+            // Plot background
+            g.color = Color(28, 31, 39)
+            g.fillRect(padL, padT, pw, ph)
+
+            val minV = sigmas.minOrNull()?.toDouble() ?: 0.0
+            val maxV = sigmas.maxOrNull()?.toDouble() ?: 1.0
+            val span = (maxV - minV).takeIf { abs(it) > 1e-9 } ?: 1.0
+
+            // Horizontal & vertical grid + Y axis tick labels
+            g.font = Font("Monospaced", Font.PLAIN, 11)
+            for (k in 0..4) {
+                val y = padT + (ph * k) / 4
+                g.color = Color(48, 53, 66)
+                g.drawLine(padL, y, padL + pw, y)
+                val v = maxV - span * (k / 4.0)
+                g.color = Color(160, 168, 184)
+                val lbl = if (abs(v) >= 10.0) "%.1f".format(v) else "%.3f".format(v)
+                g.drawString(lbl, 8, y + 4)
+            }
+            val n = sigmas.size
+            val xTicks = min(5, (n - 1).coerceAtLeast(1))
+            for (k in 0..xTicks) {
+                val stepIdx = ((n - 1) * k) / xTicks
+                val x = padL + (pw * k) / xTicks
+                g.color = Color(48, 53, 66)
+                g.drawLine(x, padT, x, padT + ph)
+                g.color = Color(160, 168, 184)
+                g.drawString("$stepIdx", x - 4, padT + ph + 18)
+            }
+
+            // Border
+            g.color = Color(80, 88, 108)
+            g.drawRect(padL, padT, pw, ph)
+
+            // Curve + step dots
+            val curveColor = resolveLineColor(lineColorName)
+            if (n >= 2) {
+                g.color = curveColor
+                g.stroke = BasicStroke(2.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                val xs = IntArray(n) { i -> padL + (pw * i) / (n - 1) }
+                val ys = IntArray(n) { i ->
+                    val norm = ((sigmas[i].toDouble() - minV) / span).coerceIn(0.0, 1.0)
+                    padT + ph - (norm * ph).roundToInt()
+                }
+                for (i in 0 until n - 1) {
+                    g.drawLine(xs[i], ys[i], xs[i + 1], ys[i + 1])
+                }
+                for (i in 0 until n) {
+                    g.fillOval(xs[i] - 3, ys[i] - 3, 6, 6)
+                }
+            }
+
+            // Title & axis labels
+            g.color = Color(230, 234, 242)
+            g.font = Font("SansSerif", Font.BOLD, 14)
+            val stepsCount = (n - 1).coerceAtLeast(0)
+            g.drawString("Sigmas Graph ($stepsCount steps  |  ${"%.3f".format(maxV)} -> ${"%.3f".format(minV)})", padL, 26)
+            g.color = Color(165, 174, 190)
+            g.font = Font("SansSerif", Font.PLAIN, 12)
+            g.drawString("Step Number", padL + pw / 2 - 36, h - 10)
+            g.dispose()
+            return img
         }
     }
 }

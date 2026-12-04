@@ -4,6 +4,7 @@ import ai.quirkyui.ui.state.GraphEditorState
 import ai.quirkyui.ui.state.SidebarTab
 import ai.quirkyui.ui.theme.LiteGraphTheme
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -234,8 +235,8 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
                 SidebarActionChip("Save As", modifier = Modifier.weight(1f)) {
                     state.showSaveAsDialog = true
                 }
-                SidebarActionChip("New", modifier = Modifier.weight(0.8f)) {
-                    state.newBlankWorkflow()
+                SidebarActionChip("New Tab", modifier = Modifier.weight(0.95f)) {
+                    state.newWorkflowTab()
                 }
             }
         }
@@ -264,7 +265,45 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
                 modifier = Modifier.fillMaxSize(),
             ) {
             item {
-                Text("TEMPLATES", color = LiteGraphTheme.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 2.dp, bottom = 2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
+                ) {
+                    Text(
+                        "OPEN WORKFLOWS (${state.workflowTabs.size})",
+                        color = LiteGraphTheme.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "+ New",
+                        color = LiteGraphTheme.AccentBlue,
+                        fontSize = 10.sp,
+                        modifier = Modifier.clickable { state.newWorkflowTab() },
+                    )
+                }
+            }
+            items(state.workflowTabs.indices.toList(), key = { idx -> "open_tab_${state.workflowTabs.getOrNull(idx)?.id ?: idx}" }) { idx ->
+                val tab = state.workflowTabs.getOrNull(idx)
+                if (tab != null) {
+                    val isActive = idx == state.activeTabIndex
+                    val displayName = (if (isActive) state.currentWorkflowName else tab.name).removeSuffix(".json")
+                    SidebarListRow(
+                        title = if (tab.dirty) "● $displayName" else displayName,
+                        badge = if (isActive) "active" else null,
+                        badgeColor = LiteGraphTheme.AccentBlue,
+                        isSelected = isActive,
+                        onDelete = if (state.workflowTabs.size > 1) {
+                            { state.closeWorkflowTab(idx) }
+                        } else null,
+                        onClick = { state.switchWorkflowTab(idx) },
+                    )
+                }
+            }
+
+            item {
+                Text("TEMPLATES", color = LiteGraphTheme.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
             }
             val templates = listOf(
                 "Krea 2 (INT8-ConvRot + Qwen3-VL-4B)" to { state.loadKrea2Template() },
@@ -613,7 +652,10 @@ fun SaveWorkflowDialogOverlay(state: GraphEditorState) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0x88000000))
-            .clickable {
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
                 state.showSaveAsDialog = false
                 state.requestCanvasFocus()
             },
@@ -790,6 +832,7 @@ private fun SidebarListRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .height(26.dp)
             .clip(RoundedCornerShape(4.dp))
             .background(
                 when {
@@ -801,7 +844,7 @@ private fun SidebarListRow(
             .onPointerEvent(PointerEventType.Enter) { hovered = true }
             .onPointerEvent(PointerEventType.Exit) { hovered = false }
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp),
     ) {
         Text(
             text = title,
@@ -824,12 +867,20 @@ private fun SidebarListRow(
         }
         if (onDelete != null && hovered) {
             Spacer(Modifier.width(6.dp))
-            Text(
-                text = "✕",
-                color = LiteGraphTheme.AccentRed,
-                fontSize = 10.sp,
-                modifier = Modifier.clickable(onClick = onDelete).padding(horizontal = 2.dp),
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .clickable(onClick = onDelete),
+            ) {
+                Text(
+                    text = "✕",
+                    color = LiteGraphTheme.AccentRed,
+                    fontSize = 10.sp,
+                    lineHeight = 10.sp,
+                )
+            }
         }
     }
 }

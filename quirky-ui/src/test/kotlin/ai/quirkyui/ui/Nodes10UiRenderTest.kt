@@ -1258,10 +1258,21 @@ class Nodes10UiRenderTest {
             state.focusNodeOnCanvas(ksReloaded.id, 1440f, 820f)
             assertEquals(listOf(ksReloaded.id), state.selectedNodeIds.toList())
 
-            // 8. Render full Skia UI screenshot verifying tabs, minimap, queue panel, timing/cached/pinned/missing badges, and Node Context Menu!
+            // Verify newly ported high-demand nodes exist in /object_info
+            assertTrue("SigmasPreview" in state.schemas, "SigmasPreview (RES4LYF) must be registered")
+            assertTrue("Sigmas Rescale" in state.schemas, "Sigmas Rescale (RES4LYF) must be registered")
+            assertTrue("DetailDaemonGraphSigmasNode" in state.schemas, "DetailDaemonGraphSigmasNode must be registered")
+            assertTrue("ComfySwitchInverseNode" in state.schemas, "ComfySwitchInverseNode must be registered")
+            assertTrue("PrimitiveStringMultiline" in state.schemas, "PrimitiveStringMultiline must be registered")
+            assertTrue("RegexReplace" in state.schemas, "RegexReplace must be registered")
+            assertTrue("PreviewAny" in state.schemas, "PreviewAny must be registered")
+            assertTrue("ResizeMask" in state.schemas, "ResizeMask must be registered")
+
+            // 8. Render full Skia UI screenshot verifying Workflows sidebar (Open Workflows), no context-menu darkening, minimap, and Node Context Menu!
             val w = 1440
             val h = 820
             state.fitView(w.toFloat(), h.toFloat())
+            state.activeSidebarTab = ai.quirkyui.ui.state.SidebarTab.WORKFLOWS
             state.selectedNodeIds.clear()
             state.selectedNodeIds.addAll(listOf(ksReloaded.id, unetReloaded.id))
             val ksScreen = state.worldToScreen(androidx.compose.ui.geometry.Offset(ksReloaded.x + 40f, ksReloaded.y + 40f))
@@ -1281,9 +1292,14 @@ class Nodes10UiRenderTest {
                 ) {
                     Box(Modifier.fillMaxSize().background(LiteGraphTheme.CanvasBg)) {
                         NodeGraphCanvas(state = state, modifier = Modifier.fillMaxSize())
+                        ai.quirkyui.ui.overlays.ComfyLeftSidebar(
+                            state = state,
+                            viewportSize = IntSize(w, h),
+                            modifier = Modifier.align(androidx.compose.ui.Alignment.CenterStart),
+                        )
                         ai.quirkyui.ui.overlays.WorkflowTabBarOverlay(
                             state = state,
-                            modifier = Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(start = 56.dp, top = 12.dp),
+                            modifier = Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(start = 342.dp, top = 12.dp),
                         )
                         ai.quirkyui.ui.overlays.ClassicFloatingQueuePanel(
                             state = state,

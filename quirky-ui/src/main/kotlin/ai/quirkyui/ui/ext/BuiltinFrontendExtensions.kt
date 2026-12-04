@@ -102,6 +102,40 @@ class CoreFrontendNodesExtension : QuirkyUiExtension {
                 outSlot.type = resolved
             }
         },
+        object : NodeUiRenderer {
+            override val nodeTypes: Set<String> = setOf("PreviewAny", "ShowText|pysssss")
+            override fun defaultWidth(classType: String): Float = 280f
+            override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float = 76f
+
+            override fun onExecuted(node: UiNode, uiPayload: JsonObject, state: GraphEditorState) {
+                val arr = uiPayload["text"] as? JsonArray ?: return
+                val joined = arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString("\n")
+                node.extState["previewAny.text"] = joined
+                node.height = maxOf(node.height, state.computeNodeMinHeight(node))
+            }
+
+            @Composable
+            override fun RenderBody(ctx: NodeRenderContext, modifier: Modifier) {
+                val text = (ctx.node.extState["previewAny.text"] as? String)
+                    ?: "(run workflow to preview output)"
+                Box(
+                    modifier = modifier
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .heightIn(min = 64.dp, max = 160.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(LiteGraphTheme.WidgetBg)
+                        .border(1.dp, LiteGraphTheme.WidgetBorder, RoundedCornerShape(5.dp))
+                        .padding(7.dp),
+                ) {
+                    Text(
+                        text = text,
+                        color = if (ctx.node.extState["previewAny.text"] != null) LiteGraphTheme.TextPrimary else LiteGraphTheme.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                    )
+                }
+            }
+        },
     )
 }
 

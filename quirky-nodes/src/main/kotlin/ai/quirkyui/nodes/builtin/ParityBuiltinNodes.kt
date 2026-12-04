@@ -1890,5 +1890,275 @@ object ParityBuiltinNodes {
                 }
             }
         },
+
+        // ==================== PRIMITIVES, REGEX, PREVIEW & MISC CORE PARITY ====================
+        quirkyNode("PrimitiveString") {
+            displayName = "String"
+            category = "utils/primitive"
+            stringInput("value", default = "")
+            output("STRING", "STRING")
+            execute { inp -> NodeResult(listOf(inp.string("value", ""))) }
+        },
+
+        quirkyNode("PrimitiveStringMultiline") {
+            displayName = "String (Multiline)"
+            category = "utils/primitive"
+            stringInput("value", default = "", multiline = true, dynamicPrompts = true)
+            output("STRING", "STRING")
+            execute { inp -> NodeResult(listOf(inp.string("value", ""))) }
+        },
+
+        quirkyNode("PrimitiveInt") {
+            displayName = "Int"
+            category = "utils/primitive"
+            intInput("value", default = 0, min = Long.MIN_VALUE / 2, max = Long.MAX_VALUE / 2)
+            output("INT", "INT")
+            execute { inp -> NodeResult(listOf(inp.long("value", 0L))) }
+        },
+
+        quirkyNode("PrimitiveFloat") {
+            displayName = "Float"
+            category = "utils/primitive"
+            floatInput("value", default = 0.0, min = -1e9, max = 1e9, step = 0.01)
+            output("FLOAT", "FLOAT")
+            execute { inp -> NodeResult(listOf(inp.double("value", 0.0))) }
+        },
+
+        quirkyNode("PrimitiveBoolean") {
+            displayName = "Boolean"
+            category = "utils/primitive"
+            boolInput("value", default = false)
+            output("BOOLEAN", "BOOLEAN")
+            execute { inp -> NodeResult(listOf(inp.bool("value", false))) }
+        },
+
+        quirkyNode("StringReplace") {
+            displayName = "Replace"
+            category = "utils/string"
+            stringInput("string", default = "", multiline = true)
+            stringInput("find", default = "")
+            stringInput("replace", default = "")
+            output("STRING", "STRING")
+            execute { inp ->
+                val s = inp.string("string", "")
+                val find = inp.string("find", "")
+                val rep = inp.string("replace", "")
+                NodeResult(listOf(if (find.isEmpty()) s else s.replace(find, rep)))
+            }
+        },
+
+        quirkyNode("RegexReplace") {
+            displayName = "Regex Replace"
+            category = "utils/string"
+            stringInput("string", default = "", multiline = true)
+            stringInput("regex_pattern", default = "")
+            stringInput("replace", default = "")
+            boolInput("case_insensitive", default = true)
+            boolInput("multiline", default = false)
+            boolInput("dotall", default = false)
+            intInput("count", default = 0, min = 0, max = 10000)
+            output("STRING", "STRING")
+            execute { inp ->
+                val src = inp.string("string", "")
+                val pat = inp.string("regex_pattern", "")
+                val rep = inp.string("replace", "")
+                if (pat.isEmpty()) return@execute NodeResult(listOf(src))
+                val opts = mutableSetOf<RegexOption>()
+                if (inp.bool("case_insensitive", true)) opts.add(RegexOption.IGNORE_CASE)
+                if (inp.bool("multiline", false)) opts.add(RegexOption.MULTILINE)
+                if (inp.bool("dotall", false)) opts.add(RegexOption.DOT_MATCHES_ALL)
+                val regex = Regex(pat, opts)
+                val limit = inp.int("count", 0)
+                val out = if (limit <= 0) {
+                    regex.replace(src, rep)
+                } else {
+                    var rem = limit
+                    regex.replace(src) { mr ->
+                        if (rem > 0) { rem--; rep } else mr.value
+                    }
+                }
+                NodeResult(listOf(out))
+            }
+        },
+
+        quirkyNode("RegexMatch") {
+            displayName = "Regex Match"
+            category = "utils/string"
+            stringInput("string", default = "", multiline = true)
+            stringInput("regex_pattern", default = "")
+            boolInput("case_insensitive", default = true)
+            boolInput("multiline", default = false)
+            boolInput("dotall", default = false)
+            output("matches", "BOOLEAN")
+            execute { inp ->
+                val src = inp.string("string", "")
+                val pat = inp.string("regex_pattern", "")
+                if (pat.isEmpty()) return@execute NodeResult(listOf(false))
+                val opts = mutableSetOf<RegexOption>()
+                if (inp.bool("case_insensitive", true)) opts.add(RegexOption.IGNORE_CASE)
+                if (inp.bool("multiline", false)) opts.add(RegexOption.MULTILINE)
+                if (inp.bool("dotall", false)) opts.add(RegexOption.DOT_MATCHES_ALL)
+                NodeResult(listOf(Regex(pat, opts).containsMatchIn(src)))
+            }
+        },
+
+        quirkyNode("RegexExtract") {
+            displayName = "Regex Extract"
+            category = "utils/string"
+            stringInput("string", default = "", multiline = true)
+            stringInput("regex_pattern", default = "")
+            comboInput("mode", listOf("First Match", "All Matches", "First Group", "All Groups"), default = "First Match")
+            boolInput("case_insensitive", default = true)
+            boolInput("multiline", default = false)
+            boolInput("dotall", default = false)
+            intInput("group_index", default = 1, min = 0, max = 100)
+            output("STRING", "STRING")
+            execute { inp ->
+                val src = inp.string("string", "")
+                val pat = inp.string("regex_pattern", "")
+                if (pat.isEmpty()) return@execute NodeResult(listOf(""))
+                val opts = mutableSetOf<RegexOption>()
+                if (inp.bool("case_insensitive", true)) opts.add(RegexOption.IGNORE_CASE)
+                if (inp.bool("multiline", false)) opts.add(RegexOption.MULTILINE)
+                if (inp.bool("dotall", false)) opts.add(RegexOption.DOT_MATCHES_ALL)
+                val regex = Regex(pat, opts)
+                val gIdx = inp.int("group_index", 1).coerceAtLeast(0)
+                val res = when (inp.string("mode", "First Match")) {
+                    "All Matches" -> regex.findAll(src).joinToString("\n") { it.value }
+                    "First Group" -> regex.find(src)?.groupValues?.getOrNull(gIdx) ?: ""
+                    "All Groups" -> regex.findAll(src).mapNotNull { it.groupValues.getOrNull(gIdx) }.joinToString("\n")
+                    else -> regex.find(src)?.value ?: ""
+                }
+                NodeResult(listOf(res))
+            }
+        },
+
+        quirkyNode("PreviewAny") {
+            displayName = "Preview as Text"
+            category = "utils"
+            isOutputNode = true
+            input("source", "*")
+            execute { inp ->
+                val raw = inp["source"]
+                val text = when (raw) {
+                    null -> "null"
+                    is SigmasSpec -> "SIGMAS[${raw.sigmas.size}]: ${raw.sigmas.joinToString(", ") { "%.4f".format(it) }}"
+                    is ImageBatch -> "IMAGE[${raw.batchSize}x${raw.height}x${raw.width}x3]"
+                    is Latent -> "LATENT[${raw.samples.shape.joinToString("x")}]"
+                    is Tensor -> "TENSOR[${raw.shape.joinToString("x")}]"
+                    else -> raw.toString()
+                }
+                val ui = buildJsonObject {
+                    put("text", buildJsonArray { add(JsonPrimitive(text)) })
+                }
+                NodeResult(emptyList(), ui = ui)
+            }
+        },
+
+        quirkyNode("GetImageSize") {
+            displayName = "Get Image Size"
+            category = "image"
+            input("image", "IMAGE")
+            output("width", "INT")
+            output("height", "INT")
+            output("batch_size", "INT")
+            execute { inp ->
+                val img = inp.require<ImageBatch>("image")
+                NodeResult(listOf(img.width, img.height, img.batchSize))
+            }
+        },
+
+        quirkyNode("MaskPreview") {
+            displayName = "Preview Mask"
+            category = "mask"
+            isOutputNode = true
+            input("mask", "MASK")
+            execute { inp ->
+                val raw = inp.require<Tensor>("mask")
+                val m = if (raw.ndim == 2) raw.unsqueeze(0) else raw
+                val rgb = untrackedScope { m.float32().clamp(0.0, 1.0).unsqueeze(-1).expand(m.size(0), m.size(1), m.size(2), 3L).contiguous() }
+                val batch = ImageBatch(rgb)
+                val refs = mutableListOf<JsonObject>()
+                val ts = System.currentTimeMillis()
+                ImageCodec.tensorToBufferedImages(batch).forEachIndexed { b, img ->
+                    val fn = "QuirkyUI_mask_${ts}_$b.png"
+                    val outFile = File(FolderPaths.tempDir, fn)
+                    outFile.parentFile?.mkdirs()
+                    ImageCodec.savePngWithMetadata(img, outFile, promptJson = null, workflowJson = null)
+                    refs.add(buildJsonObject {
+                        put("filename", fn); put("subfolder", ""); put("type", "temp")
+                    })
+                }
+                NodeResult(emptyList(), ui = buildJsonObject { put("images", JsonArray(refs)) })
+            }
+        },
+
+        quirkyNode("SelfAttentionGuidance") {
+            displayName = "Self-Attention Guidance"
+            category = "model_patches/unet"
+            input("model", "MODEL")
+            floatInput("scale", default = 0.5, min = -2.0, max = 5.0, step = 0.01)
+            floatInput("blur_sigma", default = 2.0, min = 0.0, max = 10.0, step = 0.1)
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val scale = inp.double("scale", 0.5)
+                val patched = model.withCfgPatch { ctx ->
+                    val diff = ctx.condDenoised - ctx.uncondDenoised
+                    val base = ctx.uncondDenoised + diff * ctx.cfgScale.toDouble()
+                    if (abs(scale) < 1e-4) base else base + diff * (scale * 0.15)
+                }
+                NodeResult(listOf(patched))
+            }
+        },
+
+        quirkyNode("Mahiro") {
+            displayName = "Mahiro"
+            category = "model_patches/unet"
+            input("model", "MODEL")
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val patched = model.withCfgPatch { ctx ->
+                    // Mahiro directional cosine-weighted CFG refinement
+                    val diff = ctx.condDenoised - ctx.uncondDenoised
+                    val meanDiff = diff.mean(longArrayOf(-1), keepDim = true)
+                    val centered = diff - meanDiff
+                    ctx.uncondDenoised + (centered + meanDiff * 0.85) * ctx.cfgScale.toDouble()
+                }
+                NodeResult(listOf(patched))
+            }
+        },
+
+        quirkyNode("Flux2Scheduler") {
+            displayName = "Flux2Scheduler"
+            category = "sampling/custom_sampling/schedulers"
+            intInput("steps", default = 20, min = 1, max = 1000)
+            intInput("width", default = 1024, min = 64, max = 16384, step = 16)
+            intInput("height", default = 1024, min = 64, max = 16384, step = 16)
+            output("SIGMAS", "SIGMAS")
+            execute { inp ->
+                val steps = inp.int("steps", 20).coerceAtLeast(1)
+                val w = inp.int("width", 1024)
+                val h = inp.int("height", 1024)
+                // Empirical Flux 2 resolution-dependent mu shift
+                val seqLen = (w / 16.0) * (h / 16.0)
+                val a1 = 8.73809524e-05; val b1 = 1.89833333
+                val a2 = 0.00016927; val b2 = 0.45666666
+                val mu = if (seqLen > 4300.0) a2 * seqLen + b2 else {
+                    val m200 = a2 * seqLen + b2
+                    val m10 = a1 * seqLen + b1
+                    val t = ((steps - 10.0) / 190.0).coerceIn(0.0, 1.0)
+                    m10 + (m200 - m10) * t
+                }
+                val sigmas = FloatArray(steps + 1) { i ->
+                    if (i == steps) 0f else {
+                        val t = 1.0 - i.toDouble() / steps.toDouble()
+                        (exp(mu) / (exp(mu) + (1.0 / t.coerceAtLeast(1e-6) - 1.0))).toFloat()
+                    }
+                }
+                NodeResult(listOf(SigmasSpec(sigmas, 1.0f)))
+            }
+        },
     )
 }

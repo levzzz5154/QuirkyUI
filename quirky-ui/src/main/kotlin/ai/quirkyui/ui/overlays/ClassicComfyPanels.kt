@@ -530,7 +530,14 @@ fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
     val clampedY = menu.screenPos.y.roundToInt().coerceIn(8, (viewportSize.height - approxHeightPx).coerceAtLeast(8))
     val maxMenuHeightDp = ((viewportSize.height - 24).coerceAtLeast(240)).dp
 
-    Box(modifier = Modifier.fillMaxSize().clickable { state.contextMenu = null }) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { state.contextMenu = null },
+    ) {
         Column(
             modifier = Modifier
                 .offset { IntOffset(clampedX, clampedY) }
@@ -1225,7 +1232,10 @@ fun ImageLightboxOverlay(state: GraphEditorState) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xCC000000))
-            .clickable { state.lightboxBitmap = null }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { state.lightboxBitmap = null }
             .padding(32.dp),
     ) {
         Image(

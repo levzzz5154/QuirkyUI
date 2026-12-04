@@ -704,5 +704,40 @@ class KjNodesPlugin : QuirkyPlugin {
                 NodeResult(listOf(ImageBatch(out)))
             }
         },
+
+        quirkyNode("ResizeMask") {
+            displayName = "Resize Mask (KJ)"
+            category = "KJNodes/masking"
+            input("mask", "MASK")
+            intInput("width", default = 512, min = 0, max = 16384, step = 1)
+            intInput("height", default = 512, min = 0, max = 16384, step = 1)
+            boolInput("keep_proportions", default = false)
+            comboInput("upscale_method", listOf("nearest-exact", "bilinear", "area", "bicubic"), default = "bilinear")
+            comboInput("crop", listOf("disabled", "center"), default = "disabled")
+            output("mask", "MASK")
+            output("width", "INT")
+            output("height", "INT")
+            execute { inp ->
+                val raw = inp.require<Tensor>("mask")
+                val m = if (raw.ndim == 2) raw.unsqueeze(0) else raw
+                val srcH = m.size(1).toInt()
+                val srcW = m.size(2).toInt()
+                var tw = inp.int("width", 512).let { if (it <= 0) srcW else it }
+                var th = inp.int("height", 512).let { if (it <= 0) srcH else it }
+                if (inp.bool("keep_proportions", false) && srcW > 0 && srcH > 0) {
+                    val scale = min(tw.toDouble() / srcW, th.toDouble() / srcH)
+                    tw = max(1, (srcW * scale).roundToInt())
+                    th = max(1, (srcH * scale).roundToInt())
+                }
+                val mode = inp.string("upscale_method", "bilinear")
+                val resized = untrackedScope {
+                    tensorScope {
+                        m.float32().unsqueeze(1).interpolate2d(th.toLong(), tw.toLong(), mode = mode)
+                            .clamp(0.0, 1.0).squeeze(1).detachFromScope()
+                    }
+                }
+                NodeResult(listOf(resized, tw, th))
+            }
+        },
     )
 }
