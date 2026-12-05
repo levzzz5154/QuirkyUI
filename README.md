@@ -26,11 +26,13 @@ QuirkyUI works in **two modes**:
   - **MOSS-Image** (INT8 W8A8 ConvRot 42-layer DiT, Qwen3.5-9B hybrid GatedDeltaNet + GatedAttention, Flux 2 VAE, `comfy-aimdo` VBAR streaming)
   - **Krea 2** (SingleStreamDiT INT8-ConvRot + Qwen3-VL-4B + Wan 2.1 VAE)
   - **Microraptor / Nanosaur2** (via bundled plugin)
-- **Quantization, LoRAs & Prompting**:
+  - **Super-Resolution Upscalers** (`UpscaleModelLoader`, `ImageUpscaleWithModel`): native **RRDBNet** (ESRGAN / Real-ESRGAN x1/x2/x4/x8) and **SRVGGNetCompact** with tiled feathered inference and a safe pure-Kotlin `.pth`/`.pt` zip reader
+- **Quantization, LoRAs, Tokenizers & Acceleration**:
   - Native **INT8 W8A8 ConvRot** (`at::_int_mm` + fused CUDA kernels) and **FP8 Linear** (`at::_scaled_mm` on SM89+ CUDA with universal fallback)
-  - Pure-Kotlin **GGUF v2/v3** reader & block dequantizer (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`)
-  - **LyCORIS** adapter support: LoRA (2D/Conv2d), **DoRA**, **LoHa**, **LoKr**, and `diff`/`diff_b` patches
-  - **Textual Inversion** (`embedding:<name>`), `CLIPSetLastLayer` (CLIP-skip), and **TAESD** neural live previews (with automatic Fast RGB fallback)
+  - **True on-the-fly CUDA + CPU GGUF v2/v3** (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0/1`, `Q5_0/1`, `Q8_0`): weights stay compressed in RAM & VRAM (with `comfy-aimdo` VBAR streaming and llama.cpp text-encoder key remapping) and dequantize per-layer on GPU
+  - **LyCORIS & LoRA Hooks**: LoRA (2D/Conv2d), **DoRA**, **LoHa**, **LoKr**, **OFT/BOFT**, **GLoRA**, **IA3**, `diff`/`diff_b`, plus timestep-keyframed **LoRA Hooks** (`CreateHookLora`, `CreateHookKeyframe`, `CreateHookKeyframesInterpolated`, `SetHookKeyframes`, `CombineHooks`, `ApplyHooksToModel`)
+  - **Zero-setup Tokenizers**: `sd1`, `t5`, `qwen25`, and `qwen35` tokenizers auto-discover from local/custom ComfyUI roots or auto-download on demand
+  - **Acceleration & Previews**: SDPA backend switches (Flash / Mem-Efficient / cuDNN / Math), native CUDA Graph JNI, **TeaCache** / **FirstBlockCache** (`TorchCompileModel`), **Textual Inversion** (`embedding:<name>`), `CLIPSetLastLayer`, and **TAESD** neural live previews
 - **Samplers, Schedulers & Nodes**:
   - **37 built-in samplers**, **13 built-in schedulers**, regional/scheduled conditioning, and inpaint `noiseMask` blending
   - **130+ built-in core nodes** + **18 bundled Kotlin plugin packs** (`custom_nodes/*.jar`, ~290+ nodes total) + hot-reloadable `*.quirky.kts` scripts + built-in **Git/URL** plugin installer
@@ -67,8 +69,8 @@ QuirkyUI works in **two modes**:
 ### Option 1: From a Release Tarball (Recommended)
 1. Download the Linux release archive (`cu128` for NVIDIA GPUs RTX 20xx–50xx, or `cpu` for CPU / pure ComfyUI frontend):
    ```bash
-   tar -xzf quirkyui-0.1.0-alpha-linux-x86_64-cu128.tar.gz
-   cd quirkyui-0.1.0-alpha-linux-x86_64-cu128
+   tar -xzf quirkyui-0.2.0-alpha-linux-x86_64-cu128.tar.gz
+   cd quirkyui-0.2.0-alpha-linux-x86_64-cu128
    ```
 2. **Using QuirkyUI as a native frontend for an existing ComfyUI server** (zero LibTorch/CUDA install needed!):
    ```bash
@@ -137,9 +139,9 @@ QuirkyUI never requires duplicating model files — all four sources below are m
 
 ---
 
-## Known Limitations (`v0.1.0-alpha`)
+## Known Limitations (`v0.2.0-alpha`)
 - **Platform**: Linux x86_64 only (NVIDIA CUDA + CPU fallback); Windows/macOS and ROCm/Metal are not yet supported.
-- **Native Model Coverage**: SDXL, Anima, MOSS-Image, Krea 2, and Microraptor are implemented natively. Flux.1, SD 1.5, ControlNet, IP-Adapter, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
+- **Native Model Coverage**: SDXL, Anima, MOSS-Image, Krea 2, Microraptor, and RRDBNet/SRVGGNetCompact upscalers are implemented natively. Flux.1, SD 1.5, ControlNet, IP-Adapter, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
 - **Custom Nodes**: Embedded mode loads Kotlin `.quirky.kts` scripts and `.jar` plugins rather than Python `*.py` custom nodes. See [docs/COMFYUI_GAPS.md](docs/COMFYUI_GAPS.md) for the full parity audit.
 
 ---
