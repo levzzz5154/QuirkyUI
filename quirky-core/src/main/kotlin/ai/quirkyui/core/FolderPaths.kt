@@ -279,11 +279,23 @@ object FolderPaths {
     }
 
     fun resolveTokenizerDir(name: String): File {
-        val candidates = listOf(
-            File(quirkyRootDir, "assets/tokenizers/$name"),
-            File(comfyUiDir, "comfy/$name"),
-            File(comfyUiDir, "comfy/text_encoders/$name"),
-        )
+        val candidates = LinkedHashSet<File>()
+        candidates.add(File(quirkyRootDir, "assets/tokenizers/$name"))
+        candidates.add(File(quirkyRootDir, "tokenizers/$name"))
+        candidates.add(File(comfyUiDir, "comfy/$name"))
+        candidates.add(File(comfyUiDir, "comfy/text_encoders/$name"))
+        for (rootEntry in QuirkyRuntimeSettings.modelRoots) {
+            if (!rootEntry.enabled || rootEntry.path.isBlank()) continue
+            val root = expandUserPath(rootEntry.path)
+            candidates.add(File(root, "comfy/$name"))
+            candidates.add(File(root, "comfy/text_encoders/$name"))
+            candidates.add(File(root, "assets/tokenizers/$name"))
+            candidates.add(File(root, "tokenizers/$name"))
+            root.parentFile?.let { parent ->
+                candidates.add(File(parent, "comfy/$name"))
+                candidates.add(File(parent, "comfy/text_encoders/$name"))
+            }
+        }
         return candidates.firstOrNull { it.isDirectory }
             ?: error("Tokenizer directory '$name' not found in ${candidates.map { it.absolutePath }}")
     }

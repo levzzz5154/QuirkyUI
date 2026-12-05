@@ -113,6 +113,7 @@ class CoreEngineTest {
             File(comfyDir, "models/checkpoints").apply { mkdirs(); File(this, "comfy_ckpt.safetensors").writeText("x") }
             File(comfyDir, "models/diffusion_models").apply { mkdirs(); File(this, "comfy_dit.safetensors").writeText("x") }
             File(comfyDir, "models/vae").apply { mkdirs(); File(this, "comfy_vae.safetensors").writeText("x") }
+            val customTokDir = File(comfyDir, "comfy/text_encoders/custom_test_tokenizer").apply { mkdirs() }
 
             // 2. A1111 / Forge layout
             val a1111Dir = File(tmpRoot, "my_a1111")
@@ -152,6 +153,7 @@ class CoreEngineTest {
             assertTrue("a1111_cn.safetensors" in FolderPaths.listFiles("controlnet"))
             assertTrue("a1111_upscale.pth" in FolderPaths.listFiles("upscale_models"))
             assertTrue("a1111_emb.pt" in FolderPaths.listFiles("embeddings"))
+            assertEquals(customTokDir.canonicalPath, FolderPaths.resolveTokenizerDir("custom_test_tokenizer").canonicalPath)
 
             // Disabling the A1111 root must remove A1111 models on reload
             QuirkyRuntimeSettings.apply(
