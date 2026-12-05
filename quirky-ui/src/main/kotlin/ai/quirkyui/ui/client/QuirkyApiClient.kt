@@ -150,59 +150,95 @@ class QuirkyApiClient(
     }
 
     suspend fun fetchObjectInfo(): Map<String, RemoteNodeSchema> {
-        val text = http.get("${cleanBase()}/object_info").bodyAsText()
-        val root = WorkflowJson.json.parseToJsonElement(text).jsonObject
+        val resp = http.get("${cleanBase()}/object_info")
+        val text = resp.bodyAsText()
+        if (!resp.status.isSuccess()) {
+            error("GET /object_info failed (${resp.status.value}): ${text.take(240)}")
+        }
+        return parseObjectInfoJson(text)
+    }
+
+    internal fun parseObjectInfoJson(text: String): Map<String, RemoteNodeSchema> {
+        val root = WorkflowJson.json.parseToJsonElement(text) as? JsonObject
+            ?: error("GET /object_info did not return a JSON object")
         val out = LinkedHashMap<String, RemoteNodeSchema>(root.size)
         for ((cls, el) in root) {
-            val obj = el.jsonObject
-            val displayName = obj["display_name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: cls
-            val category = obj["category"]?.jsonPrimitive?.contentOrNull ?: "misc"
-            val desc = obj["description"]?.jsonPrimitive?.contentOrNull ?: ""
-            val isOut = obj["output_node"]?.jsonPrimitive?.booleanOrNull == true
+            runCatching {
+                val obj = el as? JsonObject ?: return@runCatching
+                val displayName = (obj["display_name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: cls
+                val category = (obj["category"] as? JsonPrimitive)?.contentOrNull ?: "misc"
+                val desc = (obj["description"] as? JsonPrimitive)?.contentOrNull ?: ""
+                val isOut = (obj["output_node"] as? JsonPrimitive)?.booleanOrNull == true
 
-            val inputs = mutableListOf<RemoteInputDef>()
-            val inputObj = obj["input"]?.jsonObject
-            fun parseGroup(groupObj: JsonObject?, req: Boolean) {
-                if (groupObj == null) return
-                for ((inName, specEl) in groupObj) {
-                    val arr = specEl as? JsonArray ?: continue
-                    val first = arr.getOrNull(0) ?: continue
-                    val cfg = arr.getOrNull(1) as? JsonObject
-                    val tooltip = cfg?.get("tooltip")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    if (first is JsonArray) {
-                        val opts = first.mapNotNull { it.jsonPrimitive.contentOrNull }
-                        val defVal = cfg?.get("default") ?: opts.firstOrNull()?.let(::JsonPrimitive)
-                        inputs.add(RemoteInputDef(inName, "COMBO", req, true, opts, defVal, tooltip = tooltip))
-                    } else {
-                        val typeStr = first.jsonPrimitive.content
-                        val isWidget = typeStr in setOf("INT", "FLOAT", "STRING", "BOOLEAN")
-                        inputs.add(
-                            RemoteInputDef(
-                                name = inName,
-                                type = typeStr,
-                                required = req,
-                                isWidget = isWidget,
-                                defaultValue = cfg?.get("default"),
-                                min = cfg?.get("min")?.jsonPrimitive?.doubleOrNull,
-                                max = cfg?.get("max")?.jsonPrimitive?.doubleOrNull,
-                                step = cfg?.get("step")?.jsonPrimitive?.doubleOrNull,
-                                multiline = cfg?.get("multiline")?.jsonPrimitive?.booleanOrNull == true,
-                                controlAfterGenerate = cfg?.get("control_after_generate")?.jsonPrimitive?.booleanOrNull == true ||
-                                    (typeStr == "INT" && (inName == "seed" || inName == "noise_seed")),
-                                tooltip = tooltip,
-                            )
-                        )
+                val inputs = mutableListOf<RemoteInputDef>()
+                val inputObj = obj["input"] as? JsonObject
+                fun parseGroup(groupObj: JsonObject?, req: Boolean) {
+                    if (groupObj == null) return
+                    for ((inName, specEl) in groupObj) {
+                        val arr = specEl as? JsonArray ?: continue
+                        val first = arr.getOrNull(0) ?: continue
+                        val cfg = arr.getOrNull(1) as? JsonObject
+                        val tooltip = (cfg?.get("tooltip") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                        when (first) {
+                            is JsonArray -> {
+                                val opts = first.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                                val defVal = cfg?.get("default") ?: opts.firstOrNull()?.let(::JsonPrimitive)
+                                inputs.add(RemoteInputDef(inName, "COMBO", req, true, opts, defVal, tooltip = tooltip))
+                            }
+                            is JsonPrimitive -> {
+                                val typeStr = first.contentOrNull ?: "*"
+                                if (typeStr == "COMBO") {
+                                    val opts = (cfg?.get("options") as? JsonArray)
+                                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                                        ?: emptyList()
+                                    val defVal = cfg?.get("default") ?: opts.firstOrNull()?.let(::JsonPrimitive)
+                                    inputs.add(RemoteInputDef(inName, "COMBO", req, true, opts, defVal, tooltip = tooltip))
+                                } else {
+                                    val isWidget = typeStr in setOf("INT", "FLOAT", "STRING", "BOOLEAN")
+                                    inputs.add(
+                                        RemoteInputDef(
+                                            name = inName,
+                                            type = typeStr,
+                                            required = req,
+                                            isWidget = isWidget,
+                                            defaultValue = cfg?.get("default"),
+                                            min = (cfg?.get("min") as? JsonPrimitive)?.doubleOrNull,
+                                            max = (cfg?.get("max") as? JsonPrimitive)?.doubleOrNull,
+                                            step = (cfg?.get("step") as? JsonPrimitive)?.doubleOrNull,
+                                            multiline = (cfg?.get("multiline") as? JsonPrimitive)?.booleanOrNull == true,
+                                            controlAfterGenerate = (cfg?.get("control_after_generate") as? JsonPrimitive)?.booleanOrNull == true ||
+                                                (typeStr == "INT" && (inName == "seed" || inName == "noise_seed")),
+                                            tooltip = tooltip,
+                                        )
+                                    )
+                                }
+                            }
+                            else -> {
+                                // Some custom nodes emit an object or nested schema for dynamic/union inputs
+                                inputs.add(RemoteInputDef(inName, "*", req, isWidget = false, tooltip = tooltip))
+                            }
+                        }
                     }
                 }
+                parseGroup(inputObj?.get("required") as? JsonObject, true)
+                parseGroup(inputObj?.get("optional") as? JsonObject, false)
+
+                val outTypes = (obj["output"] as? JsonArray)?.map { outEl ->
+                    when (outEl) {
+                        is JsonPrimitive -> outEl.contentOrNull ?: "*"
+                        is JsonArray -> outEl.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.firstOrNull() ?: "COMBO"
+                        else -> "*"
+                    }
+                } ?: emptyList()
+                val outNames = (obj["output_name"] as? JsonArray)?.mapIndexed { idx, nameEl ->
+                    (nameEl as? JsonPrimitive)?.contentOrNull ?: outTypes.getOrElse(idx) { "*" }
+                } ?: outTypes
+                val outputs = outTypes.mapIndexed { idx, t -> RemoteOutputDef(outNames.getOrElse(idx) { t }, t) }
+
+                out[cls] = RemoteNodeSchema(cls, displayName, category, desc, isOut, inputs, outputs)
+            }.onFailure { err ->
+                logger.warn("Skipping malformed /object_info entry '{}': {}", cls, err.message)
             }
-            parseGroup(inputObj?.get("required") as? JsonObject, true)
-            parseGroup(inputObj?.get("optional") as? JsonObject, false)
-
-            val outTypes = (obj["output"] as? JsonArray)?.map { it.jsonPrimitive.content } ?: emptyList()
-            val outNames = (obj["output_name"] as? JsonArray)?.map { it.jsonPrimitive.content } ?: outTypes
-            val outputs = outTypes.mapIndexed { idx, t -> RemoteOutputDef(outNames.getOrElse(idx) { t }, t) }
-
-            out[cls] = RemoteNodeSchema(cls, displayName, category, desc, isOut, inputs, outputs)
         }
         return out
     }

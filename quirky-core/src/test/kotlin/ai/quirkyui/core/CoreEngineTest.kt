@@ -172,4 +172,105 @@ class CoreEngineTest {
             tmpRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun `test ComfyUI subgraph with object links and exposed widget values`() {
+        val wfJson = """
+        {
+          "last_node_id": 20,
+          "last_link_id": 30,
+          "nodes": [
+            {
+              "id": 1,
+              "type": "ResolutionSelector",
+              "outputs": [{"name": "width", "type": "INT", "links": [10]}],
+              "widgets_values": ["1:1", 1, 16]
+            },
+            {
+              "id": 2,
+              "type": "sg-uuid-1",
+              "inputs": [
+                {"name": "enable", "label": "enable_flag", "type": "BOOLEAN", "widget": {"name": "enable"}, "link": null},
+                {"name": "width", "type": "INT", "widget": {"name": "width"}, "link": 10}
+              ],
+              "outputs": [{"name": "OUT", "type": "STRING", "links": [11]}],
+              "widgets_values": [false, 512, "custom_model.safetensors"],
+              "widgets_values_named": {
+                "enable": false,
+                "width": 512,
+                "model_name": "custom_model.safetensors"
+              }
+            },
+            {
+              "id": 3,
+              "type": "SaveOutput",
+              "inputs": [{"name": "text", "type": "STRING", "link": 11}]
+            }
+          ],
+          "links": [
+            [10, 1, 0, 2, 1, "INT"],
+            [11, 2, 0, 3, 0, "STRING"]
+          ],
+          "definitions": {
+            "subgraphs": [
+              {
+                "id": "sg-uuid-1",
+                "name": "Test Subgraph",
+                "inputNode": {"id": -10, "bounding": [0, 0, 140, 120]},
+                "outputNode": {"id": -20, "bounding": [500, 0, 140, 120]},
+                "inputs": [
+                  {"id": "i0", "name": "enable", "type": "BOOLEAN", "linkIds": [1], "label": "enable_flag"},
+                  {"id": "i1", "name": "width", "type": "INT", "linkIds": [2]},
+                  {"id": "i2", "name": "model_name", "type": "COMBO", "linkIds": [3]}
+                ],
+                "outputs": [
+                  {"id": "o0", "name": "OUT", "type": "STRING", "linkIds": [4]}
+                ],
+                "nodes": [
+                  {
+                    "id": 10,
+                    "type": "InnerNode",
+                    "inputs": [
+                      {"name": "enable", "type": "BOOLEAN", "widget": {"name": "enable"}, "link": 1},
+                      {"name": "width", "type": "INT", "widget": {"name": "width"}, "link": 2},
+                      {"name": "model_name", "type": "COMBO", "widget": {"name": "model_name"}, "link": 3}
+                    ],
+                    "outputs": [{"name": "OUT", "type": "STRING", "links": [4]}],
+                    "widgets_values": [true, 1024, "default_model.safetensors"]
+                  }
+                ],
+                "links": [
+                  {"id": 1, "origin_id": -10, "origin_slot": 0, "target_id": 10, "target_slot": 0, "type": "BOOLEAN"},
+                  {"id": 2, "origin_id": -10, "origin_slot": 1, "target_id": 10, "target_slot": 1, "type": "INT"},
+                  {"id": 3, "origin_id": -10, "origin_slot": 2, "target_id": 10, "target_slot": 2, "type": "COMBO"},
+                  {"id": 4, "origin_id": 10, "origin_slot": 0, "target_id": -20, "target_slot": 0, "type": "STRING"}
+                ]
+              }
+            ]
+          }
+        }
+        """.trimIndent()
+
+        val wf = WorkflowJson.parseWorkflow(wfJson)
+        val sg = wf.definitions!!.subgraphs.single()
+        assertEquals(4, sg.links.size)
+        assertEquals(4, sg.links.mapNotNull { LiteGraphLink.fromJsonElement(it) }.size)
+
+        val prompt = WorkflowJson.toPromptGraph(wf) { classType ->
+            when (classType) {
+                "InnerNode" -> listOf(
+                    WorkflowJson.WidgetSpecInfo("enable"),
+                    WorkflowJson.WidgetSpecInfo("width"),
+                    WorkflowJson.WidgetSpecInfo("model_name"),
+                )
+                else -> null
+            }
+        }
+        val inner = prompt["2:10"]
+        assertNotNull(inner, "Inner subgraph node must be compiled")
+        assertEquals(JsonPrimitive(false), inner!!.inputs["enable"], "Unlinked subgraph widget override must propagate")
+        assertEquals(buildJsonArray { add(JsonPrimitive("1")); add(JsonPrimitive(0)) }, inner.inputs["width"], "Linked subgraph input must trace to upstream node")
+        assertEquals(JsonPrimitive("custom_model.safetensors"), inner.inputs["model_name"], "Exposed-only subgraph widget must propagate")
+        assertEquals(buildJsonArray { add(JsonPrimitive("2:10")); add(JsonPrimitive(0)) }, prompt["3"]!!.inputs["text"])
+    }
 }

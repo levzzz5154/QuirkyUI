@@ -1330,4 +1330,96 @@ class Nodes10UiRenderTest {
             server.close()
         }
     }
+
+    @Test
+    fun `load ComfyUI workflow with object-format subgraph links and exposed wrapper widgets`() = runBlocking {
+        val port = 18298
+        val server = QuirkyServer(host = "127.0.0.1", port = port)
+        server.start(wait = false)
+        val client = QuirkyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val state = GraphEditorState(client, scope)
+            state.schemas = client.fetchObjectInfo() ?: emptyMap()
+            val mossFile = File(System.getProperty("user.home"), "Downloads/image_moss_image_t2i.json")
+            if (mossFile.isFile) {
+                state.loadFromFile(mossFile)
+                assertNull(state.lastError, "Expected no load error for image_moss_image_t2i.json, got: ${state.lastError}")
+                assertEquals(10, state.nodes.size)
+                assertEquals(10, state.links.size)
+                assertEquals(1, state.subgraphs.size)
+
+                val bboxNode = state.nodes.first { it.id == 25 }
+                val bboxData = ai.quirkyui.ui.components.BboxDataCodec.parse(
+                    bboxNode.widgets.firstOrNull { it.name == "box_data" }?.value,
+                    bboxNode.widgets.firstOrNull { it.name == "width" }?.value?.toIntOrNull() ?: 1024,
+                    bboxNode.widgets.firstOrNull { it.name == "height" }?.value?.toIntOrNull() ?: 1024,
+                )
+                assertEquals(6, bboxData.boxes.size, "All 6 pixel-coordinate bounding boxes must parse")
+                assertEquals("MOSS", bboxData.boxes[0].text)
+                assertEquals("text", bboxData.boxes[0].type)
+                assertTrue(bboxData.boxes[1].x in 0.1f..0.2f, "Pixel x=143/1024 should normalize to ~0.14, got ${bboxData.boxes[1].x}")
+
+                val sgWrapper = state.nodes.first { it.id == 18 }
+                assertEquals("3301b744-2960-415a-83b0-fe8a89d99fdb", sgWrapper.type)
+                assertEquals(10, sgWrapper.inputs.size, "Subgraph wrapper input slot indices must be preserved")
+                assertEquals(67, sgWrapper.inputs[0].linkId)
+                assertEquals(40, sgWrapper.inputs[3].linkId)
+                assertEquals(41, sgWrapper.inputs[4].linkId)
+                assertEquals(14, sgWrapper.widgets.size, "Subgraph wrapper exposed widgets must be loaded")
+                assertEquals("moss_image_sft_int8_convrot.safetensors", sgWrapper.widgets.first { it.name == "unet_name" }.value)
+
+                state.openSubgraph(sgWrapper.type)
+                assertEquals(sgWrapper.type, state.activeSubgraphId)
+                assertEquals(34, state.links.size, "All object-format subgraph internal links must load")
+                assertEquals(17, state.nodes.size, "Subgraph inner nodes (15) + boundary nodes (2) must load")
+
+                state.navigateToBreadcrumb(0)
+                assertNull(state.activeSubgraphId)
+                assertEquals(10, state.nodes.size)
+            }
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+            server.close()
+        }
+    }
+
+    @Test
+    fun `parseObjectInfoJson handles vanilla ComfyUI V3 COMBO, array outputs, null names, and malformed entries`() {
+        val client = QuirkyApiClient("http://127.0.0.1:1")
+        try {
+            val json = """
+            {
+              "BrokenNode": "not_an_object",
+              "ComfyV3ComboNode": {
+                "display_name": "Comfy V3 Loader",
+                "category": "loaders",
+                "input": {
+                  "required": {
+                    "model_name": ["COMBO", {"options": ["a.safetensors", "b.safetensors"], "default": "a.safetensors"}],
+                    "weird_num": ["INT", {"default": 1, "min": [0], "max": null}]
+                  }
+                },
+                "output": [["MODEL", "CLIP"], "STRING"],
+                "output_name": [null, "text"]
+              }
+            }
+            """.trimIndent()
+            val schemas = client.parseObjectInfoJson(json)
+            assertEquals(1, schemas.size, "Malformed node must be skipped without aborting valid nodes")
+            val s = schemas["ComfyV3ComboNode"]!!
+            val combo = s.inputs.first { it.name == "model_name" }
+            assertEquals("COMBO", combo.type)
+            assertTrue(combo.isWidget)
+            assertEquals(listOf("a.safetensors", "b.safetensors"), combo.comboOptions)
+            assertEquals(2, s.outputs.size)
+            assertEquals("MODEL", s.outputs[0].type)
+            assertEquals("MODEL", s.outputs[0].name)
+            assertEquals("text", s.outputs[1].name)
+        } finally {
+            client.close()
+        }
+    }
 }

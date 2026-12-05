@@ -83,8 +83,8 @@ object BboxDataCodec {
         if (rh < 0f) { ry += rh; rh = -rh }
         val x = rx.coerceIn(0f, 0.99f)
         val y = ry.coerceIn(0f, 0.99f)
-        val w = rw.coerceIn(0.01f, 1f - x)
-        val h = rh.coerceIn(0.01f, 1f - y)
+        val w = rw.coerceIn(0.01f, (1f - x).coerceAtLeast(0.01f))
+        val h = rh.coerceIn(0.01f, (1f - y).coerceAtLeast(0.01f))
         val type = if (box.type.lowercase() == "text") "text" else "obj"
         val label = when {
             type == "text" -> "text"
@@ -125,7 +125,7 @@ object BboxDataCodec {
         return BBOX_DEFAULT_COLORS[boxes.size % BBOX_DEFAULT_COLORS.size]
     }
 
-    fun parse(raw: String?): UiBboxEditorData {
+    fun parse(raw: String?, canvasWidth: Int = 1024, canvasHeight: Int = 1024): UiBboxEditorData {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return UiBboxEditorData()
         val root = runCatching { Json.parseToJsonElement(text) }.getOrNull() ?: return UiBboxEditorData()
@@ -144,20 +144,46 @@ object BboxDataCodec {
             }
             else -> return UiBboxEditorData()
         }
+        val cw = canvasWidth.coerceAtLeast(1).toFloat()
+        val ch = canvasHeight.coerceAtLeast(1).toFloat()
         val boxes = (boxesArr ?: emptyList()).mapIndexedNotNull { idx, el ->
             val o = el as? JsonObject ?: return@mapIndexedNotNull null
-            val x = (o["x"] as? JsonPrimitive)?.floatOrNull ?: 0.2f
-            val y = (o["y"] as? JsonPrimitive)?.floatOrNull ?: 0.2f
-            val w = (o["w"] as? JsonPrimitive)?.floatOrNull ?: 0.35f
-            val h = (o["h"] as? JsonPrimitive)?.floatOrNull ?: 0.35f
-            val type = (o["type"] as? JsonPrimitive)?.contentOrNull ?: "obj"
-            val label = (o["label"] as? JsonPrimitive)?.contentOrNull ?: if (type == "text") "text" else "object"
-            val desc = (o["desc"] as? JsonPrimitive)?.contentOrNull ?: ""
-            val txt = (o["text"] as? JsonPrimitive)?.contentOrNull ?: ""
-            val pal = (o["palette"] as? JsonArray ?: o["color_palette"] as? JsonArray)
+            val meta = o["metadata"] as? JsonObject
+            val rawX = (o["x"] as? JsonPrimitive)?.floatOrNull ?: 0.2f
+            val rawY = (o["y"] as? JsonPrimitive)?.floatOrNull ?: 0.2f
+            val hasPixelDims = o["w"] == null && o["width"] != null
+            val rawW = (o["w"] as? JsonPrimitive)?.floatOrNull
+                ?: (o["width"] as? JsonPrimitive)?.floatOrNull
+                ?: 0.35f
+            val rawH = (o["h"] as? JsonPrimitive)?.floatOrNull
+                ?: (o["height"] as? JsonPrimitive)?.floatOrNull
+                ?: 0.35f
+            val isPixelCoords = hasPixelDims || rawX > 1f || rawY > 1f || rawW > 1f || rawH > 1f
+            val x = if (isPixelCoords) rawX / cw else rawX
+            val y = if (isPixelCoords) rawY / ch else rawY
+            val w = if (isPixelCoords) rawW / cw else rawW
+            val h = if (isPixelCoords) rawH / ch else rawH
+            val type = (o["type"] as? JsonPrimitive)?.contentOrNull
+                ?: (meta?.get("type") as? JsonPrimitive)?.contentOrNull
+                ?: "obj"
+            val label = (o["label"] as? JsonPrimitive)?.contentOrNull
+                ?: (meta?.get("label") as? JsonPrimitive)?.contentOrNull
+                ?: if (type == "text") "text" else "object"
+            val desc = (o["desc"] as? JsonPrimitive)?.contentOrNull
+                ?: (meta?.get("desc") as? JsonPrimitive)?.contentOrNull
+                ?: ""
+            val txt = (o["text"] as? JsonPrimitive)?.contentOrNull
+                ?: (meta?.get("text") as? JsonPrimitive)?.contentOrNull
+                ?: ""
+            val pal = (o["palette"] as? JsonArray
+                ?: o["color_palette"] as? JsonArray
+                ?: meta?.get("palette") as? JsonArray
+                ?: meta?.get("color_palette") as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                 ?: emptyList()
-            val outline = (o["outline_color"] as? JsonPrimitive)?.contentOrNull ?: ""
+            val outline = (o["outline_color"] as? JsonPrimitive)?.contentOrNull
+                ?: (meta?.get("outline_color") as? JsonPrimitive)?.contentOrNull
+                ?: ""
             val included = (o["included"] as? JsonPrimitive)?.booleanOrNull ?: true
             val locked = (o["locked"] as? JsonPrimitive)?.booleanOrNull ?: false
             normalize(
@@ -200,8 +226,8 @@ object BboxDataCodec {
     }
 
     fun moveBox(box: UiBoxRegion, dx: Float, dy: Float): UiBoxRegion {
-        val nx = (box.x + dx).coerceIn(0f, 1f - box.w)
-        val ny = (box.y + dy).coerceIn(0f, 1f - box.h)
+        val nx = (box.x + dx).coerceIn(0f, (1f - box.w).coerceAtLeast(0f))
+        val ny = (box.y + dy).coerceIn(0f, (1f - box.h).coerceAtLeast(0f))
         return box.copy(x = round6(nx).toFloat(), y = round6(ny).toFloat())
     }
 
@@ -210,10 +236,10 @@ object BboxDataCodec {
         var top = box.y
         var right = box.x + box.w
         var bottom = box.y + box.h
-        if ('w' in handle) left = (left + dx).coerceIn(0f, right - minSize)
-        if ('e' in handle) right = (right + dx).coerceIn(left + minSize, 1f)
-        if ('n' in handle) top = (top + dy).coerceIn(0f, bottom - minSize)
-        if ('s' in handle) bottom = (bottom + dy).coerceIn(top + minSize, 1f)
+        if ('w' in handle) left = (left + dx).coerceIn(0f, (right - minSize).coerceAtLeast(0f))
+        if ('e' in handle) right = (right + dx).coerceIn((left + minSize).coerceAtMost(1f), 1f)
+        if ('n' in handle) top = (top + dy).coerceIn(0f, (bottom - minSize).coerceAtLeast(0f))
+        if ('s' in handle) bottom = (bottom + dy).coerceIn((top + minSize).coerceAtMost(1f), 1f)
         return box.copy(
             x = round6(left).toFloat(),
             y = round6(top).toFloat(),
@@ -275,13 +301,15 @@ fun BoundingBoxEditorWidget(
     val boxDataWidget = node.widgets.firstOrNull { it.name == "box_data" } ?: return
     val widthWidget = node.widgets.firstOrNull { it.name == "width" }
     val heightWidget = node.widgets.firstOrNull { it.name == "height" }
+    val parseCanvasW = widthWidget?.value?.toIntOrNull() ?: 1024
+    val parseCanvasH = heightWidget?.value?.toIntOrNull() ?: 1024
 
     // Parse & sync with widget value (supports external updates from loaded workflow / upstream bboxes!)
-    var editorData by remember(node.id) { mutableStateOf(BboxDataCodec.parse(boxDataWidget.value)) }
+    var editorData by remember(node.id) { mutableStateOf(BboxDataCodec.parse(boxDataWidget.value, parseCanvasW, parseCanvasH)) }
     var lastSyncedJson by remember(node.id) { mutableStateOf(boxDataWidget.value) }
     if (boxDataWidget.value != lastSyncedJson) {
         lastSyncedJson = boxDataWidget.value
-        editorData = BboxDataCodec.parse(boxDataWidget.value)
+        editorData = BboxDataCodec.parse(boxDataWidget.value, parseCanvasW, parseCanvasH)
     }
 
     var selectedIndex by remember(node.id) { mutableStateOf(if (editorData.boxes.isNotEmpty()) 0 else -1) }

@@ -189,7 +189,7 @@ data class GraphNavFrame(
     val label: String,
     val subgraphId: String?,
     val nodes: List<LiteGraphNode>,
-    val links: List<JsonArray>,
+    val links: List<JsonElement>,
     val groups: List<LiteGraphGroup>,
     val lastNodeId: Int,
     val lastLinkId: Int,
@@ -674,26 +674,37 @@ class GraphEditorState(
     }
 
     suspend fun refreshFromServer(loadTemplateIfEmpty: Boolean = false) {
-        runCatching {
-            val fetched = client.fetchObjectInfo()
+        val fetchedResult = runCatching { client.fetchObjectInfo() }
+        fetchedResult.onSuccess { fetched ->
             schemas = fetched
+            lastError = null
             refreshMissingNodeStatus(showDialogIfFound = false)
-            client.fetchSystemStats()?.let { systemStats = it }
-            historyItems = client.fetchHistory()
-            queueJobs = client.fetchQueue()
-            savedWorkflows = client.listWorkflows()
-            client.fetchSettings()?.let {
-                settings = it
-                QuirkyRuntimeSettings.apply(it, reloadFolders = false)
+            runCatching { client.fetchSystemStats()?.let { systemStats = it } }
+            runCatching { historyItems = client.fetchHistory() }
+            runCatching { queueJobs = client.fetchQueue() }
+            runCatching { savedWorkflows = client.listWorkflows() }
+            runCatching {
+                client.fetchSettings()?.let {
+                    settings = it
+                    QuirkyRuntimeSettings.apply(it, reloadFolders = false)
+                }
             }
-            client.fetchCustomNodesInventory()?.let { customNodesInventory = it }
-            client.fetchModelPathsStatus()?.let { modelPathsStatus = it }
+            runCatching { client.fetchCustomNodesInventory()?.let { customNodesInventory = it } }
+            runCatching { client.fetchModelPathsStatus()?.let { modelPathsStatus = it } }
             statusMessage = "Connected (${fetched.size} nodes)"
             if (loadTemplateIfEmpty && nodes.isEmpty()) {
                 loadAnimaTemplate()
             }
-        }.onFailure {
-            statusMessage = "Connecting to ${client.baseUrl}..."
+        }.onFailure { err ->
+            System.err.println("[QuirkyUI] refreshFromServer(${client.baseUrl}) failed: ${err.javaClass.simpleName}: ${err.message}")
+            statusMessage = if (connected) {
+                "Failed to load node schemas: ${err.message}"
+            } else {
+                "Connecting to ${client.baseUrl}..."
+            }
+            if (connected) {
+                lastError = "Node schema load failed: ${err.message}"
+            }
         }
     }
 
@@ -2080,12 +2091,12 @@ class GraphEditorState(
     ) {
         fun transformGraph(
             lgNodes: List<LiteGraphNode>,
-            rawLinks: List<JsonArray>,
-        ): Pair<List<LiteGraphNode>, List<JsonArray>> {
+            rawLinks: List<JsonElement>,
+        ): Pair<List<LiteGraphNode>, List<JsonElement>> {
             val instanceIds = lgNodes.filter { it.type == sgDef.id }.map { it.id }.toSet()
             if (instanceIds.isEmpty()) return lgNodes to rawLinks
 
-            val parsed = rawLinks.mapNotNull { LiteGraphLink.fromJsonArray(it) }
+            val parsed = rawLinks.mapNotNull { LiteGraphLink.fromJsonElement(it) }
             val keptLinks = mutableListOf<LiteGraphLink>()
             for (l in parsed) {
                 var newOrigSlot = l.originSlot
@@ -2498,7 +2509,7 @@ class GraphEditorState(
 
         val extIncoming = links.filter { it.targetId == nodeId }
         val extOutgoing = links.filter { it.originId == nodeId }
-        val innerLinks = sgDef.links.mapNotNull { LiteGraphLink.fromJsonArray(it) }
+        val innerLinks = sgDef.links.mapNotNull { LiteGraphLink.fromJsonElement(it) }
 
         val minInnerX = sgDef.nodes.minOfOrNull { it.posXY().first } ?: 0f
         val minInnerY = sgDef.nodes.minOfOrNull { it.posXY().second } ?: 0f
@@ -2526,7 +2537,10 @@ class GraphEditorState(
         // Recreate internal links
         for (il in innerLinks) {
             if (il.originId == sgDef.inputNode.id) {
-                val extIn = extIncoming.firstOrNull { it.targetSlot == il.originSlot } ?: continue
+                val sgSlotName = sgDef.inputs.getOrNull(il.originSlot)?.name
+                val extIn = extIncoming.firstOrNull { link ->
+                    sgSlotName != null && sgNode.inputs.getOrNull(link.targetSlot)?.name == sgSlotName
+                } ?: extIncoming.firstOrNull { it.targetSlot == il.originSlot } ?: continue
                 val newTarget = oldToNewId[il.targetId] ?: continue
                 connect(extIn.originId, extIn.originSlot, newTarget, il.targetSlot)
             } else if (il.targetId == sgDef.outputNode.id) {
@@ -2617,6 +2631,42 @@ class GraphEditorState(
         if (sgDef != null) {
             if (inputs.isEmpty()) sgDef.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
             if (outputs.isEmpty()) sgDef.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
+            val sgWidgetVals = WorkflowJson.extractSubgraphWidgetValues(lg, sgDef)
+            if (sgWidgetVals.isNotEmpty()) {
+                val innerLinks = sgDef.links.mapNotNull { LiteGraphLink.fromJsonElement(it) }
+                val innerNodeById = sgDef.nodes.associateBy { it.id }
+                sgDef.inputs.forEachIndexed { sgIdx, slot ->
+                    val rawEl = sgWidgetVals[slot.name] ?: return@forEachIndexed
+                    val strVal = (rawEl as? JsonPrimitive)?.content ?: rawEl.toString()
+                    // Try to resolve widget metadata (combo options, bounds, multiline) from the connected inner node schema
+                    val innerLink = innerLinks.firstOrNull { it.originId == sgDef.inputNode.id && it.originSlot == sgIdx }
+                    val innerNode = innerLink?.let { innerNodeById[it.targetId] }
+                    val innerSlotName = innerNode?.inputs?.getOrNull(innerLink.targetSlot)?.name
+                    val innerWDef = innerNode?.let { schemas[it.type] }?.widgetInputs()?.firstOrNull { it.name == innerSlotName }
+                    val wType = when (slot.type.uppercase()) {
+                        "INT", "FLOAT", "BOOLEAN", "STRING", "COMBO" -> slot.type.uppercase()
+                        else -> innerWDef?.type ?: "STRING"
+                    }
+                    val comboOpts = innerWDef?.comboOptions.orEmpty().let { opts ->
+                        if (wType == "COMBO" && strVal.isNotBlank() && strVal !in opts) opts + strVal else opts
+                    }
+                    val isLinked = inputs.any { it.name == slot.name && it.linkId != null }
+                    widgets.add(
+                        UiWidget(
+                            name = slot.name,
+                            type = wType,
+                            value = strVal,
+                            options = comboOpts,
+                            min = innerWDef?.min,
+                            max = innerWDef?.max,
+                            step = innerWDef?.step,
+                            multiline = innerWDef?.multiline ?: false,
+                            convertedToInput = isLinked,
+                            tooltip = slot.label ?: innerWDef?.tooltip,
+                        )
+                    )
+                }
+            }
         } else if (schema != null) {
             if (inputs.isEmpty()) schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip)) }
             if (outputs.isEmpty()) schema.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
@@ -2689,8 +2739,8 @@ class GraphEditorState(
         }
 
         // Remove unlinked converted-widget slots that ComfyUI serialized as widget placeholders without active links
-        // only if the widget is NOT converted; if a slot has a link (or during Undo/Redo restore), keep it!
-        if (!keepUnlinkedConvertedWidgets) {
+        // only if the widget is NOT converted; if a slot has a link (or on subgraph nodes / Undo/Redo restore), keep it!
+        if (!keepUnlinkedConvertedWidgets && sgDef == null) {
             val schemaLinkNames = schema?.linkInputs()?.map { it.name }?.toSet() ?: emptySet()
             for (s in inputs) {
                 if (s.fromWidget && s.linkId == null && s.name !in schemaLinkNames) {
@@ -2730,7 +2780,7 @@ class GraphEditorState(
 
     private fun loadCanvasElements(
         lgNodes: List<LiteGraphNode>,
-        rawLinks: List<JsonArray>,
+        rawLinks: List<JsonElement>,
         lgGroups: List<LiteGraphGroup>,
         keepUnlinkedConvertedWidgets: Boolean = false,
     ) {
@@ -2741,7 +2791,7 @@ class GraphEditorState(
         selectedGroupId = null
         editingGroupTitleId = null
 
-        val parsedLinks = rawLinks.mapNotNull { LiteGraphLink.fromJsonArray(it) }
+        val parsedLinks = rawLinks.mapNotNull { LiteGraphLink.fromJsonElement(it) }
         links.addAll(parsedLinks)
         // Ensure every imported ComfyUI group has a unique positive ID (some saved workflows leave id=0)
         val usedGroupIds = HashSet<Int>()

@@ -10,6 +10,7 @@ data class SubgraphIoSlot(
     val name: String,
     val type: String = "*",
     val linkIds: List<Int> = emptyList(),
+    val label: String? = null,
 )
 
 @Serializable
@@ -25,7 +26,7 @@ data class SubgraphDefinition(
     val inputs: List<SubgraphIoSlot> = emptyList(),
     val outputs: List<SubgraphIoSlot> = emptyList(),
     val nodes: List<LiteGraphNode> = emptyList(),
-    val links: List<JsonArray> = emptyList(),
+    val links: List<JsonElement> = emptyList(),
     val groups: List<LiteGraphGroup> = emptyList(),
     val inputNode: SubgraphBoundaryNode = SubgraphBoundaryNode(-10, listOf(0f, 0f, 140f, 120f)),
     val outputNode: SubgraphBoundaryNode = SubgraphBoundaryNode(-20, listOf(700f, 0f, 140f, 120f)),
@@ -45,7 +46,7 @@ data class LiteGraphWorkflow(
     @SerialName("last_node_id") val lastNodeId: Int = 0,
     @SerialName("last_link_id") val lastLinkId: Int = 0,
     val nodes: List<LiteGraphNode> = emptyList(),
-    val links: List<JsonArray> = emptyList(),
+    val links: List<JsonElement> = emptyList(),
     val groups: List<LiteGraphGroup> = emptyList(),
     val config: JsonObject = JsonObject(emptyMap()),
     val extra: JsonObject = JsonObject(emptyMap()),
@@ -67,6 +68,7 @@ data class LiteGraphNode(
     val title: String? = null,
     val properties: JsonObject = JsonObject(emptyMap()),
     @SerialName("widgets_values") val widgetsValues: JsonElement? = null,
+    @SerialName("widgets_values_named") val widgetsValuesNamed: JsonObject? = null,
     val color: String? = null,
     val bgcolor: String? = null,
 ) {
@@ -98,6 +100,7 @@ data class LiteGraphInputSlot(
     val link: Int? = null,
     val widget: JsonObject? = null,
     @SerialName("slot_index") val slotIndex: Int? = null,
+    val label: String? = null,
 ) {
     fun typeString(): String = when (type) {
         is JsonPrimitive -> type.content
@@ -138,17 +141,43 @@ data class LiteGraphLink(
         add(type)
     }
 
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        put("id", id)
+        put("origin_id", originId)
+        put("origin_slot", originSlot)
+        put("target_id", targetId)
+        put("target_slot", targetSlot)
+        put("type", type)
+    }
+
     companion object {
         fun fromJsonArray(arr: JsonArray): LiteGraphLink? {
             if (arr.size < 5) return null
             return LiteGraphLink(
-                id = arr[0].jsonPrimitive.int,
-                originId = arr[1].jsonPrimitive.int,
-                originSlot = arr[2].jsonPrimitive.int,
-                targetId = arr[3].jsonPrimitive.int,
-                targetSlot = arr[4].jsonPrimitive.int,
+                id = arr[0].jsonPrimitive.intOrNull ?: return null,
+                originId = arr[1].jsonPrimitive.intOrNull ?: return null,
+                originSlot = arr[2].jsonPrimitive.intOrNull ?: return null,
+                targetId = arr[3].jsonPrimitive.intOrNull ?: return null,
+                targetSlot = arr[4].jsonPrimitive.intOrNull ?: return null,
                 type = arr.getOrNull(5)?.jsonPrimitive?.contentOrNull ?: "*",
             )
+        }
+
+        fun fromJsonObject(obj: JsonObject): LiteGraphLink? {
+            return LiteGraphLink(
+                id = obj["id"]?.jsonPrimitive?.intOrNull ?: return null,
+                originId = obj["origin_id"]?.jsonPrimitive?.intOrNull ?: return null,
+                originSlot = obj["origin_slot"]?.jsonPrimitive?.intOrNull ?: return null,
+                targetId = obj["target_id"]?.jsonPrimitive?.intOrNull ?: return null,
+                targetSlot = obj["target_slot"]?.jsonPrimitive?.intOrNull ?: return null,
+                type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "*",
+            )
+        }
+
+        fun fromJsonElement(el: JsonElement): LiteGraphLink? = when (el) {
+            is JsonArray -> fromJsonArray(el)
+            is JsonObject -> fromJsonObject(el)
+            else -> null
         }
     }
 }
@@ -224,6 +253,28 @@ object WorkflowJson {
 
     val DEFAULT_VIRTUAL_OMIT_TYPES: Set<String> = setOf("Note", "MarkdownNote")
     val DEFAULT_VIRTUAL_PASSTHROUGH_TYPES: Set<String> = setOf("Reroute")
+    val SUBGRAPH_WIDGET_TYPES: Set<String> = setOf("STRING", "INT", "FLOAT", "BOOLEAN", "COMBO")
+
+    fun extractSubgraphWidgetValues(sgNode: LiteGraphNode, sgDef: SubgraphDefinition): Map<String, JsonElement> {
+        val result = LinkedHashMap<String, JsonElement>()
+        val named = sgNode.widgetsValuesNamed
+        if (named != null && named.isNotEmpty()) {
+            for ((k, v) in named) result[k] = v
+            return result
+        }
+        val raw = sgNode.widgetsValues ?: return result
+        if (raw is JsonObject) {
+            for ((k, v) in raw) result[k] = v
+            return result
+        }
+        if (raw is JsonArray) {
+            val widgetSlots = sgDef.inputs.filter { it.type.uppercase() in SUBGRAPH_WIDGET_TYPES }
+            widgetSlots.forEachIndexed { idx, slot ->
+                if (idx < raw.size) result[slot.name] = raw[idx]
+            }
+        }
+        return result
+    }
 
     fun toPromptGraph(
         workflow: LiteGraphWorkflow,
@@ -236,15 +287,16 @@ object WorkflowJson {
 
         fun compileGraph(
             nodes: List<LiteGraphNode>,
-            rawLinks: List<JsonArray>,
+            rawLinks: List<JsonElement>,
             idPrefix: String,
             inputNodeId: Int?,
             parentInputResolver: (slotIndex: Int) -> Pair<String, Int>?,
+            parentWidgetValueResolver: (slotIndex: Int) -> JsonElement?,
             depth: Int,
         ): (outputNodeId: Int, outputSlot: Int) -> Pair<String, Int>? {
             if (depth > 16) error("Subgraph nesting depth exceeded 16 (possible cycle)")
             val nodeById = nodes.associateBy { it.id }
-            val linkById = rawLinks.mapNotNull { LiteGraphLink.fromJsonArray(it) }.associateBy { it.id }
+            val linkById = rawLinks.mapNotNull { LiteGraphLink.fromJsonElement(it) }.associateBy { it.id }
 
             // Cache compiled subgraph output resolvers keyed by subgraph instance node ID
             val subgraphOutputResolvers = mutableMapOf<Int, (Int) -> Pair<String, Int>?>()
@@ -254,14 +306,21 @@ object WorkflowJson {
             fun ensureSubgraphCompiled(sgNode: LiteGraphNode, sgDef: SubgraphDefinition): (Int) -> Pair<String, Int>? {
                 subgraphOutputResolvers[sgNode.id]?.let { return it }
                 val childPrefix = "$idPrefix${sgNode.id}:"
+                val sgWidgetVals = extractSubgraphWidgetValues(sgNode, sgDef)
                 val childOutResolver = compileGraph(
                     nodes = sgDef.nodes,
                     rawLinks = sgDef.links,
                     idPrefix = childPrefix,
                     inputNodeId = sgDef.inputNode.id,
                     parentInputResolver = { inSlot ->
-                        val parentSlot = sgNode.inputs.getOrNull(inSlot)
+                        val sgSlotName = sgDef.inputs.getOrNull(inSlot)?.name
+                        val parentSlot = sgSlotName?.let { name -> sgNode.inputs.firstOrNull { it.name == name } }
+                            ?: sgNode.inputs.getOrNull(inSlot)
                         parentSlot?.link?.let { lid -> resolveLinkOrigin(lid, mutableSetOf()) }
+                    },
+                    parentWidgetValueResolver = { inSlot ->
+                        val sgSlotName = sgDef.inputs.getOrNull(inSlot)?.name
+                        sgSlotName?.let { sgWidgetVals[it] }
                     },
                     depth = depth + 1,
                 )
@@ -323,12 +382,23 @@ object WorkflowJson {
                 val linkedNames = mutableSetOf<String>()
                 for (slot in node.inputs) {
                     val lid = slot.link ?: continue
-                    val resolved = resolveLinkOrigin(lid, mutableSetOf()) ?: continue
-                    inputsMap[slot.name] = buildJsonArray {
-                        add(resolved.first)
-                        add(resolved.second)
+                    val resolved = resolveLinkOrigin(lid, mutableSetOf())
+                    if (resolved != null) {
+                        inputsMap[slot.name] = buildJsonArray {
+                            add(resolved.first)
+                            add(resolved.second)
+                        }
+                        linkedNames.add(slot.name)
+                    } else if (inputNodeId != null) {
+                        val rawLink = linkById[lid]
+                        if (rawLink != null && rawLink.originId == inputNodeId) {
+                            val widgetOverride = parentWidgetValueResolver(rawLink.originSlot)
+                            if (widgetOverride != null) {
+                                inputsMap[slot.name] = widgetOverride
+                                linkedNames.add(slot.name)
+                            }
+                        }
                     }
-                    linkedNames.add(slot.name)
                 }
 
                 // 2. Map widgets_values onto non-linked widget inputs in declaration order
@@ -383,6 +453,7 @@ object WorkflowJson {
             idPrefix = "",
             inputNodeId = null,
             parentInputResolver = { null },
+            parentWidgetValueResolver = { null },
             depth = 0,
         )
         return result

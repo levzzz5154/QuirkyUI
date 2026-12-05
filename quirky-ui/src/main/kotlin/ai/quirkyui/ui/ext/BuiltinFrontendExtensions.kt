@@ -163,7 +163,9 @@ class BoundingBoxUiExtension : QuirkyUiExtension {
             override fun suppressesDefaultPreview(node: UiNode): Boolean = true
 
             override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float {
-                val boxCount = BboxDataCodec.parse(node.widgets.firstOrNull { it.name == "box_data" }?.value).boxes.size
+                val cw = node.widgets.firstOrNull { it.name == "width" }?.value?.toIntOrNull() ?: 1024
+                val ch = node.widgets.firstOrNull { it.name == "height" }?.value?.toIntOrNull() ?: 1024
+                val boxCount = BboxDataCodec.parse(node.widgets.firstOrNull { it.name == "box_data" }?.value, cw, ch).boxes.size
                 return computeBboxEditorWorldHeight(node.width, boxCount)
             }
 
