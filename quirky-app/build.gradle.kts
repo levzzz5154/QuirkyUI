@@ -65,7 +65,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Deb, TargetFormat.AppImage)
             packageName = "QuirkyUI"
-            packageVersion = "0.2.0"
+            packageVersion = "0.3.0"
             description = "Native Kotlin + Compose/Skia + LibTorch desktop node graph for ComfyUI workflows"
             licenseFile.set(rootProject.file("LICENSE"))
         }
