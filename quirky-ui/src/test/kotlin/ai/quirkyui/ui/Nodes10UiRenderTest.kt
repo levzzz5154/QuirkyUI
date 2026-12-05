@@ -1422,4 +1422,45 @@ class Nodes10UiRenderTest {
             client.close()
         }
     }
+
+    @Test
+    fun `updating schemas refreshes combo options on existing canvas nodes`() {
+        val client = QuirkyApiClient("http://127.0.0.1:1")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val state = GraphEditorState(client, scope)
+            val emptyClipSchema = ai.quirkyui.ui.client.RemoteNodeSchema(
+                classType = "CLIPLoader",
+                displayName = "Load CLIP",
+                category = "loaders",
+                description = "",
+                isOutputNode = false,
+                inputs = listOf(
+                    ai.quirkyui.ui.client.RemoteInputDef("clip_name", "COMBO", true, true, comboOptions = listOf("none")),
+                ),
+                outputs = listOf(ai.quirkyui.ui.client.RemoteOutputDef("CLIP", "CLIP")),
+            )
+            state.schemas = mapOf("CLIPLoader" to emptyClipSchema)
+            val clipNode = state.addNode("CLIPLoader", 100f, 100f)
+            assertEquals(listOf("none"), clipNode.widgets.first { it.name == "clip_name" }.options)
+            assertEquals("none", clipNode.widgets.first { it.name == "clip_name" }.value)
+
+            // Simulate Rescan Models / Add Model Root refreshing /object_info
+            val populatedClipSchema = emptyClipSchema.copy(
+                inputs = listOf(
+                    ai.quirkyui.ui.client.RemoteInputDef(
+                        "clip_name", "COMBO", true, true,
+                        comboOptions = listOf("qwen3.5_9b.safetensors", "t5xxl.safetensors"),
+                    ),
+                ),
+            )
+            state.schemas = mapOf("CLIPLoader" to populatedClipSchema)
+            assertEquals(listOf("qwen3.5_9b.safetensors", "t5xxl.safetensors"), clipNode.widgets.first { it.name == "clip_name" }.options)
+            assertEquals("qwen3.5_9b.safetensors", clipNode.widgets.first { it.name == "clip_name" }.value)
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+        }
+    }
 }

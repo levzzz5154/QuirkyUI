@@ -214,8 +214,55 @@ class GraphEditorState(
     private var nextNodeId = 1
     private var nextLinkId = 1
 
-    // Schemas fetched from `/object_info`
-    var schemas by mutableStateOf<Map<String, RemoteNodeSchema>>(emptyMap())
+    // Schemas fetched from `/object_info` — updating refreshes combo dropdown options on existing canvas nodes
+    private var _schemas by mutableStateOf<Map<String, RemoteNodeSchema>>(emptyMap())
+    var schemas: Map<String, RemoteNodeSchema>
+        get() = _schemas
+        set(value) {
+            _schemas = value
+            syncComboOptionsFromSchemas()
+        }
+
+    fun syncComboOptionsFromSchemas() {
+        for (node in nodes) {
+            val schema = _schemas[node.type]
+            if (schema != null) {
+                val widgetDefs = schema.widgetInputs().associateBy { it.name }
+                for (w in node.widgets) {
+                    if (w.type != "COMBO") continue
+                    val newOpts = widgetDefs[w.name]?.comboOptions ?: continue
+                    if (newOpts.isNotEmpty() && w.options != newOpts) {
+                        w.options = newOpts
+                        if ((w.value.isBlank() || w.value == "none") && newOpts.firstOrNull() != "none") {
+                            w.value = newOpts.first()
+                        }
+                    }
+                }
+            } else {
+                val sgDef = subgraphs[node.type] ?: continue
+                val innerLinks = sgDef.links.mapNotNull { LiteGraphLink.fromJsonElement(it) }
+                val innerNodeById = sgDef.nodes.associateBy { it.id }
+                for (w in node.widgets) {
+                    if (w.type != "COMBO") continue
+                    val sgIdx = sgDef.inputs.indexOfFirst { it.name == w.name }
+                    if (sgIdx < 0) continue
+                    val innerLink = innerLinks.firstOrNull { it.originId == sgDef.inputNode.id && it.originSlot == sgIdx } ?: continue
+                    val innerNode = innerNodeById[innerLink.targetId] ?: continue
+                    val innerSlotName = innerNode.inputs.getOrNull(innerLink.targetSlot)?.name ?: continue
+                    val newOpts = _schemas[innerNode.type]?.widgetInputs()?.firstOrNull { it.name == innerSlotName }?.comboOptions ?: continue
+                    if (newOpts.isNotEmpty()) {
+                        val merged = if (w.value.isNotBlank() && w.value != "none" && w.value !in newOpts) newOpts + w.value else newOpts
+                        if (w.options != merged) {
+                            w.options = merged
+                            if ((w.value.isBlank() || w.value == "none") && newOpts.firstOrNull() != "none") {
+                                w.value = newOpts.first()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Frontend node & custom UI extension registry (built-ins + custom_nodes/*.jar QuirkyUiExtensions)
     val extensionManager = FrontendExtensionManager()
