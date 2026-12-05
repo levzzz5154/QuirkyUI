@@ -94,7 +94,7 @@ object FolderPaths {
         val standardFolders = listOf(
             "checkpoints", "diffusion_models", "unet", "vae", "vae_approx",
             "text_encoders", "clip", "clip_vision", "loras",
-            "controlnet", "embeddings", "upscale_models", "configs",
+            "controlnet", "ipadapter", "embeddings", "upscale_models", "configs",
         )
         for (f in standardFolders) {
             folderMap[f] = mutableListOf()

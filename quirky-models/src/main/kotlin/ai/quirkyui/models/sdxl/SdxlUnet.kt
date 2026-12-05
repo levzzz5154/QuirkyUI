@@ -109,8 +109,27 @@ class SdxlUnet(
         val v = ctx.linear(weights.weight("$prefix.to_v.weight", device, computeDtype))
             .reshape(b, seqK, numHeads, headDim).transpose(1, 2)
 
-        val out = Tensor.sdpa(q, k, v)
+        var out = Tensor.sdpa(q, k, v)
             .transpose(1, 2).contiguous().reshape(b, seqQ, numHeads * headDim)
+
+        // Inject decoupled IP-Adapter cross-attention when active on attn2
+        val ipAdapters = if (context != null) IpAdapterContext.currentAdapters() else null
+        if (!ipAdapters.isNullOrEmpty()) {
+            val attnIdx = IpAdapterContext.nextAttn2Index()
+            for (adapter in ipAdapters) {
+                val kv = adapter.kvWeights[attnIdx] ?: continue
+                val ipTok = if (adapter.ipTokens.size(0) < b) adapter.ipTokens.repeat(b, 1L, 1L) else adapter.ipTokens
+                val seqIp = ipTok.size(1)
+                val kIp = ipTok.linear(kv.first.to(device = device, dtype = computeDtype))
+                    .reshape(b, seqIp, numHeads, headDim).transpose(1, 2)
+                val vIp = ipTok.linear(kv.second.to(device = device, dtype = computeDtype))
+                    .reshape(b, seqIp, numHeads, headDim).transpose(1, 2)
+                val ipOut = Tensor.sdpa(q, kIp, vIp)
+                    .transpose(1, 2).contiguous().reshape(b, seqQ, numHeads * headDim)
+                out = out + ipOut * adapter.weight.toDouble()
+            }
+        }
+
         out.linear(
             weights.weight("$prefix.to_out.0.weight", device, computeDtype),
             weights.weight("$prefix.to_out.0.bias", device, computeDtype),
@@ -227,6 +246,27 @@ class SdxlUnet(
         val hs = ArrayDeque<Tensor>()
         var h = x.to(device = device, dtype = computeDtype)
 
+        // Evaluate any attached ControlNet chain for the current timestep
+        val ctrlChain = (cond.first().metadata["control"] as? ControlNetApplication)?.flatten().orEmpty()
+        val ctrlSkips = arrayOfNulls<Tensor>(9)
+        var ctrlMid: Tensor? = null
+        if (ctrlChain.isNotEmpty()) {
+            val progress = HookGroup.sigmaToProgress(modelSampling, sigma)
+            for (app in ctrlChain) {
+                if (progress !in app.startPercent..app.endPercent || app.strength == 0f) continue
+                val res = app.controlNet.forward(x, tVal, cond, app.hintImage, app.strength, device)
+                for (si in 0 until minOf(9, res.outputSkips.size)) {
+                    val cur = ctrlSkips[si]
+                    val addT = res.outputSkips[si].also { track(it) }
+                    ctrlSkips[si] = if (cur == null) addT else (cur + addT)
+                }
+                res.middle?.let { m ->
+                    val addM = m.also { track(it) }
+                    ctrlMid = if (ctrlMid == null) addM else (ctrlMid!! + addM)
+                }
+            }
+        }
+
         // input_blocks.0: conv_in
         h = h.conv2d(weights.weight("$p.input_blocks.0.0.weight", device, computeDtype), weights.weight("$p.input_blocks.0.0.bias", device, computeDtype), padding = 1 to 1)
         hs.addLast(h)
@@ -252,11 +292,13 @@ class SdxlUnet(
         h = resBlock("$p.middle_block.0", h, emb, device)
         h = spatialTransformer("$p.middle_block.1", h, context, depth = 10, numHeads = 20, headDim = 64, device = device)
         h = resBlock("$p.middle_block.2", h, emb, device)
+        ctrlMid?.let { m -> h = h + m }
 
         // output_blocks 0..2 (1280ch, depth=10, heads=20; block 2 has upsample at .2)
         for (i in 0..2) {
-            val skip = hs.removeLast()
-            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(skip)
+            val rawSkip = hs.removeLast()
+            val skip = ctrlSkips[8 - i]?.let { rawSkip + it } ?: rawSkip
+            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(rawSkip)
             val r = resBlock("$p.output_blocks.$i.0", cat, emb, device); release(cat)
             h = spatialTransformer("$p.output_blocks.$i.1", r, context, depth = 10, numHeads = 20, headDim = 64, device = device); release(r)
             if (i == 2) {
@@ -265,8 +307,9 @@ class SdxlUnet(
         }
         // output_blocks 3..5 (640ch, depth=2, heads=10; block 5 has upsample at .2)
         for (i in 3..5) {
-            val skip = hs.removeLast()
-            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(skip)
+            val rawSkip = hs.removeLast()
+            val skip = ctrlSkips[8 - i]?.let { rawSkip + it } ?: rawSkip
+            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(rawSkip)
             val r = resBlock("$p.output_blocks.$i.0", cat, emb, device); release(cat)
             h = spatialTransformer("$p.output_blocks.$i.1", r, context, depth = 2, numHeads = 10, headDim = 64, device = device); release(r)
             if (i == 5) {
@@ -275,8 +318,9 @@ class SdxlUnet(
         }
         // output_blocks 6..8 (320ch, depth=0)
         for (i in 6..8) {
-            val skip = hs.removeLast()
-            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(skip)
+            val rawSkip = hs.removeLast()
+            val skip = ctrlSkips[8 - i]?.let { rawSkip + it } ?: rawSkip
+            val cat = Tensor.cat(listOf(h, skip), dim = 1); release(h); release(rawSkip)
             h = resBlock("$p.output_blocks.$i.0", cat, emb, device); release(cat)
         }
 

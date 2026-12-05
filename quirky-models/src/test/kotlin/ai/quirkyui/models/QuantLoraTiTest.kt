@@ -237,4 +237,67 @@ class QuantLoraTiTest {
         val g = ai.quirkyui.torch.NativeTorch.cudaGraphCreate()
         if (g != 0L) ai.quirkyui.torch.NativeTorch.cudaGraphDestroy(g)
     }
+
+    @Test
+    fun `ClipVisionModel and IpAdapterModel project image embeddings cleanly`() {
+        // Tiny synthetic 1-layer CLIP ViT (imageSize=8, patchSize=4 -> 2x2=4 patches + 1 cls = 5 tokens, hidden=16, heads=2)
+        val hidden = 16L
+        val mlpDim = 32L
+        val projDim = 8L
+        val map = linkedMapOf(
+            "vision_model.embeddings.patch_embedding.weight" to Tensor.zeros(hidden, 3L, 4L, 4L, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.embeddings.class_embedding" to Tensor.zeros(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.embeddings.position_embedding.weight" to Tensor.zeros(5L, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.pre_layrnorm.weight" to Tensor.ones(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.pre_layrnorm.bias" to Tensor.zeros(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.layer_norm1.weight" to Tensor.ones(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.layer_norm1.bias" to Tensor.zeros(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.self_attn.q_proj.weight" to Tensor.zeros(hidden, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.self_attn.k_proj.weight" to Tensor.zeros(hidden, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.self_attn.v_proj.weight" to Tensor.zeros(hidden, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.self_attn.out_proj.weight" to Tensor.zeros(hidden, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.layer_norm2.weight" to Tensor.ones(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.layer_norm2.bias" to Tensor.zeros(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.mlp.fc1.weight" to Tensor.zeros(mlpDim, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.encoder.layers.0.mlp.fc2.weight" to Tensor.zeros(hidden, mlpDim, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.post_layernorm.weight" to Tensor.ones(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "vision_model.post_layernorm.bias" to Tensor.zeros(hidden, dtype = DType.FLOAT32, device = Device.CPU),
+            "visual_projection.weight" to Tensor.zeros(projDim, hidden, dtype = DType.FLOAT32, device = Device.CPU),
+        )
+        val cv = ai.quirkyui.models.sdxl.ClipVisionModel(
+            weights = WeightStore("tiny_vit", map, Device.CPU),
+            imageSize = 8, patchSize = 4, hiddenSize = 16, numHeads = 2, numLayers = 1,
+            useQuickGelu = false, computeDtype = DType.FLOAT32, name = "tiny_vit",
+        )
+        val projMap = linkedMapOf(
+            "proj.weight" to Tensor.zeros(4L * 16L, projDim, dtype = DType.FLOAT32, device = Device.CPU),
+            "proj.bias" to Tensor.zeros(4L * 16L, dtype = DType.FLOAT32, device = Device.CPU),
+            "norm.weight" to Tensor.ones(16L, dtype = DType.FLOAT32, device = Device.CPU),
+            "norm.bias" to Tensor.zeros(16L, dtype = DType.FLOAT32, device = Device.CPU),
+        )
+        val ipa = ai.quirkyui.models.sdxl.IpAdapterModel(
+            name = "tiny_ipadapter",
+            imageProjWeights = WeightStore("tiny_ipa_proj", projMap, Device.CPU),
+            kvWeights = emptyMap(),
+            numTokens = 4,
+            crossAttnDim = 16,
+        )
+        try {
+            val img = ai.quirkyui.core.ImageBatch(Tensor.zeros(1L, 8L, 8L, 3L, dtype = DType.FLOAT32, device = Device.CPU))
+            val out = cv.encode(img, device = Device.CPU)
+            try {
+                assertContentEquals(longArrayOf(1L, projDim), out.imageEmbeds.shape)
+                assertContentEquals(longArrayOf(1L, 5L, hidden), out.lastHiddenState.shape)
+                val ipTokens = ipa.projectImageEmbeds(out, Device.CPU, DType.FLOAT32)
+                assertContentEquals(longArrayOf(1L, 4L, 16L), ipTokens.shape)
+                ipTokens.close()
+            } finally {
+                out.close()
+                img.tensor.close()
+            }
+        } finally {
+            ipa.close()
+            cv.close()
+        }
+    }
 }

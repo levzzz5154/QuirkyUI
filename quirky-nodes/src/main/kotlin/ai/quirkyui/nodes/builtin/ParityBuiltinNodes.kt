@@ -1,5 +1,6 @@
 package ai.quirkyui.nodes.builtin
 
+import ai.quirkyui.models.sdxl.*
 import ai.quirkyui.models.upscale.UpscaleModel
 import ai.quirkyui.core.*
 import ai.quirkyui.models.samplers.*
@@ -2370,6 +2371,137 @@ object ParityBuiltinNodes {
                     }
                 }
                 NodeResult(listOf(optimized))
+            }
+        },
+
+        // ---- ControlNet, CLIP Vision & IP-Adapter ----
+
+        quirkyNode("ControlNetLoader") {
+            displayName = "Load ControlNet Model"
+            category = "loaders"
+            comboInput("control_net_name") { FolderPaths.listFiles("controlnet").ifEmpty { listOf("none") } }
+            output("CONTROL_NET", "CONTROL_NET")
+            execute { inp ->
+                val name = inp.string("control_net_name")
+                val file = FolderPaths.resolveFile("controlnet", name)
+                    ?: error("ControlNet '$name' not found in controlnet folders")
+                NodeResult(listOf(SdxlControlNet.load(file)))
+            }
+        },
+
+        quirkyNode("ControlNetApply") {
+            displayName = "Apply ControlNet (OLD)"
+            category = "conditioning/controlnet"
+            input("conditioning", "CONDITIONING")
+            input("control_net", "CONTROL_NET")
+            input("image", "IMAGE")
+            floatInput("strength", default = 1.0, min = 0.0, max = 10.0, step = 0.01)
+            output("CONDITIONING", "CONDITIONING")
+            execute { inp ->
+                val cond = inp.require<Conditioning>("conditioning")
+                val cn = inp.require<SdxlControlNet>("control_net")
+                val img = inp.require<ImageBatch>("image")
+                val strength = inp.float("strength", 1f)
+                val updated = cond.map { entry ->
+                    val prev = entry.metadata["control"] as? ControlNetApplication
+                    val app = ControlNetApplication(cn, img, strength, 0f, 1f, prev)
+                    entry.copy(metadata = entry.metadata + ("control" to app))
+                }
+                NodeResult(listOf(updated))
+            }
+        },
+
+        quirkyNode("ControlNetApplyAdvanced") {
+            displayName = "Apply ControlNet"
+            category = "conditioning/controlnet"
+            input("positive", "CONDITIONING")
+            input("negative", "CONDITIONING")
+            input("control_net", "CONTROL_NET")
+            input("image", "IMAGE")
+            floatInput("strength", default = 1.0, min = 0.0, max = 10.0, step = 0.01)
+            floatInput("start_percent", default = 0.0, min = 0.0, max = 1.0, step = 0.001)
+            floatInput("end_percent", default = 1.0, min = 0.0, max = 1.0, step = 0.001)
+            output("positive", "CONDITIONING")
+            output("negative", "CONDITIONING")
+            execute { inp ->
+                val pos = inp.require<Conditioning>("positive")
+                val neg = inp.require<Conditioning>("negative")
+                val cn = inp.require<SdxlControlNet>("control_net")
+                val img = inp.require<ImageBatch>("image")
+                val strength = inp.float("strength", 1f)
+                val startPct = inp.float("start_percent", 0f)
+                val endPct = inp.float("end_percent", 1f)
+                fun attach(c: Conditioning): Conditioning = c.map { entry ->
+                    val prev = entry.metadata["control"] as? ControlNetApplication
+                    val app = ControlNetApplication(cn, img, strength, startPct, endPct, prev)
+                    entry.copy(metadata = entry.metadata + ("control" to app))
+                }
+                NodeResult(listOf(attach(pos), attach(neg)))
+            }
+        },
+
+        quirkyNode("CLIPVisionLoader") {
+            displayName = "Load CLIP Vision"
+            category = "loaders"
+            comboInput("clip_name") { FolderPaths.listFiles("clip_vision").ifEmpty { listOf("none") } }
+            output("CLIP_VISION", "CLIP_VISION")
+            execute { inp ->
+                val name = inp.string("clip_name")
+                val file = FolderPaths.resolveFile("clip_vision", name)
+                    ?: error("CLIP Vision model '$name' not found in clip_vision folders")
+                NodeResult(listOf(ClipVisionModel.load(file)))
+            }
+        },
+
+        quirkyNode("CLIPVisionEncode") {
+            displayName = "CLIP Vision Encode"
+            category = "conditioning"
+            input("clip_vision", "CLIP_VISION")
+            input("image", "IMAGE")
+            comboInput("crop", listOf("center", "none"), default = "center")
+            output("CLIP_VISION_OUTPUT", "CLIP_VISION_OUTPUT")
+            execute { inp ->
+                val cv = inp.require<ClipVisionModel>("clip_vision")
+                val img = inp.require<ImageBatch>("image")
+                val crop = inp.string("crop", "center")
+                NodeResult(listOf(cv.encode(img, crop = crop)))
+            }
+        },
+
+        quirkyNode("IPAdapterModelLoader") {
+            displayName = "Load IPAdapter Model"
+            category = "ipadapter/loaders"
+            comboInput("ipadapter_file") { FolderPaths.listFiles("ipadapter").ifEmpty { listOf("none") } }
+            output("IPADAPTER", "IPADAPTER")
+            execute { inp ->
+                val name = inp.string("ipadapter_file")
+                val file = FolderPaths.resolveFile("ipadapter", name)
+                    ?: error("IP-Adapter model '$name' not found in ipadapter folders")
+                NodeResult(listOf(IpAdapterModel.load(file)))
+            }
+        },
+
+        quirkyNode("IPAdapterApply") {
+            displayName = "Apply IPAdapter"
+            category = "ipadapter"
+            input("ipadapter", "IPADAPTER")
+            input("clip_vision", "CLIP_VISION")
+            input("image", "IMAGE")
+            input("model", "MODEL")
+            floatInput("weight", default = 1.0, min = -1.0, max = 5.0, step = 0.05)
+            floatInput("start_at", default = 0.0, min = 0.0, max = 1.0, step = 0.001)
+            floatInput("end_at", default = 1.0, min = 0.0, max = 1.0, step = 0.001)
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val ipa = inp.require<IpAdapterModel>("ipadapter")
+                val cv = inp.require<ClipVisionModel>("clip_vision")
+                val img = inp.require<ImageBatch>("image")
+                val model = inp.require<DiffusionModel>("model")
+                val weight = inp.float("weight", 1f)
+                val startAt = inp.float("start_at", 0f)
+                val endAt = inp.float("end_at", 1f)
+                val visionOut = cv.encode(img)
+                NodeResult(listOf(ipa.applyToModel(model, visionOut, weight = weight, startAt = startAt, endAt = endAt)))
             }
         },
     )

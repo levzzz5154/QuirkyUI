@@ -27,6 +27,7 @@ QuirkyUI works in **two modes**:
   - **Krea 2** (SingleStreamDiT INT8-ConvRot + Qwen3-VL-4B + Wan 2.1 VAE)
   - **Microraptor / Nanosaur2** (via bundled plugin)
   - **Super-Resolution Upscalers** (`UpscaleModelLoader`, `ImageUpscaleWithModel`): native **RRDBNet** (ESRGAN / Real-ESRGAN x1/x2/x4/x8) and **SRVGGNetCompact** with tiled feathered inference and a safe pure-Kotlin `.pth`/`.pt` zip reader
+  - **ControlNet, CLIP Vision & IP-Adapter**: native SDXL **ControlNet** (`ControlNetLoader`, `ControlNetApply`, `ControlNetApplyAdvanced`, chained multi-ControlNet support), **CLIP Vision** (`CLIPVisionLoader`, `CLIPVisionEncode`), and **IP-Adapter** (`IPAdapterModelLoader`, `IPAdapterApply` decoupled cross-attention)
 - **Quantization, LoRAs, Tokenizers & Acceleration**:
   - Native **INT8 W8A8 ConvRot** (`at::_int_mm` + fused CUDA kernels) and **FP8 Linear** (`at::_scaled_mm` on SM89+ CUDA with universal fallback)
   - **True on-the-fly CUDA + CPU GGUF v2/v3** (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0/1`, `Q5_0/1`, `Q8_0`): weights stay compressed in RAM & VRAM (with `comfy-aimdo` VBAR streaming and llama.cpp text-encoder key remapping) and dequantize per-layer on GPU
@@ -141,7 +142,7 @@ QuirkyUI never requires duplicating model files — all four sources below are m
 
 ## Known Limitations (`v0.2.0-alpha`)
 - **Platform**: Linux x86_64 only (NVIDIA CUDA + CPU fallback); Windows/macOS and ROCm/Metal are not yet supported.
-- **Native Model Coverage**: SDXL, Anima, MOSS-Image, Krea 2, Microraptor, and RRDBNet/SRVGGNetCompact upscalers are implemented natively. Flux.1, SD 1.5, ControlNet, IP-Adapter, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
+- **Native Model Coverage**: SDXL (with ControlNet, CLIP Vision & IP-Adapter), Anima, MOSS-Image, Krea 2, Microraptor, and RRDBNet/SRVGGNetCompact upscalers are implemented natively. Flux.1, SD 1.5, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
 - **Custom Nodes**: Embedded mode loads Kotlin `.quirky.kts` scripts and `.jar` plugins rather than Python `*.py` custom nodes. See [docs/COMFYUI_GAPS.md](docs/COMFYUI_GAPS.md) for the full parity audit.
 
 ---

@@ -10,7 +10,7 @@
 
 | Subsystem | Current Status | What Exists Today | Remaining Gaps vs. ComfyUI |
 | --- | --- | --- | --- |
-| **Model Architectures** | Specialized (Modern DiT + SDXL + Upscalers) | SDXL, Anima, MOSS-Image, Krea 2 (+ Microraptor/Nanosaur2 via plugin), native RRDBNet (ESRGAN/Real-ESRGAN) & SRVGGNetCompact upscalers | No SD 1.5, Flux.1, SD3.5, Qwen-Image, Video (Wan/Hunyuan/LTX), Audio, ControlNet, or IP-Adapter |
+| **Model Architectures** | Specialized (Modern DiT + SDXL + ControlNet/IP-Adapter + Upscalers) | SDXL, Anima, MOSS-Image, Krea 2 (+ Microraptor/Nanosaur2 via plugin), native SDXL ControlNet, CLIP Vision + IP-Adapter, native RRDBNet (ESRGAN/Real-ESRGAN) & SRVGGNetCompact upscalers | No SD 1.5, Flux.1, SD3.5, Qwen-Image, Video (Wan/Hunyuan/LTX), or Audio |
 | **Quantization & Offload** | Very Strong | Native INT8 W8A8 ConvRot (`at::_int_mm`), native FP8 (`at::_scaled_mm` SM89+ w/ fallback), **true on-the-fly CUDA + CPU GGUF** (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0/1`, `Q5_0/1`, `Q8_0` kept compressed in RAM/VRAM + llama.cpp key remapping), safe pure-Kotlin PyTorch zip `.pth`/`.pt` reader, `comfy-aimdo` VBAR, zero-copy POSIX `mmap` | No NVFP4/MXFP4/NF4/GPTQ/AWQ or legacy pre-zip Pickle `.ckpt` loaders |
 | **LoRA & Prompting** | **Parity** | Standard LoRA + LyCORIS (DoRA, LoHa, LoKr, OFT/BOFT, GLoRA, IA3, Conv2d, `diff`/`diff_b`), timestep-keyframed **LoRA Hooks** (`CreateHookLora`, `CreateHookKeyframe`, `CreateHookKeyframesInterpolated`, `SetHookKeyframes`, `CombineHooks`, `ApplyHooksToModel`), auto-downloaded tokenizers (`sd1`, `t5`, `qwen25`, `qwen35`), Textual Inversion `embedding:<name>`, CLIP-skip, `DualCLIPLoader`/`TripleCLIPLoader`, dynamic prompts `{a\|b}`, `(word:1.3)` emphasis | None for standard image LoRA/LyCORIS/prompting workflows |
 | **Execution Engine** | **Execution v2 Parity** | Demand-driven DAG, `IS_CHANGED`, lazy inputs (`checkLazyStatus`), `ExecutionBlocker`, `INPUT_IS_LIST`/`OUTPUT_IS_LIST`, dynamic `NodeResult.expand`, `VALIDATE_INPUTS`, Classic/LRU/None cache modes | No Python `comfy_api` V3 schema runtime |
@@ -59,7 +59,7 @@
 - **Major Image Architectures**: Flux.1 (Dev/Schnell/Fill/Kontext/Redux), SD 1.5 / SD 2.x, SD3 / SD3.5, HunyuanDiT, Lumina2, AuraFlow, PixArt, Kolors, HiDream, Qwen-Image, Chroma, Z-Image, Stable Cascade.
 - **Video Generation Models**: Wan 2.1 / Wan 2.2 (T2V/I2V/VACE), HunyuanVideo, LTX-Video / LTX-2, CogVideoX, Mochi, Cosmos Video, SVD, AnimateDiff.
 - **Audio & 3D Models**: Stable Audio, ACE-Step, Hunyuan3D, TripoSG.
-- **Structural Guidance**: ControlNet / DiffControlNet / T2I-Adapter, CLIP Vision (`CLIPVisionLoader`, `CLIPVisionEncode`), IP-Adapter, StyleModel, GLIGEN, PhotoMaker, InstantID, and transformer upscalers (SwinIR/HAT/DAT).
+- **Additional Guidance & Upscalers**: T2I-Adapter, StyleModel, GLIGEN, PhotoMaker, InstantID, and transformer upscalers (SwinIR/HAT/DAT).
 
 ### 2. Advanced Quantization & Legacy Formats
 - **4-bit & Legacy Formats**: NVFP4 / MXFP4 / NF4 / GPTQ / AWQ kernels and legacy pre-zip Pickle `.ckpt` weight loaders.
