@@ -50,13 +50,21 @@ data class CudaMemoryInfo(
     val effectiveFreeBytes: Long get() = freeBytes + (torchReservedBytes - torchAllocatedBytes).coerceAtLeast(0L)
 }
 
-enum class AttentionBackend(val comfyName: String) {
-    PYTORCH("pytorch attention"),
-    COMFY_KITCHEN_INT8("comfy kitchen attention");
+enum class AttentionBackend(val comfyName: String, val sdpaMode: Int) {
+    PYTORCH("pytorch attention", 0),
+    FLASH_SDP("flash attention (sdpa)", 1),
+    MEM_EFFICIENT_SDP("memory efficient (sdpa)", 2),
+    MATH_SDP("math attention (sdpa)", 3),
+    CUDNN_SDP("cudnn attention (sdpa)", 4),
+    COMFY_KITCHEN_INT8("comfy kitchen attention", 0);
 
     companion object {
         fun fromComfyName(name: String): AttentionBackend = when (name.trim().lowercase()) {
             "comfy kitchen attention", "comfy_kitchen_int8", "int8" -> COMFY_KITCHEN_INT8
+            "flash attention (sdpa)", "flash", "flash_sdp" -> FLASH_SDP
+            "memory efficient (sdpa)", "mem_efficient", "xformers" -> MEM_EFFICIENT_SDP
+            "math attention (sdpa)", "math", "math_sdp" -> MATH_SDP
+            "cudnn attention (sdpa)", "cudnn", "cudnn_sdp" -> CUDNN_SDP
             else -> PYTORCH
         }
     }
@@ -93,10 +101,16 @@ object AttentionContext {
         val prev = currentLocal.get()
         if (prev == backend) return block()
         currentLocal.set(backend)
+        if (backend.sdpaMode != prev.sdpaMode) {
+            runCatching { NativeTorch.setSdpaBackend(backend.sdpaMode) }
+        }
         return try {
             block()
         } finally {
             currentLocal.set(prev)
+            if (backend.sdpaMode != prev.sdpaMode) {
+                runCatching { NativeTorch.setSdpaBackend(prev.sdpaMode) }
+            }
         }
     }
 

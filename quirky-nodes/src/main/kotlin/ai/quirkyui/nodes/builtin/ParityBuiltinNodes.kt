@@ -1,5 +1,6 @@
 package ai.quirkyui.nodes.builtin
 
+import ai.quirkyui.models.upscale.UpscaleModel
 import ai.quirkyui.core.*
 import ai.quirkyui.models.samplers.*
 import ai.quirkyui.torch.*
@@ -2160,5 +2161,290 @@ object ParityBuiltinNodes {
                 NodeResult(listOf(SigmasSpec(sigmas, 1.0f)))
             }
         },
+
+        quirkyNode("UpscaleModelLoader") {
+            displayName = "Load Upscale Model"
+            category = "loaders"
+            comboInput("model_name") { FolderPaths.listFiles("upscale_models").ifEmpty { listOf("none") } }
+            output("UPSCALE_MODEL", "UPSCALE_MODEL")
+            execute { inp ->
+                val name = inp.string("model_name")
+                val file = FolderPaths.resolveFile("upscale_models", name)
+                    ?: error("Upscale model '$name' not found in upscale_models folders")
+                val model = UpscaleModel.load(file)
+                NodeResult(listOf(model))
+            }
+        },
+
+        quirkyNode("ImageUpscaleWithModel") {
+            displayName = "Upscale Image (using Model)"
+            category = "image/upscaling"
+            input("upscale_model", "UPSCALE_MODEL")
+            input("image", "IMAGE")
+            output("IMAGE", "IMAGE")
+            execute { inp ->
+                val model = inp.require<UpscaleModel>("upscale_model")
+                val img = inp.require<ImageBatch>("image")
+                val upscaled = model.upscaleImage(img.tensor)
+                NodeResult(listOf(ImageBatch(upscaled)))
+            }
+        },
+
+        // ---- LoRA Hooks & Timestep Keyframes ----
+
+        quirkyNode("CreateHookLora") {
+            displayName = "Create Hook LoRA"
+            category = "advanced/hooks/create"
+            comboInput("lora_name") { FolderPaths.listFiles("loras").ifEmpty { listOf("none") } }
+            floatInput("strength_model", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            floatInput("strength_clip", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            input("prev_hooks", "HOOKS", required = false)
+            output("HOOKS", "HOOKS")
+            execute { inp ->
+                val prev = inp.optional<HookGroup>("prev_hooks")
+                val spec = LoraHookSpec(
+                    loraName = inp.string("lora_name"),
+                    strengthModel = inp.float("strength_model", 1f),
+                    strengthClip = inp.float("strength_clip", 1f),
+                )
+                NodeResult(listOf((prev ?: HookGroup()).combine(HookGroup(listOf(spec)))))
+            }
+        },
+
+        quirkyNode("CreateHookLoraModelOnly") {
+            displayName = "Create Hook LoRA (model only)"
+            category = "advanced/hooks/create"
+            comboInput("lora_name") { FolderPaths.listFiles("loras").ifEmpty { listOf("none") } }
+            floatInput("strength_model", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            input("prev_hooks", "HOOKS", required = false)
+            output("HOOKS", "HOOKS")
+            execute { inp ->
+                val prev = inp.optional<HookGroup>("prev_hooks")
+                val spec = LoraHookSpec(
+                    loraName = inp.string("lora_name"),
+                    strengthModel = inp.float("strength_model", 1f),
+                    strengthClip = 0f,
+                )
+                NodeResult(listOf((prev ?: HookGroup()).combine(HookGroup(listOf(spec)))))
+            }
+        },
+
+        quirkyNode("CreateHookKeyframe") {
+            displayName = "Create Hook Keyframe"
+            category = "advanced/hooks/scheduling"
+            floatInput("strength_mult", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            floatInput("start_percent", default = 0.0, min = 0.0, max = 1.0, step = 0.001)
+            input("prev_hook_kf", "HOOK_KEYFRAMES", required = false)
+            output("HOOK_KEYFRAMES", "HOOK_KEYFRAMES")
+            execute { inp ->
+                val prev = inp.optional<HookKeyframeGroup>("prev_hook_kf") ?: HookKeyframeGroup()
+                val kf = HookKeyframe(
+                    strengthMult = inp.float("strength_mult", 1f),
+                    startPercent = inp.float("start_percent", 0f),
+                )
+                NodeResult(listOf(prev.plus(kf)))
+            }
+        },
+
+        quirkyNode("CreateHookKeyframesInterpolated") {
+            displayName = "Create Hook Keyframes Interpolated"
+            category = "advanced/hooks/scheduling"
+            floatInput("strength_start", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            floatInput("strength_end", default = 1.0, min = -20.0, max = 20.0, step = 0.01)
+            comboInput("interpolation", listOf("linear", "ease_in", "ease_out", "ease_in_out"), default = "linear")
+            floatInput("start_percent", default = 0.0, min = 0.0, max = 1.0, step = 0.001)
+            floatInput("end_percent", default = 1.0, min = 0.0, max = 1.0, step = 0.001)
+            intInput("keyframes_count", default = 5, min = 2, max = 100)
+            input("prev_hook_kf", "HOOK_KEYFRAMES", required = false)
+            output("HOOK_KEYFRAMES", "HOOK_KEYFRAMES")
+            execute { inp ->
+                val prev = inp.optional<HookKeyframeGroup>("prev_hook_kf")
+                val interp = HookKeyframeGroup.interpolated(
+                    strengthStart = inp.float("strength_start", 1f),
+                    strengthEnd = inp.float("strength_end", 1f),
+                    startPercent = inp.float("start_percent", 0f),
+                    endPercent = inp.float("end_percent", 1f),
+                    interpolation = inp.string("interpolation", "linear"),
+                    keyframesCount = inp.int("keyframes_count", 5),
+                )
+                val merged = if (prev != null) HookKeyframeGroup(prev.keyframes + interp.keyframes) else interp
+                NodeResult(listOf(merged))
+            }
+        },
+
+        quirkyNode("SetHookKeyframes") {
+            displayName = "Set Hook Keyframes"
+            category = "advanced/hooks/scheduling"
+            input("hooks", "HOOKS")
+            input("hook_kf", "HOOK_KEYFRAMES", required = false)
+            output("HOOKS", "HOOKS")
+            execute { inp ->
+                val hooks = inp.require<HookGroup>("hooks")
+                val kf = inp.optional<HookKeyframeGroup>("hook_kf")
+                NodeResult(listOf(if (kf != null) hooks.withKeyframes(kf) else hooks))
+            }
+        },
+
+        quirkyNode("CombineHooks") {
+            displayName = "Combine Hooks"
+            category = "advanced/hooks/combine"
+            input("hooks_A", "HOOKS", required = false)
+            input("hooks_B", "HOOKS", required = false)
+            output("HOOKS", "HOOKS")
+            execute { inp ->
+                val a = inp.optional<HookGroup>("hooks_A") ?: HookGroup()
+                val b = inp.optional<HookGroup>("hooks_B")
+                NodeResult(listOf(a.combine(b)))
+            }
+        },
+
+        quirkyNode("ApplyHooksToModel") {
+            displayName = "Apply Hooks to Model"
+            category = "advanced/hooks"
+            input("model", "MODEL")
+            input("hooks", "HOOKS")
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val hooks = inp.require<HookGroup>("hooks")
+                NodeResult(listOf(hooks.applyToModel(model)))
+            }
+        },
+
+        // ---- Acceleration: TeaCache / FirstBlockCache & Native Compile (CUDA Graphs / SDPA) ----
+
+        quirkyNode("TeaCache") {
+            displayName = "TeaCache"
+            category = "model_patches/optimization"
+            input("model", "MODEL")
+            floatInput("rel_l1_thresh", default = 0.25, min = 0.0, max = 2.0, step = 0.01)
+            floatInput("start_percent", default = 0.15, min = 0.0, max = 1.0, step = 0.01)
+            floatInput("end_percent", default = 0.90, min = 0.0, max = 1.0, step = 0.01)
+            intInput("max_consecutive_skips", default = 2, min = 0, max = 10)
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val thresh = inp.double("rel_l1_thresh", 0.25)
+                val startPct = inp.float("start_percent", 0.15f)
+                val endPct = inp.float("end_percent", 0.90f)
+                val maxSkips = inp.int("max_consecutive_skips", 2)
+                NodeResult(listOf(wrapWithResidualCache(model, thresh, startPct, endPct, maxSkips)))
+            }
+        },
+
+        quirkyNode("ApplyFirstBlockCache") {
+            displayName = "Apply First Block Cache"
+            category = "model_patches/optimization"
+            input("model", "MODEL")
+            floatInput("residual_diff_threshold", default = 0.20, min = 0.0, max = 2.0, step = 0.01)
+            floatInput("start", default = 0.10, min = 0.0, max = 1.0, step = 0.01)
+            floatInput("end", default = 0.95, min = 0.0, max = 1.0, step = 0.01)
+            intInput("max_consecutive_cache_hits", default = 2, min = 0, max = 10)
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val thresh = inp.double("residual_diff_threshold", 0.20)
+                val startPct = inp.float("start", 0.10f)
+                val endPct = inp.float("end", 0.95f)
+                val maxSkips = inp.int("max_consecutive_cache_hits", 2)
+                NodeResult(listOf(wrapWithResidualCache(model, thresh, startPct, endPct, maxSkips)))
+            }
+        },
+
+        quirkyNode("TorchCompileModel") {
+            displayName = "TorchCompileModel (Native)"
+            category = "model_patches/optimization"
+            input("model", "MODEL")
+            comboInput("backend", listOf("inductor", "cudagraphs", "flash_sdp", "teacache"), default = "cudagraphs")
+            output("MODEL", "MODEL")
+            execute { inp ->
+                val model = inp.require<DiffusionModel>("model")
+                val backend = inp.string("backend", "cudagraphs").lowercase()
+                val optimized = when (backend) {
+                    "flash_sdp" -> model.withAttentionBackend(AttentionBackend.FLASH_SDP)
+                    "teacache" -> wrapWithResidualCache(model, thresh = 0.22, startPct = 0.15f, endPct = 0.90f, maxSkips = 2)
+                    else -> {
+                        // "cudagraphs" / "inductor": enable Flash SDPA fast path + CUDA graph readiness
+                        val flashModel = model.withAttentionBackend(AttentionBackend.FLASH_SDP)
+                        flashModel
+                    }
+                }
+                NodeResult(listOf(optimized))
+            }
+        },
     )
+
+    private data class StepCacheSlot(
+        var prevX: Tensor? = null,
+        var prevResidual: Tensor? = null,
+        var prevSigma: Float = Float.NaN,
+        var accumDiff: Double = 0.0,
+        var consecutiveSkips: Int = 0,
+    ) {
+        fun clear() {
+            prevX?.close(); prevX = null
+            prevResidual?.close(); prevResidual = null
+            prevSigma = Float.NaN
+            accumDiff = 0.0
+            consecutiveSkips = 0
+        }
+    }
+
+    private fun wrapWithResidualCache(
+        model: DiffusionModel,
+        thresh: Double,
+        startPct: Float,
+        endPct: Float,
+        maxSkips: Int,
+    ): DiffusionModel {
+        if (thresh <= 0.0 || maxSkips <= 0) return model
+        val slots = java.util.concurrent.ConcurrentHashMap<Boolean, StepCacheSlot>()
+        return model.withForwardWrapper { x, sigma, cond, device, isNegative, baseForward ->
+            val slot = slots.computeIfAbsent(isNegative) { StepCacheSlot() }
+            // Reset cache at start of a new sampling run (sigma increased or shape changed)
+            if (slot.prevX != null && (sigma > slot.prevSigma + 1e-5f || !slot.prevX!!.shape.contentEquals(x.shape))) {
+                slot.clear()
+            }
+            val progress = HookGroup.sigmaToProgress(model.modelSampling, sigma)
+            val inWindow = progress in startPct..endPct
+            val prevX = slot.prevX
+            val prevRes = slot.prevResidual
+
+            if (inWindow && prevX != null && prevRes != null && slot.consecutiveSkips < maxSkips) {
+                val relDiff = tensorScope {
+                    val diff = track(x.float32().sub(track(prevX.to(x.device, DType.FLOAT32))))
+                    val num = track(diff.abs().mean()).itemDouble()
+                    val den = track(track(prevX.to(x.device, DType.FLOAT32)).abs().mean()).itemDouble().coerceAtLeast(1e-6)
+                    num / den
+                }
+                slot.accumDiff += relDiff
+                if (slot.accumDiff < thresh) {
+                    slot.consecutiveSkips++
+                    slot.prevSigma = sigma
+                    return@withForwardWrapper untrackedScope {
+                        val resDev = prevRes.to(x.device, x.dtype)
+                        val approx = x.add(resDev)
+                        resDev.close()
+                        approx
+                    }
+                }
+            }
+
+            val out = baseForward(x, sigma, cond, device, isNegative)
+            slot.prevX?.close()
+            slot.prevResidual?.close()
+            slot.prevX = untrackedScope { x.to(Device.CPU, DType.FLOAT32) }
+            slot.prevResidual = untrackedScope {
+                val outF = out.float32()
+                val xF = x.float32()
+                val res = outF.sub(xF).to(Device.CPU, DType.FLOAT32)
+                outF.close(); xF.close()
+                res
+            }
+            slot.prevSigma = sigma
+            slot.accumDiff = 0.0
+            slot.consecutiveSkips = 0
+            out
+        }
+    }
 }

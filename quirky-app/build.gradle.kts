@@ -124,6 +124,11 @@ val stageLinuxDist by tasks.registering(Sync::class) {
             into("custom_nodes")
         }
     }
+    if (rootProject.file("assets/tokenizers").isDirectory) {
+        from(rootProject.layout.projectDirectory.dir("assets/tokenizers")) {
+            into("assets/tokenizers")
+        }
+    }
     from(rootProject.layout.projectDirectory.file("scripts/setup-runtime.sh")) {
         into("bin")
         filePermissions { unix("755") }

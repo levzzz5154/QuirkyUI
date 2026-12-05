@@ -294,6 +294,39 @@ object MossLoader {
                         null
                     }
                 }
+                is LycorisCodec.ParsedLayerPatch.Orthogonal -> {
+                    val baseW = (if (isModel) modelStore else clipStore)?.opt("$targetPrefix.weight")
+                    val delta = if (baseW != null && baseW.ndim == 2) {
+                        val rotated = LycorisCodec.applyOrthogonal(baseW, patch.blocks, patch.rescale, patch.scale)
+                        val diff = untrackedScope { (rotated.float32() - baseW.float32()).to(DType.BFLOAT16) }
+                        rotated.close()
+                        diff
+                    } else null
+                    patch.blocks.close(); patch.rescale?.close()
+                    delta?.let { LoraAdapter(deltaWeight = it, scale = 1f) }
+                }
+                is LycorisCodec.ParsedLayerPatch.GLora -> {
+                    val baseW = (if (isModel) modelStore else clipStore)?.opt("$targetPrefix.weight")
+                    val delta = if (baseW != null && baseW.ndim == 2) {
+                        val merged = LycorisCodec.applyGLora(baseW, patch.a1, patch.a2, patch.b1, patch.b2, patch.scale)
+                        val diff = untrackedScope { (merged.float32() - baseW.float32()).to(DType.BFLOAT16) }
+                        merged.close()
+                        diff
+                    } else null
+                    patch.a1.close(); patch.a2.close(); patch.b1.close(); patch.b2.close()
+                    delta?.let { LoraAdapter(deltaWeight = it, scale = 1f) }
+                }
+                is LycorisCodec.ParsedLayerPatch.Multiplicative -> {
+                    val baseW = (if (isModel) modelStore else clipStore)?.opt("$targetPrefix.weight")
+                    val delta = if (baseW != null && baseW.ndim == 2) {
+                        val scaled = LycorisCodec.applyIa3(baseW, patch.vector, patch.onInput, patch.scale)
+                        val diff = untrackedScope { (scaled.float32() - baseW.float32()).to(DType.BFLOAT16) }
+                        scaled.close()
+                        diff
+                    } else null
+                    patch.vector.close()
+                    delta?.let { LoraAdapter(deltaWeight = it, scale = 1f) }
+                }
             }
             if (adapter == null) continue
             if (isModel) {

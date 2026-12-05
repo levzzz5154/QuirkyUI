@@ -358,6 +358,15 @@ object NativeTorch {
     ): Long
 
     @JvmStatic external fun softplus(a: Long): Long
+
+    // ---- SDPA Backend Selector & CUDA Graphs ----
+    /** 0=AUTO, 1=FLASH, 2=MEM_EFFICIENT, 3=MATH, 4=CUDNN */
+    @JvmStatic external fun setSdpaBackend(mode: Int)
+    @JvmStatic external fun cudaGraphCreate(): Long
+    @JvmStatic external fun cudaGraphCaptureBegin(handle: Long)
+    @JvmStatic external fun cudaGraphCaptureEnd(handle: Long)
+    @JvmStatic external fun cudaGraphReplay(handle: Long)
+    @JvmStatic external fun cudaGraphDestroy(handle: Long)
     @JvmStatic external fun situ(hidden: Long, gate: Long): Long
     @JvmStatic external fun chunkGatedDeltaRule(
         q: Long,

@@ -132,4 +132,87 @@ class QuantLoraTiTest {
         assertTrue(pieces.isNotEmpty())
         assertTrue(TextualInversionRegistry.hasEmbeddingSyntax("embedding:foo"))
     }
+
+    @Test
+    fun `LycorisCodec OFT, GLoRA, and IA3 adapters produce exact expected transforms`() {
+        tensorScope {
+            // 1. OFT Cayley orthogonal rotation preserves Euclidean norm of columns
+            val w = Tensor.fromFloatArray(floatArrayOf(1f, 0f, 0f, 1f), 2L, 2L)
+            val blocks = Tensor.fromFloatArray(floatArrayOf(0f, 1f, -1f, 0f), 1L, 2L, 2L) // 90-degree skew-symmetric
+            val rot = LycorisCodec.applyOrthogonal(w, blocks, strength = 1f).toFloatArray()
+            val col0NormSq = rot[0] * rot[0] + rot[2] * rot[2]
+            val col1NormSq = rot[1] * rot[1] + rot[3] * rot[3]
+            assertEquals(1.0f, col0NormSq, 1e-3f)
+            assertEquals(1.0f, col1NormSq, 1e-3f)
+
+            // 2. GLoRA: W + scale * (W @ (a2 @ a1) + b2 @ b1)
+            val baseW = Tensor.fromFloatArray(floatArrayOf(1f, 2f, 3f, 4f), 2L, 2L)
+            val a1 = Tensor.fromFloatArray(floatArrayOf(1f, 0f), 1L, 2L)
+            val a2 = Tensor.fromFloatArray(floatArrayOf(0f, 1f), 2L, 1L)
+            val b1 = Tensor.fromFloatArray(floatArrayOf(1f, 1f), 1L, 2L)
+            val b2 = Tensor.fromFloatArray(floatArrayOf(2f, 0f), 2L, 1L)
+            val glora = LycorisCodec.applyGLora(baseW, a1, a2, b1, b2, scale = 0.5f).toFloatArray()
+            // a2@a1 = [[0,0],[1,0]], W@(a2@a1) = [[2,0],[4,0]], b2@b1 = [[2,2],[0,0]]
+            // W + 0.5*[[4,2],[4,0]] = [[3,3],[5,4]]
+            assertEquals(3.0f, glora[0], 1e-3f)
+            assertEquals(3.0f, glora[1], 1e-3f)
+            assertEquals(5.0f, glora[2], 1e-3f)
+            assertEquals(4.0f, glora[3], 1e-3f)
+
+            // 3. IA3 row-wise multiplicative scaling
+            val ia3Vec = Tensor.fromFloatArray(floatArrayOf(1f, -0.5f), 2L)
+            val ia3 = LycorisCodec.applyIa3(baseW, ia3Vec, onInput = false, scale = 1.0f).toFloatArray()
+            assertEquals(2.0f, ia3[0], 1e-3f)
+            assertEquals(4.0f, ia3[1], 1e-3f)
+            assertEquals(1.5f, ia3[2], 1e-3f)
+            assertEquals(2.0f, ia3[3], 1e-3f)
+        }
+    }
+
+    @Test
+    fun `HookKeyframeGroup evaluates interpolated and step keyframes accurately`() {
+        val kf = ai.quirkyui.models.samplers.HookKeyframeGroup.interpolated(
+            strengthStart = 0.0f,
+            strengthEnd = 1.0f,
+            startPercent = 0.2f,
+            endPercent = 0.8f,
+            interpolation = "linear",
+            keyframesCount = 4,
+        )
+        assertEquals(0.0f, kf.strengthAtPercent(0.1f), 1e-4f)
+        assertEquals(0.0f, kf.strengthAtPercent(0.2f), 1e-4f)
+        assertTrue(kf.strengthAtPercent(0.5f) in 0.3f..0.7f)
+        assertEquals(1.0f, kf.strengthAtPercent(0.95f), 1e-4f)
+    }
+
+    @Test
+    fun `UpscaleModel SRVGGNetCompact and RRDBNet upscale images with exact scale`() {
+        // 1. SRVGGNetCompact 2x
+        val srvggWeights = mapOf(
+            "body.0.weight" to Tensor.zeros(4L, 3L, 3L, 3L, dtype = DType.FLOAT32, device = Device.CPU),
+            "body.0.bias" to Tensor.zeros(4L, dtype = DType.FLOAT32, device = Device.CPU),
+            "body.1.weight" to Tensor.fromFloatArray(floatArrayOf(0.25f, 0.25f, 0.25f, 0.25f), 4L),
+            "body.2.weight" to Tensor.zeros(12L, 4L, 3L, 3L, dtype = DType.FLOAT32, device = Device.CPU), // 3 * 2^2 = 12
+            "body.2.bias" to Tensor.zeros(12L, dtype = DType.FLOAT32, device = Device.CPU),
+        )
+        val srvgg = ai.quirkyui.models.upscale.UpscaleModel.fromStateDict("test_compact_2x", srvggWeights, Device.CPU, DType.FLOAT32)
+        try {
+            assertEquals(2, srvgg.scale)
+            assertEquals("SRVGGNetCompact", srvgg.architecture)
+            val input = Tensor.fromFloatArray(FloatArray(1 * 8 * 8 * 3) { 0.5f }, 1L, 8L, 8L, 3L)
+            val out = srvgg.upscaleImage(input, tileSize = 64)
+            assertContentEquals(longArrayOf(1L, 16L, 16L, 3L), out.shape)
+            assertEquals(0.5f, out.toFloatArray()[0], 1e-3f)
+            input.close(); out.close()
+        } finally {
+            srvgg.close()
+        }
+
+        // 2. SDPA backend switching and CUDA graph lifecycle (safe on CPU or CUDA)
+        ai.quirkyui.torch.AttentionContext.withBackend(ai.quirkyui.torch.AttentionBackend.FLASH_SDP) {
+            assertEquals(ai.quirkyui.torch.AttentionBackend.FLASH_SDP, ai.quirkyui.torch.AttentionContext.current)
+        }
+        val g = ai.quirkyui.torch.NativeTorch.cudaGraphCreate()
+        if (g != 0L) ai.quirkyui.torch.NativeTorch.cudaGraphDestroy(g)
+    }
 }

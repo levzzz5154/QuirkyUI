@@ -173,6 +173,28 @@ object SdxlLoader {
                     patch.delta.close()
                     patch.doraScale?.close()
                 }
+                is LycorisCodec.ParsedLayerPatch.Orthogonal -> {
+                    store.opt(actualKey)?.let { baseW ->
+                        store.put(actualKey, LycorisCodec.applyOrthogonal(baseW, patch.blocks, patch.rescale, patch.scale))
+                        if (store === newUnetWeights) appliedUnet++ else appliedClip++
+                    }
+                    patch.blocks.close()
+                    patch.rescale?.close()
+                }
+                is LycorisCodec.ParsedLayerPatch.GLora -> {
+                    store.opt(actualKey)?.let { baseW ->
+                        store.put(actualKey, LycorisCodec.applyGLora(baseW, patch.a1, patch.a2, patch.b1, patch.b2, patch.scale))
+                        if (store === newUnetWeights) appliedUnet++ else appliedClip++
+                    }
+                    patch.a1.close(); patch.a2.close(); patch.b1.close(); patch.b2.close()
+                }
+                is LycorisCodec.ParsedLayerPatch.Multiplicative -> {
+                    store.opt(actualKey)?.let { baseW ->
+                        store.put(actualKey, LycorisCodec.applyIa3(baseW, patch.vector, patch.onInput, patch.scale))
+                        if (store === newUnetWeights) appliedUnet++ else appliedClip++
+                    }
+                    patch.vector.close()
+                }
             }
         }
         logger.info("Applied LoRA/LyCORIS '{}': {} UNet keys, {} CLIP keys", loraFile.name, appliedUnet, appliedClip)

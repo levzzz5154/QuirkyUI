@@ -10,16 +10,16 @@
 
 | Subsystem | Current Status | What Exists Today | Remaining Gaps vs. ComfyUI |
 | --- | --- | --- | --- |
-| **Model Architectures** | Specialized (Modern DiT + SDXL) | SDXL, Anima, MOSS-Image, Krea 2 (+ Microraptor/Nanosaur2 via plugin) | No SD 1.5, Flux.1, SD3.5, Qwen-Image, Video (Wan/Hunyuan/LTX), Audio, ControlNet, IP-Adapter, or ESRGAN upscalers |
-| **Quantization & Offload** | Very Strong | Native INT8 W8A8 ConvRot (`at::_int_mm`), native FP8 (`at::_scaled_mm` SM89+ w/ fallback), GGUF v2/v3 reader & K-quant dequant (`Q4_0/1`, `Q5_0/1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), `comfy-aimdo` VBAR, zero-copy POSIX `mmap` | No NVFP4/MXFP4/NF4/GPTQ/AWQ or legacy Pickle `.ckpt`/`.pt` loaders |
-| **LoRA & Prompting** | Strong | Standard LoRA + LyCORIS (DoRA, LoHa, LoKr, Conv2d, `diff`/`diff_b`), Textual Inversion `embedding:<name>`, CLIP-skip, `DualCLIPLoader`/`TripleCLIPLoader`, dynamic prompts `{a\|b}`, `(word:1.3)` emphasis | No OFT/BOFT/GLoRA/IA3, no timestep-keyframed LoRA hooks |
+| **Model Architectures** | Specialized (Modern DiT + SDXL + Upscalers) | SDXL, Anima, MOSS-Image, Krea 2 (+ Microraptor/Nanosaur2 via plugin), native RRDBNet (ESRGAN/Real-ESRGAN) & SRVGGNetCompact upscalers | No SD 1.5, Flux.1, SD3.5, Qwen-Image, Video (Wan/Hunyuan/LTX), Audio, ControlNet, or IP-Adapter |
+| **Quantization & Offload** | Very Strong | Native INT8 W8A8 ConvRot (`at::_int_mm`), native FP8 (`at::_scaled_mm` SM89+ w/ fallback), GGUF v2/v3 reader & K-quant dequant (`Q4_0/1`, `Q5_0/1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), safe pure-Kotlin PyTorch zip `.pth`/`.pt` reader, `comfy-aimdo` VBAR, zero-copy POSIX `mmap` | No NVFP4/MXFP4/NF4/GPTQ/AWQ or legacy pre-zip Pickle `.ckpt` loaders |
+| **LoRA & Prompting** | **Parity** | Standard LoRA + LyCORIS (DoRA, LoHa, LoKr, OFT/BOFT, GLoRA, IA3, Conv2d, `diff`/`diff_b`), timestep-keyframed **LoRA Hooks** (`CreateHookLora`, `CreateHookKeyframe`, `CreateHookKeyframesInterpolated`, `SetHookKeyframes`, `CombineHooks`, `ApplyHooksToModel`), auto-downloaded tokenizers (`sd1`, `t5`, `qwen25`, `qwen35`), Textual Inversion `embedding:<name>`, CLIP-skip, `DualCLIPLoader`/`TripleCLIPLoader`, dynamic prompts `{a\|b}`, `(word:1.3)` emphasis | None for standard image LoRA/LyCORIS/prompting workflows |
 | **Execution Engine** | **Execution v2 Parity** | Demand-driven DAG, `IS_CHANGED`, lazy inputs (`checkLazyStatus`), `ExecutionBlocker`, `INPUT_IS_LIST`/`OUTPUT_IS_LIST`, dynamic `NodeResult.expand`, `VALIDATE_INPUTS`, Classic/LRU/None cache modes | No Python `comfy_api` V3 schema runtime |
 | **Samplers & Schedulers** | **Parity** | **37 built-in samplers** (`euler`, `dpmpp_*`, `uni_pc`, `ddim`, `ipndm`, `deis`, `sa_solver`, `*_cfg_pp`, etc.), **13 built-in schedulers** (`normal`..`ays`/`gits`/`kl_optimal`/`vp`/`polyexponential`), regional & timestep-ranged conditioning, inpaint `noiseMask` blending, TAESD neural previews, + RES4LYF/DetailDaemon/FDG plugins | No `TomePatchModel` or `FluxGuidance` (ties to Flux stack) |
 | **Built-in Nodes** | Broad Core Coverage | **116 built-in nodes** + **146 bundled plugin nodes** (262 total across 19 packs) covering tiled VAE, inpaint/masking, regional conditioning, latent ops, custom sampling/sigmas/guiders, model merging/saving, image filters, lazy switch/blocker | Upstream ships additional video/audio I/O, ControlNet/CLIPVision/Upscale, LoRA Hooks, and hosted partner API nodes |
 | **Desktop UI / Canvas** | **Near-Full Nodes 1.0 Parity** | Infinite Skia canvas, marquee select (`Ctrl`/`Shift+drag`), wire cutter (`Alt+drag`), wire menu + insert Reroute, node rename/color/pin/properties/align, numeric drag-scrub, hover tooltips, per-node timing/cached badges, minimap, `Ctrl+F` find, multi-tab workflows, Missing Nodes dialog, Export API JSON, Queue Front / Auto-Queue / Queue job list, Groups, Subgraphs, Undo/Redo, MaskEditor, Frontend Extension API | No camera bookmarks (`1`–`9`), no video/audio/3D media preview players, no light/custom themes or keybinding editor, no Nodes 2.0 sidebar mode |
 | **Custom Node Ecosystem** | Kotlin-native | Hot-reload `.quirky.kts` scripts, `.jar` SPI backend & Compose UI extensions | Cannot run Python ComfyUI custom nodes or JS web extensions; no online Manager/registry |
 | **HTTP / WS Server API** | **Parity** | Dual `/` and `/api/*` routes, `/features`, `/users`, `/userdata`, `/settings`, `/view_metadata/{folder}` (safetensors & GGUF), `/jobs`, `/internal/*`, `/view` (`preview=` & `channel=`), WS `progress_state`, `feature_flags`, `PREVIEW_IMAGE_WITH_METADATA` | No hosted browser web UI (native Compose desktop UI by design); no TLS/auth hooks |
-| **Hardware & OS** | Linux + CUDA only | Linux x86_64, NVIDIA CUDA (LibTorch), CPU fallback, optional SageAttention INT8 | No Windows/macOS native builds, no ROCm/MPS/XPU, no multi-GPU placement, no `torch.compile`/CUDA Graphs |
+| **Hardware & OS** | Linux + CUDA + Acceleration | Linux x86_64, NVIDIA CUDA (LibTorch), CPU fallback, optional SageAttention INT8, SDPA backend switches (Flash/MemEfficient/cuDNN/Math), native CUDA Graph JNI, TeaCache / FirstBlockCache step-skipping | No Windows/macOS native builds, no ROCm/MPS/XPU, no multi-GPU placement, no TensorRT |
 
 ---
 
@@ -59,11 +59,10 @@
 - **Major Image Architectures**: Flux.1 (Dev/Schnell/Fill/Kontext/Redux), SD 1.5 / SD 2.x, SD3 / SD3.5, HunyuanDiT, Lumina2, AuraFlow, PixArt, Kolors, HiDream, Qwen-Image, Chroma, Z-Image, Stable Cascade.
 - **Video Generation Models**: Wan 2.1 / Wan 2.2 (T2V/I2V/VACE), HunyuanVideo, LTX-Video / LTX-2, CogVideoX, Mochi, Cosmos Video, SVD, AnimateDiff.
 - **Audio & 3D Models**: Stable Audio, ACE-Step, Hunyuan3D, TripoSG.
-- **Structural Guidance & Upscalers**: ControlNet / DiffControlNet / T2I-Adapter, CLIP Vision (`CLIPVisionLoader`, `CLIPVisionEncode`), IP-Adapter, StyleModel, GLIGEN, PhotoMaker, InstantID, Spandrel / ESRGAN / Real-ESRGAN / SwinIR (`UpscaleModelLoader`, `ImageUpscaleWithModel`).
+- **Structural Guidance**: ControlNet / DiffControlNet / T2I-Adapter, CLIP Vision (`CLIPVisionLoader`, `CLIPVisionEncode`), IP-Adapter, StyleModel, GLIGEN, PhotoMaker, InstantID, and transformer upscalers (SwinIR/HAT/DAT).
 
-### 2. Advanced Quantization, Legacy Formats & LoRA Hooks
-- **4-bit & Legacy Formats**: NVFP4 / MXFP4 / NF4 / GPTQ / AWQ kernels and legacy Pickle `.ckpt`/`.pt` weight loaders.
-- **Additional Adapters & Hooks**: OFT/BOFT/GLoRA/IA3 adapters and timestep-keyframed LoRA Hooks (`CreateHookLora`, `SetHookKeyframes`, `CombineHooks`).
+### 2. Advanced Quantization & Legacy Formats
+- **4-bit & Legacy Formats**: NVFP4 / MXFP4 / NF4 / GPTQ / AWQ kernels and legacy pre-zip Pickle `.ckpt` weight loaders.
 
 ### 3. Custom Node Ecosystem & Media Players
 - **Python / JS Extensions**: Cannot execute Python ComfyUI custom nodes (`*.py`) or JavaScript web extensions (`web/*.js`) inside the native Kotlin runtime (use `--connect` against a ComfyUI backend or Kotlin `.quirky.kts`/`.jar` extensions). No online ComfyUI-Manager registry.
@@ -71,4 +70,4 @@
 
 ### 4. Hardware, Platform & Acceleration
 - **OS & Accelerators**: Linux x86_64 + NVIDIA CUDA/CPU only (no Windows `.dll` / macOS `.dylib`, no ROCm / Metal MPS / Intel XPU / Vulkan, no multi-GPU model placement).
-- **Compiler & Cache Optimizations**: No `torch.compile` / TensorRT / CUDA Graphs capture, no FlashAttention-2/3 or xFormers backend switches, no TeaCache / FirstBlockCache, and no FFmpeg / WebP / AVIF / EXR media codecs.
+- **Compiler & Media Codecs**: No TensorRT, no FFmpeg / WebP / AVIF / EXR media codecs.

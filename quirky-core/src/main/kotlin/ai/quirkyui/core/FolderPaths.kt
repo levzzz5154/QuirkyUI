@@ -278,10 +278,52 @@ object FolderPaths {
         return null
     }
 
-    fun resolveTokenizerDir(name: String): File {
+    private data class TokenizerDownloadSpec(
+        val subPath: String,
+        val files: List<String>,
+        val requiredFile: String,
+    )
+
+    private val KNOWN_TOKENIZER_SPECS: Map<String, TokenizerDownloadSpec> = mapOf(
+        "sd1_tokenizer" to TokenizerDownloadSpec(
+            subPath = "comfy/sd1_tokenizer",
+            files = listOf("vocab.json", "merges.txt", "tokenizer_config.json", "special_tokens_map.json"),
+            requiredFile = "vocab.json",
+        ),
+        "t5_tokenizer" to TokenizerDownloadSpec(
+            subPath = "comfy/text_encoders/t5_tokenizer",
+            files = listOf("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"),
+            requiredFile = "tokenizer.json",
+        ),
+        "qwen25_tokenizer" to TokenizerDownloadSpec(
+            subPath = "comfy/text_encoders/qwen25_tokenizer",
+            files = listOf("vocab.json", "merges.txt", "tokenizer_config.json"),
+            requiredFile = "vocab.json",
+        ),
+        "qwen35_tokenizer" to TokenizerDownloadSpec(
+            subPath = "comfy/text_encoders/qwen35_tokenizer",
+            files = listOf("vocab.json", "merges.txt", "tokenizer_config.json"),
+            requiredFile = "vocab.json",
+        ),
+    )
+
+    private fun isValidTokenizerDir(dir: File, name: String): Boolean {
+        if (!dir.isDirectory) return false
+        val req = KNOWN_TOKENIZER_SPECS[name]?.requiredFile ?: return true
+        return File(dir, req).isFile
+    }
+
+    /**
+     * Resolves a tokenizer directory (`sd1_tokenizer`, `t5_tokenizer`, `qwen25_tokenizer`, `qwen35_tokenizer`)
+     * from local `assets/tokenizers/`, `~/ComfyUI`, configured model roots, or `~/.cache/quirkyui/tokenizers/`.
+     * If not found locally and [autoDownload] is true, downloads the tokenizer files automatically from
+     * upstream ComfyUI into `assets/tokenizers/<name>` so standalone installs work with zero manual setup.
+     */
+    fun resolveTokenizerDir(name: String, autoDownload: Boolean = true): File {
         val candidates = LinkedHashSet<File>()
         candidates.add(File(quirkyRootDir, "assets/tokenizers/$name"))
         candidates.add(File(quirkyRootDir, "tokenizers/$name"))
+        candidates.add(File(System.getProperty("user.home"), ".cache/quirkyui/tokenizers/$name"))
         candidates.add(File(comfyUiDir, "comfy/$name"))
         candidates.add(File(comfyUiDir, "comfy/text_encoders/$name"))
         for (rootEntry in QuirkyRuntimeSettings.modelRoots) {
@@ -296,8 +338,59 @@ object FolderPaths {
                 candidates.add(File(parent, "comfy/text_encoders/$name"))
             }
         }
-        return candidates.firstOrNull { it.isDirectory }
-            ?: error("Tokenizer directory '$name' not found in ${candidates.map { it.absolutePath }}")
+        candidates.firstOrNull { isValidTokenizerDir(it, name) }?.let { return it }
+
+        val spec = KNOWN_TOKENIZER_SPECS[name]
+        if (autoDownload && spec != null) {
+            val targetDir = File(quirkyRootDir, "assets/tokenizers/$name")
+            val downloaded = runCatching { downloadTokenizerFiles(name, spec, targetDir) }.getOrElse { err ->
+                logger.warn("Auto-download of tokenizer '{}' failed: {}", name, err.message)
+                false
+            }
+            if (downloaded && isValidTokenizerDir(targetDir, name)) {
+                return targetDir
+            }
+        }
+        error("Tokenizer directory '$name' not found in ${candidates.map { it.absolutePath }}")
+    }
+
+    private fun downloadTokenizerFiles(name: String, spec: TokenizerDownloadSpec, targetDir: File): Boolean {
+        targetDir.mkdirs()
+        val baseUrl = System.getProperty("quirky.tokenizer.baseUrl")
+            ?: "https://raw.githubusercontent.com/comfyanonymous/ComfyUI/master"
+        logger.info("Downloading missing tokenizer '{}' into {} ...", name, targetDir.absolutePath)
+        for (fileName in spec.files) {
+            val dest = File(targetDir, fileName)
+            if (dest.isFile && dest.length() > 0L) continue
+            val url = java.net.URI("$baseUrl/${spec.subPath}/$fileName").toURL()
+            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "QuirkyUI")
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    if (fileName == spec.requiredFile) {
+                        error("HTTP $code downloading $url")
+                    }
+                    continue
+                }
+                val tmp = File(targetDir, "$fileName.tmp")
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        logger.info("Downloaded tokenizer '{}' successfully ({})", name, targetDir.absolutePath)
+        return isValidTokenizerDir(targetDir, name)
     }
 
     fun listInputImages(): List<String> {

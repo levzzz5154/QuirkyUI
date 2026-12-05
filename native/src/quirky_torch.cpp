@@ -8,6 +8,7 @@
 #ifdef QUIRKY_HAS_CUDA
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <cuda_runtime_api.h>
@@ -2431,6 +2432,96 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_fp8Linear(
     origSizes.back() = outFeatures;
     return boxTensor(y2d.reshape(origSizes));
     QUIRKY_CATCH(0)
+}
+
+// ===================== SDPA Backend Selector & CUDA Graphs =====================
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_setSdpaBackend(
+    JNIEnv* env, jclass, jint mode
+) {
+    QUIRKY_TRY
+    auto& ctx = at::globalContext();
+    switch (mode) {
+        case 1: // FLASH
+            ctx.setSDPUseFlash(true);
+            ctx.setSDPUseMemEfficient(false);
+            ctx.setSDPUseMath(true);
+            ctx.setSDPUseCuDNN(false);
+            break;
+        case 2: // MEM_EFFICIENT
+            ctx.setSDPUseFlash(false);
+            ctx.setSDPUseMemEfficient(true);
+            ctx.setSDPUseMath(true);
+            ctx.setSDPUseCuDNN(false);
+            break;
+        case 3: // MATH
+            ctx.setSDPUseFlash(false);
+            ctx.setSDPUseMemEfficient(false);
+            ctx.setSDPUseMath(true);
+            ctx.setSDPUseCuDNN(false);
+            break;
+        case 4: // CUDNN
+            ctx.setSDPUseFlash(false);
+            ctx.setSDPUseMemEfficient(false);
+            ctx.setSDPUseMath(true);
+            ctx.setSDPUseCuDNN(true);
+            break;
+        default: // 0 = AUTO
+            ctx.setSDPUseFlash(true);
+            ctx.setSDPUseMemEfficient(true);
+            ctx.setSDPUseMath(true);
+            ctx.setSDPUseCuDNN(true);
+            break;
+    }
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCreate(JNIEnv* env, jclass) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (!at::cuda::is_available()) return 0;
+    auto* g = new at::cuda::CUDAGraph();
+    return reinterpret_cast<jlong>(g);
+#else
+    return 0;
+#endif
+    QUIRKY_CATCH(0)
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCaptureBegin(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->capture_begin();
+#endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCaptureEnd(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->capture_end();
+#endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphReplay(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->replay();
+#endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphDestroy(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    delete reinterpret_cast<at::cuda::CUDAGraph*>(handle);
+#endif
+    QUIRKY_CATCH()
 }
 
 } // extern "C"

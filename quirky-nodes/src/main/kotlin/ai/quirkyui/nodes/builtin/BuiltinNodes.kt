@@ -454,6 +454,10 @@ object BuiltinNodes {
             input("model", "MODEL")
             val backends = buildList {
                 add(AttentionBackend.PYTORCH.comfyName)
+                add(AttentionBackend.FLASH_SDP.comfyName)
+                add(AttentionBackend.MEM_EFFICIENT_SDP.comfyName)
+                add(AttentionBackend.CUDNN_SDP.comfyName)
+                add(AttentionBackend.MATH_SDP.comfyName)
                 if (TorchRuntime.int8AttentionAvailable) {
                     add(AttentionBackend.COMFY_KITCHEN_INT8.comfyName)
                 }

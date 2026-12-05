@@ -9,6 +9,7 @@ output/
 temp/
 user/
 runtime/
+assets/tokenizers/
 custom_nodes/*.jar
 *.png
 *.jpg

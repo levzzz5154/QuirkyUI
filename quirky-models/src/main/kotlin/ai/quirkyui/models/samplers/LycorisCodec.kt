@@ -33,6 +33,29 @@ object LycorisCodec {
             val doraScale: Tensor? = null,
             val isBias: Boolean = false,
         ) : ParsedLayerPatch(baseKey, scale)
+
+        class Orthogonal(
+            baseKey: String,
+            val blocks: Tensor,
+            val rescale: Tensor? = null,
+            scale: Float,
+        ) : ParsedLayerPatch(baseKey, scale)
+
+        class GLora(
+            baseKey: String,
+            val a1: Tensor,
+            val a2: Tensor,
+            val b1: Tensor,
+            val b2: Tensor,
+            scale: Float,
+        ) : ParsedLayerPatch(baseKey, scale)
+
+        class Multiplicative(
+            baseKey: String,
+            val vector: Tensor,
+            val onInput: Boolean = false,
+            scale: Float,
+        ) : ParsedLayerPatch(baseKey, scale)
     }
 
     /**
@@ -183,7 +206,61 @@ object LycorisCodec {
                 }
             }
 
-            // 4. Direct diff / diff_b patches
+            // 4. OFT / BOFT (block-diagonal Cayley orthogonal fine-tuning: oft_blocks / oft_diag)
+            for (k in keys) {
+                val base = when {
+                    k.endsWith(".oft_blocks") -> k.removeSuffix(".oft_blocks")
+                    k.endsWith(".oft_diag") -> k.removeSuffix(".oft_diag")
+                    else -> continue
+                }
+                if (!handledBases.add(base)) continue
+                val strength = strengthResolver(base) ?: continue
+                if (strength == 0f) continue
+                val blocks = st.loadTensor(k, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                val rescaleKey = "$base.rescale"
+                val rescale = if (rescaleKey in keys) {
+                    st.loadTensor(rescaleKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                } else null
+                patches.add(ParsedLayerPatch.Orthogonal(base, blocks, rescale, strength))
+            }
+
+            // 5. GLoRA (a1.weight, a2.weight, b1.weight, b2.weight)
+            for (k in keys) {
+                if (!k.endsWith(".a1.weight")) continue
+                val base = k.removeSuffix(".a1.weight")
+                val a2Key = "$base.a2.weight"
+                val b1Key = "$base.b1.weight"
+                val b2Key = "$base.b2.weight"
+                if (a2Key !in keys || b1Key !in keys || b2Key !in keys) continue
+                if (!handledBases.add(base)) continue
+                val strength = strengthResolver(base) ?: continue
+                if (strength == 0f) continue
+                val a1 = st.loadTensor(k, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                val a2 = st.loadTensor(a2Key, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                val b1 = st.loadTensor(b1Key, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                val b2 = st.loadTensor(b2Key, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                val rank = a1.size(0).toDouble().coerceAtLeast(1.0)
+                val alpha = readAlpha(base, rank)
+                val scale = ((alpha / rank) * strength).toFloat()
+                patches.add(ParsedLayerPatch.GLora(base, a1, a2, b1, b2, scale))
+            }
+
+            // 6. IA3 (multiplicative scaling vector: `.weight` + `.on_input`)
+            for (k in keys) {
+                if (!k.endsWith(".on_input")) continue
+                val base = k.removeSuffix(".on_input")
+                val wKey = "$base.weight"
+                if (wKey !in keys || !handledBases.add(base)) continue
+                val strength = strengthResolver(base) ?: continue
+                if (strength == 0f) continue
+                val onInput = st.loadTensor(k, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false).use {
+                    it.itemDouble() != 0.0
+                }
+                val vec = st.loadTensor(wKey, device = Device.CPU, dtype = DType.FLOAT32, autoTrack = false)
+                patches.add(ParsedLayerPatch.Multiplicative(base, vec, onInput, strength))
+            }
+
+            // 7. Direct diff / diff_b patches
             for (k in keys) {
                 when {
                     k.endsWith(".diff") -> {
@@ -257,5 +334,179 @@ object LycorisCodec {
         val rescaled = (flat * (scale / norm)).reshape(*w32.shape).to(origDtype)
         keep(rescaled)
         rescaled
+    }
+
+    /**
+     * Applies OFT / BOFT block-diagonal Cayley orthogonal rotation onto a dense weight matrix:
+     * `R_i = (I + Q_i)(I - Q_i)^{-1}` where `Q_i = (B_i - B_i^T) / 2` (skew-symmetric).
+     * Supports both 3D OFT `[num_blocks, r, r]` and 4D BOFT `[boft_m, num_blocks, r, r]`.
+     */
+    fun applyOrthogonal(
+        baseWeight: Tensor,
+        blocks: Tensor,
+        rescale: Tensor? = null,
+        strength: Float = 1f,
+    ): Tensor = tensorScope {
+        val origDtype = baseWeight.dtype
+        val origDevice = baseWeight.device
+        val origShape = baseWeight.shape
+        val outDim = origShape[0].toInt()
+        val wCpu = baseWeight.to(Device.CPU, DType.FLOAT32).also { track(it) }
+        val flat = wCpu.reshape(outDim.toLong(), -1L).also { track(it) }
+        val inDim = flat.size(1).toInt()
+        val wArr = flat.toFloatArray()
+
+        val bCpu = blocks.to(Device.CPU, DType.FLOAT32).also { track(it) }
+        val bShape = bCpu.shape
+        val bArr = bCpu.toFloatArray()
+
+        val factorList: List<Pair<Int, FloatArray>> = when (bShape.size) {
+            3 -> listOf(bShape[0].toInt() to bArr) // [numBlocks, r, r]
+            4 -> {
+                val m = bShape[0].toInt()
+                val nb = bShape[1].toInt()
+                val r = bShape[2].toInt()
+                val stride = nb * r * r
+                (0 until m).map { fi ->
+                    nb to bArr.copyOfRange(fi * stride, (fi + 1) * stride)
+                }
+            }
+            else -> return@tensorScope keep(baseWeight.clone())
+        }
+        val r = bShape.last().toInt()
+        var cur = wArr.copyOf()
+
+        for ((numBlocks, fArr) in factorList) {
+            val expectedDim = numBlocks * r
+            if (expectedDim != outDim || r <= 0) continue
+            val next = FloatArray(cur.size)
+            for (bi in 0 until numBlocks) {
+                val off = bi * r * r
+                // Compute skew-symmetric Q = (B - B^T) / 2 and Cayley transform R = (I + Q)(I - Q)^{-1}
+                val q = Array(r) { i ->
+                    DoubleArray(r) { j ->
+                        0.5 * (fArr[off + i * r + j].toDouble() - fArr[off + j * r + i].toDouble())
+                    }
+                }
+                val iMinusQ = Array(r) { i -> DoubleArray(r) { j -> (if (i == j) 1.0 else 0.0) - q[i][j] } }
+                val inv = invertSmallMatrix(iMinusQ)
+                val rot = Array(r) { i ->
+                    DoubleArray(r) { j ->
+                        var s = 0.0
+                        for (k in 0 until r) {
+                            val ipq = (if (i == k) 1.0 else 0.0) + q[i][k]
+                            s += ipq * inv[k][j]
+                        }
+                        // Interpolate with identity by strength
+                        val id = if (i == j) 1.0 else 0.0
+                        id + (s - id) * strength.toDouble()
+                    }
+                }
+                // Apply R_bi [r, r] to rows [bi*r .. (bi+1)*r) of cur [outDim, inDim]
+                val rowBase = bi * r
+                for (i in 0 until r) {
+                    val dstRow = (rowBase + i) * inDim
+                    for (k in 0 until r) {
+                        val rk = rot[i][k].toFloat()
+                        val srcRow = (rowBase + k) * inDim
+                        for (c in 0 until inDim) {
+                            next[dstRow + c] += rk * cur[srcRow + c]
+                        }
+                    }
+                }
+            }
+            cur = next
+        }
+
+        if (rescale != null) {
+            val rs = rescale.to(Device.CPU, DType.FLOAT32).also { track(it) }.toFloatArray()
+            if (rs.size == outDim) {
+                for (row in 0 until outDim) {
+                    val factor = 1f + (rs[row] - 1f) * strength
+                    val base = row * inDim
+                    for (c in 0 until inDim) cur[base + c] *= factor
+                }
+            }
+        }
+
+        val outCpu = Tensor.fromFloatArray(cur, *origShape).also { track(it) }
+        keep(outCpu.to(device = origDevice, dtype = origDtype))
+    }
+
+    /**
+     * Applies GLoRA weight patch: `W' = W + scale * (W @ (a2 @ a1) + (b2 @ b1))`.
+     */
+    fun applyGLora(
+        baseWeight: Tensor,
+        a1: Tensor,
+        a2: Tensor,
+        b1: Tensor,
+        b2: Tensor,
+        scale: Float,
+    ): Tensor = tensorScope {
+        val origDtype = baseWeight.dtype
+        val origDevice = baseWeight.device
+        val origShape = baseWeight.shape
+        val w32 = baseWeight.to(origDevice, DType.FLOAT32).also { track(it) }
+        val w2d = w32.reshape(origShape[0], -1L).also { track(it) }
+        val a1d = a1.to(origDevice, DType.FLOAT32).also { track(it) }
+        val a2d = a2.to(origDevice, DType.FLOAT32).also { track(it) }
+        val b1d = b1.to(origDevice, DType.FLOAT32).also { track(it) }
+        val b2d = b2.to(origDevice, DType.FLOAT32).also { track(it) }
+
+        val aMat = a2d.matmul(a1d).also { track(it) }
+        val bMat = b2d.matmul(b1d).also { track(it) }
+        val delta = ((w2d.matmul(aMat) + bMat) * scale.toDouble()).also { track(it) }
+        val merged = (w2d + delta).reshape(*origShape).to(origDtype)
+        keep(merged)
+    }
+
+    /**
+     * Applies IA3 multiplicative scaling: `W' = W * (1 + scale * v)`.
+     */
+    fun applyIa3(
+        baseWeight: Tensor,
+        vector: Tensor,
+        onInput: Boolean,
+        scale: Float,
+    ): Tensor = tensorScope {
+        val origDtype = baseWeight.dtype
+        val origDevice = baseWeight.device
+        val w32 = baseWeight.to(origDevice, DType.FLOAT32).also { track(it) }
+        val v32 = vector.to(origDevice, DType.FLOAT32).also { track(it) }
+        val mult = if (onInput) {
+            val shape = LongArray(w32.ndim) { d -> if (d == 1) v32.numel else 1L }
+            ((v32.reshape(*shape) * scale.toDouble()) + 1.0).also { track(it) }
+        } else {
+            val shape = LongArray(w32.ndim) { d -> if (d == 0) v32.numel else 1L }
+            ((v32.reshape(*shape) * scale.toDouble()) + 1.0).also { track(it) }
+        }
+        keep((w32 * mult).to(origDtype))
+    }
+
+    private fun invertSmallMatrix(a: Array<DoubleArray>): Array<DoubleArray> {
+        val n = a.size
+        val aug = Array(n) { i ->
+            DoubleArray(2 * n) { j ->
+                if (j < n) a[i][j] else if (j - n == i) 1.0 else 0.0
+            }
+        }
+        for (col in 0 until n) {
+            var pivot = col
+            for (r in col + 1 until n) {
+                if (kotlin.math.abs(aug[r][col]) > kotlin.math.abs(aug[pivot][col])) pivot = r
+            }
+            if (pivot != col) {
+                val tmp = aug[col]; aug[col] = aug[pivot]; aug[pivot] = tmp
+            }
+            val diag = aug[col][col].let { if (kotlin.math.abs(it) < 1e-12) 1e-12 else it }
+            for (j in 0 until 2 * n) aug[col][j] /= diag
+            for (r in 0 until n) {
+                if (r == col) continue
+                val f = aug[r][col]
+                for (j in 0 until 2 * n) aug[r][j] -= f * aug[col][j]
+            }
+        }
+        return Array(n) { i -> DoubleArray(n) { j -> aug[i][j + n] } }
     }
 }
