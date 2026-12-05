@@ -16,6 +16,7 @@
 
 #ifdef QUIRKY_HAS_CUDA_KERNELS
 #include "quirky_int8_cuda.h"
+#include "quirky_gguf_cuda.h"
 #endif
 
 #include <sys/mman.h>
@@ -2522,6 +2523,429 @@ JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphDestroy(JNIEn
     delete reinterpret_cast<at::cuda::CUDAGraph*>(handle);
 #endif
     QUIRKY_CATCH()
+}
+
+// ===================== On-The-Fly GGUF Dequantization, Linear & Embedding =====================
+
+namespace {
+
+inline float gguf_f16_to_f32_cpu(const uint8_t* p) {
+    uint16_t h = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    uint32_t s = (h >> 15) & 1u;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) {
+            bits = s << 31;
+        } else {
+            int exp = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; --exp; }
+            m &= 0x3FFu;
+            bits = (s << 31) | (static_cast<uint32_t>(exp + 127) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        bits = (s << 31) | (0xFFu << 23) | (m << 13);
+    } else {
+        bits = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+    }
+    float out;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline void gguf_get_scale_min_k4_cpu(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+void gguf_dequant_cpu(const uint8_t* src, float* dst, int64_t numel, int ggml_type) {
+    switch (ggml_type) {
+        case 2: { // Q4_0
+            int64_t nb = numel / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 18;
+                float d = gguf_f16_to_f32_cpu(bp);
+                float* op = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = bp[2 + j];
+                    op[j] = (static_cast<int>(byte & 0x0F) - 8) * d;
+                    op[j + 16] = (static_cast<int>(byte >> 4) - 8) * d;
+                }
+            }
+            break;
+        }
+        case 3: { // Q4_1
+            int64_t nb = numel / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 20;
+                float d = gguf_f16_to_f32_cpu(bp);
+                float m = gguf_f16_to_f32_cpu(bp + 2);
+                float* op = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = bp[4 + j];
+                    op[j] = static_cast<float>(byte & 0x0F) * d + m;
+                    op[j + 16] = static_cast<float>(byte >> 4) * d + m;
+                }
+            }
+            break;
+        }
+        case 6: { // Q5_0
+            int64_t nb = numel / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 22;
+                float d = gguf_f16_to_f32_cpu(bp);
+                uint32_t qh = static_cast<uint32_t>(bp[2]) | (static_cast<uint32_t>(bp[3]) << 8) |
+                              (static_cast<uint32_t>(bp[4]) << 16) | (static_cast<uint32_t>(bp[5]) << 24);
+                float* op = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = bp[6 + j];
+                    int xh0 = ((qh >> j) & 1u) << 4;
+                    int xh1 = ((qh >> (j + 16)) & 1u) << 4;
+                    op[j] = (static_cast<int>((byte & 0x0F) | xh0) - 16) * d;
+                    op[j + 16] = (static_cast<int>((byte >> 4) | xh1) - 16) * d;
+                }
+            }
+            break;
+        }
+        case 7: { // Q5_1
+            int64_t nb = numel / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 24;
+                float d = gguf_f16_to_f32_cpu(bp);
+                float m = gguf_f16_to_f32_cpu(bp + 2);
+                uint32_t qh = static_cast<uint32_t>(bp[4]) | (static_cast<uint32_t>(bp[5]) << 8) |
+                              (static_cast<uint32_t>(bp[6]) << 16) | (static_cast<uint32_t>(bp[7]) << 24);
+                float* op = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t byte = bp[8 + j];
+                    int xh0 = ((qh >> j) & 1u) << 4;
+                    int xh1 = ((qh >> (j + 16)) & 1u) << 4;
+                    op[j] = static_cast<float>((byte & 0x0F) | xh0) * d + m;
+                    op[j + 16] = static_cast<float>((byte >> 4) | xh1) * d + m;
+                }
+            }
+            break;
+        }
+        case 8: { // Q8_0
+            int64_t nb = numel / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 34;
+                float d = gguf_f16_to_f32_cpu(bp);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                float* op = dst + b * 32;
+                for (int j = 0; j < 32; ++j) op[j] = static_cast<float>(qs[j]) * d;
+            }
+            break;
+        }
+        case 10: { // Q2_K
+            int64_t nb = numel / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 84;
+                const uint8_t* scales = bp;
+                const uint8_t* qs = bp + 16;
+                float d = gguf_f16_to_f32_cpu(bp + 80);
+                float dmin = gguf_f16_to_f32_cpu(bp + 82);
+                float* op = dst + b * 256;
+                int is = 0, oi = 0;
+                for (int n = 0; n < 256; n += 128) {
+                    int shift = 0;
+                    const uint8_t* q = qs + (n / 4);
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = scales[is++];
+                        float dl = d * static_cast<float>(sc & 0x0F);
+                        float ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) op[oi++] = dl * static_cast<float>((q[l] >> shift) & 3) - ml;
+                        sc = scales[is++];
+                        dl = d * static_cast<float>(sc & 0x0F);
+                        ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) op[oi++] = dl * static_cast<float>((q[16 + l] >> shift) & 3) - ml;
+                        shift += 2;
+                    }
+                }
+            }
+            break;
+        }
+        case 11: { // Q3_K
+            int64_t nb = numel / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 110;
+                const uint8_t* hm = bp;
+                const uint8_t* qs = bp + 32;
+                const uint8_t* sc_raw = bp + 96;
+                float d_all = gguf_f16_to_f32_cpu(bp + 108);
+                uint32_t aux0 = static_cast<uint32_t>(sc_raw[0]) | (static_cast<uint32_t>(sc_raw[1]) << 8) |
+                                (static_cast<uint32_t>(sc_raw[2]) << 16) | (static_cast<uint32_t>(sc_raw[3]) << 24);
+                uint32_t aux1 = static_cast<uint32_t>(sc_raw[4]) | (static_cast<uint32_t>(sc_raw[5]) << 8) |
+                                (static_cast<uint32_t>(sc_raw[6]) << 16) | (static_cast<uint32_t>(sc_raw[7]) << 24);
+                uint32_t aux2 = static_cast<uint32_t>(sc_raw[8]) | (static_cast<uint32_t>(sc_raw[9]) << 8) |
+                                (static_cast<uint32_t>(sc_raw[10]) << 16) | (static_cast<uint32_t>(sc_raw[11]) << 24);
+                const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+                uint32_t s0 = (aux0 & kmask2) | (((aux2 >> 0) & kmask1) << 4);
+                uint32_t s1 = (aux1 & kmask2) | (((aux2 >> 2) & kmask1) << 4);
+                uint32_t s2 = ((aux0 >> 4) & kmask2) | (((aux2 >> 4) & kmask1) << 4);
+                uint32_t s3 = ((aux1 >> 4) & kmask2) | (((aux2 >> 6) & kmask1) << 4);
+                int8_t scales[16];
+                for (int i = 0; i < 4; ++i) {
+                    scales[i]      = static_cast<int8_t>((s0 >> (i * 8)) & 0xFF);
+                    scales[i + 4]  = static_cast<int8_t>((s1 >> (i * 8)) & 0xFF);
+                    scales[i + 8]  = static_cast<int8_t>((s2 >> (i * 8)) & 0xFF);
+                    scales[i + 12] = static_cast<int8_t>((s3 >> (i * 8)) & 0xFF);
+                }
+                float* op = dst + b * 256;
+                int is = 0, oi = 0;
+                uint8_t m = 1;
+                for (int n = 0; n < 256; n += 128) {
+                    int shift = 0;
+                    const uint8_t* q = qs + (n / 4);
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) op[oi++] = dl * static_cast<float>(static_cast<int>((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                        dl = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) op[oi++] = dl * static_cast<float>(static_cast<int>((q[16 + l] >> shift) & 3) - ((hm[16 + l] & m) ? 0 : 4));
+                        shift += 2;
+                        m <<= 1;
+                    }
+                }
+            }
+            break;
+        }
+        case 12: { // Q4_K
+            int64_t nb = numel / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 144;
+                float d = gguf_f16_to_f32_cpu(bp);
+                float dmin = gguf_f16_to_f32_cpu(bp + 2);
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qs = bp + 16;
+                float* op = dst + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc, mn;
+                    gguf_get_scale_min_k4_cpu(is, scales, sc, mn);
+                    float d1 = d * static_cast<float>(sc), m1 = dmin * static_cast<float>(mn);
+                    gguf_get_scale_min_k4_cpu(is + 1, scales, sc, mn);
+                    float d2 = d * static_cast<float>(sc), m2 = dmin * static_cast<float>(mn);
+                    const uint8_t* q = qs + (j / 2);
+                    for (int l = 0; l < 32; ++l) {
+                        op[j + l] = d1 * static_cast<float>(q[l] & 0x0F) - m1;
+                        op[j + 32 + l] = d2 * static_cast<float>(q[l] >> 4) - m2;
+                    }
+                    is += 2;
+                }
+            }
+            break;
+        }
+        case 13: { // Q5_K
+            int64_t nb = numel / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 176;
+                float d = gguf_f16_to_f32_cpu(bp);
+                float dmin = gguf_f16_to_f32_cpu(bp + 2);
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qh = bp + 16;
+                const uint8_t* qs = bp + 48;
+                float* op = dst + b * 256;
+                int is = 0;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc, mn;
+                    gguf_get_scale_min_k4_cpu(is, scales, sc, mn);
+                    float d1 = d * static_cast<float>(sc), m1 = dmin * static_cast<float>(mn);
+                    gguf_get_scale_min_k4_cpu(is + 1, scales, sc, mn);
+                    float d2 = d * static_cast<float>(sc), m2 = dmin * static_cast<float>(mn);
+                    const uint8_t* q = qs + (j / 2);
+                    for (int l = 0; l < 32; ++l) {
+                        int q1 = (q[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0);
+                        int q2 = (q[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                        op[j + l] = d1 * static_cast<float>(q1) - m1;
+                        op[j + 32 + l] = d2 * static_cast<float>(q2) - m2;
+                    }
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            break;
+        }
+        case 14: { // Q6_K
+            int64_t nb = numel / 256;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 210;
+                const uint8_t* ql = bp;
+                const uint8_t* qh = bp + 128;
+                const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192);
+                float d = gguf_f16_to_f32_cpu(bp + 208);
+                float* op = dst + b * 256;
+                for (int n = 0; n < 256; n += 128) {
+                    const uint8_t* qlp = ql + (n / 2);
+                    const uint8_t* qhp = qh + (n / 4);
+                    const int8_t* scp = sc + (n / 16);
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int q1 = static_cast<int>((qlp[l] & 0x0F) | (((qhp[l] >> 0) & 3) << 4)) - 32;
+                        int q2 = static_cast<int>((qlp[l + 32] & 0x0F) | (((qhp[l] >> 2) & 3) << 4)) - 32;
+                        int q3 = static_cast<int>((qlp[l] >> 4) | (((qhp[l] >> 4) & 3) << 4)) - 32;
+                        int q4 = static_cast<int>((qlp[l + 32] >> 4) | (((qhp[l] >> 6) & 3) << 4)) - 32;
+                        op[n + l]      = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
+                        op[n + l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
+                        op[n + l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
+                        op[n + l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            throw std::runtime_error("Unsupported GGML quantization type id: " + std::to_string(ggml_type));
+    }
+}
+
+at::Tensor dequantize_gguf_tensor(
+    const at::Tensor& rawBytes,
+    int ggmlType,
+    const std::vector<int64_t>& shape,
+    at::ScalarType outDtype,
+    const at::Device& targetDevice
+) {
+    int64_t numel = 1;
+    for (int64_t d : shape) numel *= d;
+
+#ifdef QUIRKY_HAS_CUDA_KERNELS
+    if (targetDevice.is_cuda()) {
+        at::Tensor rawDev = (rawBytes.device() == targetDevice && rawBytes.is_contiguous())
+            ? rawBytes
+            : rawBytes.to(targetDevice).contiguous();
+        int outCode = (outDtype == at::kBFloat16) ? 2 : (outDtype == at::kHalf ? 1 : 0);
+        at::ScalarType kernelDtype = (outCode == 2) ? at::kBFloat16 : (outCode == 1 ? at::kHalf : at::kFloat);
+        at::Tensor out = at::empty(shape, at::TensorOptions().device(targetDevice).dtype(kernelDtype));
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream(targetDevice.index()).stream();
+        if (quirky_gguf_dequant_cuda(rawDev.data_ptr<uint8_t>(), out.data_ptr(), numel, ggmlType, outCode, stream)) {
+            return (kernelDtype == outDtype) ? out : out.to(outDtype);
+        }
+    }
+#endif
+
+    at::Tensor rawCpu = rawBytes.to(at::kCPU).contiguous();
+    at::Tensor outCpu = at::empty(shape, at::TensorOptions().device(at::kCPU).dtype(at::kFloat));
+    gguf_dequant_cpu(rawCpu.data_ptr<uint8_t>(), outCpu.data_ptr<float>(), numel, ggmlType);
+    if (targetDevice.is_cpu() && outDtype == at::kFloat) return outCpu;
+    return outCpu.to(at::TensorOptions().device(targetDevice).dtype(outDtype));
+}
+
+} // namespace
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_fromByteArray(
+    JNIEnv* env, jclass, jbyteArray data, jlongArray shapeArr
+) {
+    QUIRKY_TRY
+    jsize n = env->GetArrayLength(data);
+    auto shape = toLongVec(env, shapeArr);
+    at::Tensor t = at::empty(shape, at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+    if (n > 0) {
+        env->GetByteArrayRegion(data, 0, n, reinterpret_cast<jbyte*>(t.data_ptr<uint8_t>()));
+    }
+    return boxTensor(t);
+    QUIRKY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_ggufDequantize(
+    JNIEnv* env, jclass, jlong rawH, jint ggmlType, jlongArray shapeArr, jint outDtypeCode
+) {
+    QUIRKY_TRY
+    const auto& raw = unboxTensor(rawH);
+    auto shape = toLongVec(env, shapeArr);
+    at::ScalarType outDtype = toScalarType(outDtypeCode);
+    return boxTensor(dequantize_gguf_tensor(raw, ggmlType, shape, outDtype, raw.device()));
+    QUIRKY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_ggufLinear(
+    JNIEnv* env, jclass,
+    jlong inputH, jlong rawWeightH, jlong biasH,
+    jint ggmlType, jlong outFeatures, jlong inFeatures,
+    jint outDtypeCode, jint inputAct
+) {
+    QUIRKY_TRY
+    const auto& xIn = unboxTensor(inputH);
+    const auto& rawW = unboxTensor(rawWeightH);
+    at::ScalarType outDtype = toScalarType(outDtypeCode);
+
+    at::Tensor x = xIn;
+    if (inputAct == 1) {
+        x = at::gelu(x);
+    } else if (inputAct == 2) {
+        x = at::silu(x);
+    } else if (inputAct == 3) {
+        auto chunks = x.chunk(2, -1);
+        x = at::silu(chunks[0]) * chunks[1];
+    }
+    if (x.scalar_type() != outDtype) {
+        x = x.to(outDtype);
+    }
+
+    // On-the-fly dequantize ONLY this layer into a short-lived temporary tensor on x's device
+    at::Tensor wTemp = dequantize_gguf_tensor(rawW, ggmlType, {outFeatures, inFeatures}, outDtype, x.device());
+    std::optional<at::Tensor> bOpt;
+    if (biasH != 0) {
+        const auto& b = unboxTensor(biasH);
+        bOpt = (b.device() == x.device() && b.scalar_type() == outDtype)
+            ? b
+            : b.to(at::TensorOptions().device(x.device()).dtype(outDtype));
+    }
+    return boxTensor(at::linear(x, wTemp, bOpt));
+    QUIRKY_CATCH(0)
+}
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_ggufEmbedding(
+    JNIEnv* env, jclass,
+    jlong rawWeightH, jlong indicesH,
+    jint ggmlType, jlong vocabSize, jlong embedDim, jint outDtypeCode
+) {
+    QUIRKY_TRY
+    const auto& rawW = unboxTensor(rawWeightH);
+    const auto& indices = unboxTensor(indicesH);
+    at::ScalarType outDtype = toScalarType(outDtypeCode);
+
+    int blockSize = (ggmlType >= 10) ? 256 : 32;
+    int typeBytes = 0;
+    switch (ggmlType) {
+        case 2: typeBytes = 18; break;
+        case 3: typeBytes = 20; break;
+        case 6: typeBytes = 22; break;
+        case 7: typeBytes = 24; break;
+        case 8: typeBytes = 34; break;
+        case 10: typeBytes = 84; break;
+        case 11: typeBytes = 110; break;
+        case 12: typeBytes = 144; break;
+        case 13: typeBytes = 176; break;
+        case 14: typeBytes = 210; break;
+        default: throw std::runtime_error("Unsupported GGML type for embedding: " + std::to_string(ggmlType));
+    }
+    int64_t rowBytes = (embedDim / blockSize) * typeBytes;
+    at::Tensor rawCpu = rawW.to(at::kCPU).contiguous();
+    at::Tensor idxCpu = indices.to(at::kCPU, at::kLong).contiguous();
+    auto idxShape = idxCpu.sizes().vec();
+    int64_t totalIdx = idxCpu.numel();
+
+    std::vector<int64_t> outShape = idxShape;
+    outShape.push_back(embedDim);
+    at::Tensor outCpu = at::empty(outShape, at::TensorOptions().device(at::kCPU).dtype(at::kFloat));
+    const uint8_t* srcBase = rawCpu.data_ptr<uint8_t>();
+    const int64_t* idxPtr = idxCpu.data_ptr<int64_t>();
+    float* dstBase = outCpu.data_ptr<float>();
+
+    for (int64_t i = 0; i < totalIdx; ++i) {
+        int64_t row = std::clamp(idxPtr[i], int64_t(0), vocabSize - 1);
+        gguf_dequant_cpu(srcBase + row * rowBytes, dstBase + i * embedDim, embedDim, ggmlType);
+    }
+    return boxTensor(outCpu.to(at::TensorOptions().device(indices.device()).dtype(outDtype)));
+    QUIRKY_CATCH(0)
 }
 
 } // extern "C"

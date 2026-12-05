@@ -51,9 +51,9 @@ object MossLoader {
                     val layerIndices = keys.filter { it.startsWith("layers.") }
                         .mapNotNull { it.removePrefix("layers.").substringBefore('.').toIntOrNull() }
                     val numLayers = (layerIndices.maxOrNull() ?: 41) + 1
-                    val dim = ws.opt("video_embedder.weight")?.size(0)?.toInt() ?: 3072
-                    val latentCh = ws.opt("video_embedder.weight")?.size(1)?.toInt() ?: 128
-                    val ffnDim = ws.opt("layers.0.proj.ffn_down.weight")?.size(1)?.toInt() ?: 8192
+                    val dim = ws.logicalShape("video_embedder.weight")?.getOrNull(0)?.toInt() ?: 3072
+                    val latentCh = ws.logicalShape("video_embedder.weight")?.getOrNull(1)?.toInt() ?: 128
+                    val ffnDim = ws.logicalShape("layers.0.proj.ffn_down.weight")?.getOrNull(1)?.toInt() ?: 8192
                     MossImageModel(
                         weights = ws, dim = dim, ffnDim = ffnDim, numHeads = dim / 128,
                         numLayers = numLayers, latentChannels = latentCh,
@@ -119,12 +119,17 @@ object MossLoader {
             GgufFile(file).use { gguf ->
                 val isQwen35 = clipType.equals("moss_image", ignoreCase = true) ||
                     gguf.keys.any { it.contains("linear_attn.A_log") }
+                val isLlamaCppNaming = "token_embd.weight" in gguf.keys || gguf.keys.any { it.startsWith("blk.") }
                 val ws = WeightStore.loadFromGguf(
                     gguf = gguf,
                     name = file.name,
-                    keyFilter = { k -> !k.startsWith("model.visual.") && !k.startsWith("mtp.") && !k.startsWith("lm_head.") },
+                    keyFilter = { k ->
+                        !k.startsWith("model.visual.") && !k.startsWith("mtp.") &&
+                            !k.startsWith("lm_head.") && k != "output.weight"
+                    },
                     keyRename = { k ->
-                        when {
+                        if (isLlamaCppNaming) mapLlamaCppGgufKey(k)
+                        else when {
                             k.startsWith("model.language_model.") -> "model." + k.removePrefix("model.language_model.")
                             k.startsWith("model.") -> k
                             else -> "model.$k"
@@ -152,6 +157,33 @@ object MossLoader {
             Krea2Loader.isQwen3VL4B(entries, clipType) -> Krea2Loader.loadQwen3VL4BTextEncoder(file)
             else -> AnimaLoader.loadQwen3TextEncoder(file)
         }
+    }
+
+    private fun mapLlamaCppGgufKey(k: String): String {
+        if (k == "token_embd.weight") return "model.embed_tokens.weight"
+        if (k == "output_norm.weight") return "model.norm.weight"
+        val m = Regex("""^blk\.(\d+)\.(.+)$""").matchEntire(k) ?: return if (k.startsWith("model.")) k else "model.$k"
+        val i = m.groupValues[1]
+        val rest = m.groupValues[2]
+        val mapped = when (rest) {
+            "attn_q.weight" -> "self_attn.q_proj.weight"
+            "attn_q.bias" -> "self_attn.q_proj.bias"
+            "attn_k.weight" -> "self_attn.k_proj.weight"
+            "attn_k.bias" -> "self_attn.k_proj.bias"
+            "attn_v.weight" -> "self_attn.v_proj.weight"
+            "attn_v.bias" -> "self_attn.v_proj.bias"
+            "attn_output.weight" -> "self_attn.o_proj.weight"
+            "attn_output.bias" -> "self_attn.o_proj.bias"
+            "attn_q_norm.weight" -> "self_attn.q_norm.weight"
+            "attn_k_norm.weight" -> "self_attn.k_norm.weight"
+            "attn_norm.weight" -> "input_layernorm.weight"
+            "ffn_norm.weight" -> "post_attention_layernorm.weight"
+            "ffn_gate.weight" -> "mlp.gate_proj.weight"
+            "ffn_up.weight" -> "mlp.up_proj.weight"
+            "ffn_down.weight" -> "mlp.down_proj.weight"
+            else -> rest
+        }
+        return "model.layers.$i.$mapped"
     }
 
     fun loadQwen35TextEncoder(file: File): Qwen35MossTextEncoder {

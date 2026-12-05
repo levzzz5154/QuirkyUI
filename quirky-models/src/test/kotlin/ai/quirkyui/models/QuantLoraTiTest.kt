@@ -98,12 +98,34 @@ class QuantLoraTiTest {
                 assertEquals("test", gguf.metadata["general.architecture"])
                 val ws = WeightStore.loadFromGguf(gguf, tmp.name, floatTargetDtype = DType.FLOAT32)
                 try {
-                    val t = ws["layer0.weight"]
-                    assertContentEquals(longArrayOf(2L, 32L), t.shape)
-                    val vals = t.toFloatArray()
-                    assertEquals(0.0f, vals[0], 1e-4f)
-                    assertEquals(5.0f, vals[10], 1e-4f)
-                    assertEquals(-5.0f, vals[32 + 10], 1e-4f)
+                    // Must stay compressed as raw UINT8 Q8_0 bytes (68 bytes instead of 256 bytes FP32)
+                    val rawT = ws["layer0.weight"]
+                    assertEquals(DType.UINT8, rawT.dtype)
+                    assertEquals(68L, rawT.nbytes)
+                    assertTrue(ws.isQuantized)
+                    assertContentEquals(longArrayOf(2L, 32L), ws.logicalShape("layer0.weight"))
+
+                    // Verify on-the-fly ggufDequantize
+                    tensorScope {
+                        val deq = Tensor.ggufDequantize(rawT, GgmlType.Q8_0.id, longArrayOf(2L, 32L), DType.FLOAT32)
+                        val vals = deq.toFloatArray()
+                        assertEquals(0.0f, vals[0], 1e-4f)
+                        assertEquals(5.0f, vals[10], 1e-4f)
+                        assertEquals(-5.0f, vals[32 + 10], 1e-4f)
+
+                        // Verify on-the-fly ggufLinear on default device (CUDA if available, else CPU)
+                        // Row 0 = [0, 0.5, 1.0, ..., 15.5], sum = 0.5 * (31*32/2) = 248.0; Row 1 = -248.0
+                        val dev = Device.default()
+                        val ones = Tensor.fromFloatArray(FloatArray(32) { 1.0f }, 1L, 32L).to(device = dev)
+                        val out = ws.linear("layer0", ones, device = dev, outDtype = DType.FLOAT32).cpu().toFloatArray()
+                        assertEquals(248.0f, out[0], 1e-2f)
+                        assertEquals(-248.0f, out[1], 1e-2f)
+
+                        // Verify on-the-fly ggufEmbedding (row 1 only)
+                        val idx = Tensor.fromLongArray(longArrayOf(1L), 1L)
+                        val emb = ws.embedding("layer0", idx, device = Device.CPU, outDtype = DType.FLOAT32).toFloatArray()
+                        assertEquals(-5.0f, emb[10], 1e-4f)
+                    }
                 } finally {
                     ws.close()
                 }

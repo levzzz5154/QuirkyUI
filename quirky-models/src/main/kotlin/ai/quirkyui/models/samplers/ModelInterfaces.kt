@@ -35,6 +35,11 @@ data class LoraAdapter(
  * - Automatic **comfy-aimdo VBAR** per-block GPU streaming when a model exceeds full-resident VRAM
  * - Runtime low-rank LoRA adapters (compatible with both dense & INT8 quantized models)
  */
+data class GgufQuantSpec(
+    val ggmlTypeId: Int,
+    val logicalShape: LongArray,
+)
+
 class WeightStore(
     val name: String,
     private val tensors: MutableMap<String, Tensor> = LinkedHashMap(),
@@ -44,6 +49,7 @@ class WeightStore(
     val preferredAttentionBackend: AttentionBackend? = null,
     private val mmapFile: RetainedMmapFile? = null,
     private val mmapSlices: Map<String, MmapTensorSlice> = emptyMap(),
+    val ggufQuantSpecs: MutableMap<String, GgufQuantSpec> = LinkedHashMap(),
 ) : OffloadableModel, CacheableResource, AutoCloseable {
 
     private val logger = LoggerFactory.getLogger(WeightStore::class.java)
@@ -89,9 +95,13 @@ class WeightStore(
     }
 
     val isQuantized: Boolean
-        get() = quantConfigs.isNotEmpty() || tensors.values.any {
+        get() = quantConfigs.isNotEmpty() || ggufQuantSpecs.isNotEmpty() || tensors.values.any {
             !it.isClosed && (it.dtype == DType.INT8 || it.dtype == DType.FLOAT8_E4M3FN || it.dtype == DType.FLOAT8_E5M2)
         }
+
+    /** Returns the logical tensor shape (even for compressed GGUF `UINT8` quantized tensors). */
+    fun logicalShape(key: String): LongArray? =
+        ggufQuantSpecs[key]?.logicalShape ?: opt(key)?.shape
 
     operator fun get(key: String): Tensor =
         stagedLayer.get()?.get(key)
@@ -130,7 +140,21 @@ class WeightStore(
         val w = this[wKey]
         val bias = opt(bKey)
 
-        val baseOut = when (w.dtype) {
+        val ggufSpec = ggufQuantSpecs[wKey]
+        val baseOut = if (ggufSpec != null && w.dtype == DType.UINT8 && ggufSpec.logicalShape.size == 2) {
+            val wDev = if (w.device == device) w else w.to(device = device)
+            val bDev = bias?.let { if (it.device == device && it.dtype == outDtype) it else it.to(device = device, dtype = outDtype) }
+            Tensor.ggufLinear(
+                input = xEff,
+                rawWeight = wDev,
+                bias = bDev,
+                ggmlType = ggufSpec.ggmlTypeId,
+                outFeatures = ggufSpec.logicalShape[0],
+                inFeatures = ggufSpec.logicalShape[1],
+                outDtype = outDtype,
+                inputAct = inputAct,
+            )
+        } else when (w.dtype) {
             DType.INT8 -> {
                 val scaleKey = "$layerPrefix.weight_scale"
                 val scale = opt(scaleKey) ?: error("Missing '$scaleKey' for INT8 weight '$wKey'")
@@ -288,6 +312,18 @@ class WeightStore(
     fun embedding(layerPrefix: String, indices: Tensor, device: Device, outDtype: DType): Tensor {
         val wKey = "$layerPrefix.weight"
         val w = this[wKey]
+        val ggufSpec = ggufQuantSpecs[wKey]
+        if (ggufSpec != null && w.dtype == DType.UINT8 && ggufSpec.logicalShape.size == 2) {
+            val emb = Tensor.ggufEmbedding(
+                rawWeight = w,
+                indices = indices,
+                ggmlType = ggufSpec.ggmlTypeId,
+                vocabSize = ggufSpec.logicalShape[0],
+                embedDim = ggufSpec.logicalShape[1],
+                outDtype = outDtype,
+            )
+            return if (emb.device == device) emb else emb.to(device = device)
+        }
         if (w.dtype == DType.INT8) {
             val scale = this["$layerPrefix.weight_scale"]
             val qCfg = quantConfigs[layerPrefix]
@@ -447,6 +483,7 @@ class WeightStore(
             preferredAttentionBackend,
             mmapFile = retainedMmap,
             mmapSlices = mmapSlices,
+            ggufQuantSpecs = ggufQuantSpecs,
         )
     }
 
@@ -631,7 +668,10 @@ class WeightStore(
         }
 
         /**
-         * Loads a GGUF quantized checkpoint (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`) directly into a [WeightStore].
+         * Loads a GGUF quantized checkpoint (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q4_1`,
+         * `Q5_0`, `Q5_1`, `Q8_0`, `F16`, `BF16`, `F32`) into a [WeightStore] with **zero upfront
+         * dequantization**: 2D quantized weights remain compressed as raw `UINT8` GGML blocks in
+         * RAM & VRAM and are dequantized on-the-fly per layer on GPU via native CUDA kernels.
          */
         fun loadFromGguf(
             gguf: GgufFile,
@@ -639,21 +679,37 @@ class WeightStore(
             keyFilter: (String) -> Boolean = { true },
             keyRename: (String) -> String = { it },
             floatTargetDtype: DType = DType.BFLOAT16,
+            keepQuantized: Boolean = true,
         ): WeightStore {
             val map = LinkedHashMap<String, Tensor>(gguf.entries.size)
+            val ggufSpecs = LinkedHashMap<String, GgufQuantSpec>()
             try {
                 for ((rawKey, entry) in gguf.entries) {
                     if (!keyFilter(rawKey)) continue
                     val key = keyRename(rawKey)
-                    val targetDtype = if (entry.shape.size == 1 && entry.ggmlType == GgmlType.F32) DType.FLOAT32 else floatTargetDtype
-                    map[key] = gguf.loadTensor(rawKey, device = Device.CPU, dtype = targetDtype, autoTrack = false)
+                    val gType = entry.ggmlType
+                    if (keepQuantized && gType != null && gType.isQuantized && entry.shape.size == 2) {
+                        map[key] = gguf.loadRawQuantizedTensor(rawKey, device = Device.CPU, autoTrack = false)
+                        ggufSpecs[key] = GgufQuantSpec(entry.ggmlTypeId, entry.shape)
+                    } else {
+                        val targetDtype = if (entry.shape.size == 1 && gType == GgmlType.F32) DType.FLOAT32 else floatTargetDtype
+                        map[key] = gguf.loadTensor(rawKey, device = Device.CPU, dtype = targetDtype, autoTrack = false)
+                    }
                 }
             } catch (t: Throwable) {
                 for (tensor in map.values) if (!tensor.isClosed) tensor.close()
                 throw t
             }
-            logger.info("Loaded GGUF '{}' ({} tensors, {} MB)", name, map.size, map.values.sumOf { it.nbytes } / (1024 * 1024))
-            return WeightStore(name = name, tensors = map, initialDevice = Device.CPU)
+            logger.info(
+                "Loaded GGUF '{}' ({} tensors, {} kept quantized on-the-fly, {} MB total)",
+                name, map.size, ggufSpecs.size, map.values.sumOf { it.nbytes } / (1024 * 1024),
+            )
+            return WeightStore(
+                name = name,
+                tensors = map,
+                initialDevice = Device.CPU,
+                ggufQuantSpecs = ggufSpecs,
+            )
         }
 
         /**

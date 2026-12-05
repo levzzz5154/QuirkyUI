@@ -367,6 +367,28 @@ object NativeTorch {
     @JvmStatic external fun cudaGraphCaptureEnd(handle: Long)
     @JvmStatic external fun cudaGraphReplay(handle: Long)
     @JvmStatic external fun cudaGraphDestroy(handle: Long)
+
+    // ---- On-The-Fly GGUF Dequantization, Linear & Embedding ----
+    @JvmStatic external fun fromByteArray(data: ByteArray, shape: LongArray): Long
+    @JvmStatic external fun ggufDequantize(rawBytes: Long, ggmlType: Int, shape: LongArray, outDtype: Int): Long
+    @JvmStatic external fun ggufLinear(
+        input: Long,
+        rawWeight: Long,
+        bias: Long,
+        ggmlType: Int,
+        outFeatures: Long,
+        inFeatures: Long,
+        outDtype: Int,
+        inputAct: Int,
+    ): Long
+    @JvmStatic external fun ggufEmbedding(
+        rawWeight: Long,
+        indices: Long,
+        ggmlType: Int,
+        vocabSize: Long,
+        embedDim: Long,
+        outDtype: Int,
+    ): Long
     @JvmStatic external fun situ(hidden: Long, gate: Long): Long
     @JvmStatic external fun chunkGatedDeltaRule(
         q: Long,

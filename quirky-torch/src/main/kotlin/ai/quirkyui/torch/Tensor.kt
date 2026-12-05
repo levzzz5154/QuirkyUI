@@ -430,6 +430,39 @@ class Tensor internal constructor(
         fun fromFloatArray(data: FloatArray, vararg shape: Long = longArrayOf(data.size.toLong())): Tensor =
             Tensor(NativeTorch.fromFloatArray(data, shape))
 
+        fun fromByteArray(data: ByteArray, vararg shape: Long = longArrayOf(data.size.toLong())): Tensor =
+            Tensor(NativeTorch.fromByteArray(data, shape))
+
+        fun ggufDequantize(rawBytes: Tensor, ggmlType: Int, shape: LongArray, outDtype: DType): Tensor =
+            Tensor(NativeTorch.ggufDequantize(rawBytes.handle, ggmlType, shape, outDtype.code))
+
+        fun ggufLinear(
+            input: Tensor,
+            rawWeight: Tensor,
+            bias: Tensor? = null,
+            ggmlType: Int,
+            outFeatures: Long,
+            inFeatures: Long,
+            outDtype: DType = input.dtype,
+            inputAct: Int = 0,
+        ): Tensor = Tensor(
+            NativeTorch.ggufLinear(
+                input.handle, rawWeight.handle, bias?.handle ?: 0L,
+                ggmlType, outFeatures, inFeatures, outDtype.code, inputAct,
+            )
+        )
+
+        fun ggufEmbedding(
+            rawWeight: Tensor,
+            indices: Tensor,
+            ggmlType: Int,
+            vocabSize: Long,
+            embedDim: Long,
+            outDtype: DType = DType.BFLOAT16,
+        ): Tensor = Tensor(
+            NativeTorch.ggufEmbedding(rawWeight.handle, indices.handle, ggmlType, vocabSize, embedDim, outDtype.code)
+        )
+
         fun fromIntArray(data: IntArray, vararg shape: Long = longArrayOf(data.size.toLong())): Tensor =
             Tensor(NativeTorch.fromIntArray(data, shape))
 

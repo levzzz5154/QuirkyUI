@@ -18,10 +18,14 @@ enum class GgmlType(val id: Int, val blockSize: Int, val typeBytes: Int) {
     Q5_0(6, 32, 22),
     Q5_1(7, 32, 24),
     Q8_0(8, 32, 34),
+    Q2_K(10, 256, 84),
+    Q3_K(11, 256, 110),
     Q4_K(12, 256, 144),
     Q5_K(13, 256, 176),
     Q6_K(14, 256, 210),
     BF16(30, 1, 2);
+
+    val isQuantized: Boolean get() = id in setOf(2, 3, 6, 7, 8, 10, 11, 12, 13, 14)
 
     companion object {
         private val byId = entries.associateBy { it.id }
@@ -94,6 +98,41 @@ class GgufFile(val file: File) : AutoCloseable {
     }
 
     val keys: Set<String> get() = entries.keys
+
+    /**
+     * Loads the **raw compressed quantized bytes** of a GGUF tensor as a 1D `UINT8` [Tensor]
+     * with ZERO dequantization (preserving 4-bit/5-bit/6-bit/8-bit compression in RAM and VRAM).
+     */
+    fun loadRawQuantizedTensor(
+        name: String,
+        device: Device = Device.CPU,
+        autoTrack: Boolean = false,
+    ): Tensor {
+        val entry = entries[name] ?: throw NoSuchElementException("Tensor '$name' not found in ${file.name}")
+        val gType = GgmlType.fromId(entry.ggmlTypeId)
+        val numel = entry.numel
+        require(numel % gType.blockSize == 0L) {
+            "Tensor '$name' numel=$numel is not divisible by blockSize=${gType.blockSize} for $gType"
+        }
+        val numBlocks = (numel / gType.blockSize).toLong()
+        val byteLen = (numBlocks * gType.typeBytes).toInt()
+        val raw = ByteArray(byteLen)
+        val buf = ByteBuffer.wrap(raw)
+        var pos = dataBaseOffset + entry.offset
+        while (buf.hasRemaining()) {
+            val n = channel.read(buf, pos)
+            if (n <= 0) error("Unexpected EOF reading tensor '$name' from ${file.name}")
+            pos += n
+        }
+        val cpuRaw = untrackedScope { Tensor.fromByteArray(raw, byteLen.toLong()) }
+        val result = if (device.isCpu) cpuRaw else {
+            val moved = untrackedScope { cpuRaw.to(device = device) }
+            cpuRaw.close()
+            moved
+        }
+        if (autoTrack) TensorScope.currentOrNull()?.track(result)
+        return result
+    }
 
     fun loadTensor(
         name: String,
@@ -253,6 +292,21 @@ class GgufFile(val file: File) : AutoCloseable {
                         val outBase = b * 32
                         for (j in 0 until 32) {
                             out[outBase + j] = raw[base + 2 + j].toInt() * d
+                        }
+                    }
+                }
+                GgmlType.Q2_K, GgmlType.Q3_K -> {
+                    untrackedScope {
+                        val r = Tensor.fromByteArray(raw, raw.size.toLong())
+                        try {
+                            val deq = Tensor.ggufDequantize(r, type.id, longArrayOf(numel.toLong()), DType.FLOAT32)
+                            try {
+                                deq.toFloatArray().copyInto(out)
+                            } finally {
+                                deq.close()
+                            }
+                        } finally {
+                            r.close()
                         }
                     }
                 }
