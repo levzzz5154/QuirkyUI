@@ -40,6 +40,9 @@ class Tensor internal constructor(
     val isClosed: Boolean get() = state.ptr.get() == 0L
 
     override fun close() {
+        if (TensorDispatchContext.hasActiveListeners) {
+            TensorDispatchContext.onTensorClosed(this)
+        }
         cleanable.clean()
     }
 
@@ -74,7 +77,9 @@ class Tensor internal constructor(
     // ---- Conversion ----
 
     fun to(device: Device? = null, dtype: DType? = null): Tensor =
-        Tensor(NativeTorch.to(handle, dtype?.code ?: -1, device?.type ?: -1, device?.index ?: 0))
+        Tensor(NativeTorch.to(handle, dtype?.code ?: -1, device?.type ?: -1, device?.index ?: 0)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onTo(this, out, device, dtype)
+        }
 
     fun to(dtype: DType): Tensor = to(device = null, dtype = dtype)
     fun to(device: Device): Tensor = to(device = device, dtype = null)
@@ -83,59 +88,126 @@ class Tensor internal constructor(
     fun float32(): Tensor = to(dtype = DType.FLOAT32)
     fun float16(): Tensor = to(dtype = DType.FLOAT16)
     fun bfloat16(): Tensor = to(dtype = DType.BFLOAT16)
-    fun clone(): Tensor = Tensor(NativeTorch.clone(handle))
-    fun contiguous(): Tensor = Tensor(NativeTorch.contiguous(handle))
+    fun clone(): Tensor = Tensor(NativeTorch.clone(handle)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onClone(this, out)
+    }
+    fun contiguous(): Tensor = Tensor(NativeTorch.contiguous(handle)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onContiguous(this, out)
+    }
+
+    /** Copies [src] into this tensor in place (non-blocking on GPU; safe for CUDA Graph static input buffers). */
+    fun copyFromInPlace(src: Tensor): Tensor {
+        NativeTorch.copyInPlace(handle, src.handle)
+        return this
+    }
+
+    /** Fills this tensor with [value] in place on its device (zero host→GPU pageable memcpy). */
+    fun fillScalarInPlace(value: Double): Tensor {
+        NativeTorch.fillScalarInPlace(handle, value)
+        return this
+    }
 
     // ---- Shape & Indexing ----
 
-    fun reshape(vararg dims: Long): Tensor = Tensor(NativeTorch.reshape(handle, dims))
+    fun reshape(vararg dims: Long): Tensor = Tensor(NativeTorch.reshape(handle, dims)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onReshape(this, out, dims)
+    }
     fun view(vararg dims: Long): Tensor = reshape(*dims)
-    fun permute(vararg dims: Long): Tensor = Tensor(NativeTorch.permute(handle, dims))
-    fun transpose(dim0: Long, dim1: Long): Tensor = Tensor(NativeTorch.transpose(handle, dim0, dim1))
-    fun unsqueeze(dim: Long): Tensor = Tensor(NativeTorch.unsqueeze(handle, dim))
-    fun squeeze(): Tensor = Tensor(NativeTorch.squeeze(handle, -999L))
-    fun squeeze(dim: Long): Tensor = Tensor(NativeTorch.squeeze(handle, dim))
-    fun expand(vararg dims: Long): Tensor = Tensor(NativeTorch.expand(handle, dims))
-    fun repeat(vararg repeats: Long): Tensor = Tensor(NativeTorch.repeat(handle, repeats))
-    fun repeatInterleave(repeats: Long, dim: Long): Tensor = Tensor(NativeTorch.repeatInterleave(handle, repeats, dim))
+    fun permute(vararg dims: Long): Tensor = Tensor(NativeTorch.permute(handle, dims)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onPermute(this, out, dims)
+    }
+    fun transpose(dim0: Long, dim1: Long): Tensor = Tensor(NativeTorch.transpose(handle, dim0, dim1)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onTranspose(this, out, dim0, dim1)
+    }
+    fun unsqueeze(dim: Long): Tensor = Tensor(NativeTorch.unsqueeze(handle, dim)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onUnsqueeze(this, out, dim)
+    }
+    fun squeeze(): Tensor = Tensor(NativeTorch.squeeze(handle, -999L)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSqueeze(this, out, null)
+    }
+    fun squeeze(dim: Long): Tensor = Tensor(NativeTorch.squeeze(handle, dim)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSqueeze(this, out, dim)
+    }
+    fun expand(vararg dims: Long): Tensor = Tensor(NativeTorch.expand(handle, dims)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onExpand(this, out, dims)
+    }
+    fun repeat(vararg repeats: Long): Tensor = Tensor(NativeTorch.repeat(handle, repeats)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onRepeat(this, out, repeats)
+    }
+    fun repeatInterleave(repeats: Long, dim: Long): Tensor = Tensor(NativeTorch.repeatInterleave(handle, repeats, dim)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onRepeatInterleave(this, out, repeats, dim)
+    }
 
     fun slice(dim: Long, start: Long = Long.MIN_VALUE, end: Long = Long.MAX_VALUE, step: Long = 1L): Tensor =
-        Tensor(NativeTorch.slice(handle, dim, start, end, step))
+        Tensor(NativeTorch.slice(handle, dim, start, end, step)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onSlice(this, out, dim, start, end, step)
+        }
 
-    fun select(dim: Long, index: Long): Tensor = Tensor(NativeTorch.select(handle, dim, index))
+    fun select(dim: Long, index: Long): Tensor = Tensor(NativeTorch.select(handle, dim, index)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSelect(this, out, dim, index)
+    }
     fun indexSelect(dim: Long, indices: Tensor): Tensor = Tensor(NativeTorch.indexSelect(handle, dim, indices.handle))
 
     fun chunk(chunks: Int, dim: Long = 0): List<Tensor> =
-        NativeTorch.chunk(handle, chunks.toLong(), dim).map { Tensor(it) }
+        NativeTorch.chunk(handle, chunks.toLong(), dim).map { Tensor(it) }.also { outs ->
+            TensorDispatchContext.currentOrNull()?.onChunk(this, outs, chunks, dim)
+        }
 
     fun pad(pads: LongArray, mode: String = "constant", value: Double = 0.0): Tensor =
-        Tensor(NativeTorch.pad(handle, pads, mode, value))
+        Tensor(NativeTorch.pad(handle, pads, mode, value)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onPad(this, out, pads, mode, value)
+        }
 
     // ---- Elementwise & Math ----
 
-    operator fun plus(other: Tensor): Tensor = Tensor(NativeTorch.add(handle, other.handle, 1.0))
-    operator fun minus(other: Tensor): Tensor = Tensor(NativeTorch.sub(handle, other.handle, 1.0))
-    operator fun times(other: Tensor): Tensor = Tensor(NativeTorch.mul(handle, other.handle))
-    operator fun div(other: Tensor): Tensor = Tensor(NativeTorch.div(handle, other.handle))
-    operator fun unaryMinus(): Tensor = Tensor(NativeTorch.unaryOp(handle, 0))
+    operator fun plus(other: Tensor): Tensor = Tensor(NativeTorch.add(handle, other.handle, 1.0)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onAdd(this, other, 1.0, out)
+    }
+    operator fun minus(other: Tensor): Tensor = Tensor(NativeTorch.sub(handle, other.handle, 1.0)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSub(this, other, 1.0, out)
+    }
+    operator fun times(other: Tensor): Tensor = Tensor(NativeTorch.mul(handle, other.handle)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onMul(this, other, out)
+    }
+    operator fun div(other: Tensor): Tensor = Tensor(NativeTorch.div(handle, other.handle)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onDiv(this, other, out)
+    }
+    operator fun unaryMinus(): Tensor = Tensor(NativeTorch.unaryOp(handle, 0)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onUnaryMinus(this, out)
+    }
 
-    operator fun plus(scalar: Double): Tensor = Tensor(NativeTorch.addScalar(handle, scalar))
+    operator fun plus(scalar: Double): Tensor = Tensor(NativeTorch.addScalar(handle, scalar)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onAddScalar(this, scalar, out)
+    }
     operator fun plus(scalar: Float): Tensor = plus(scalar.toDouble())
-    operator fun minus(scalar: Double): Tensor = Tensor(NativeTorch.addScalar(handle, -scalar))
+    operator fun minus(scalar: Double): Tensor = Tensor(NativeTorch.addScalar(handle, -scalar)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onAddScalar(this, -scalar, out)
+    }
     operator fun minus(scalar: Float): Tensor = minus(scalar.toDouble())
-    operator fun times(scalar: Double): Tensor = Tensor(NativeTorch.mulScalar(handle, scalar))
+    operator fun times(scalar: Double): Tensor = Tensor(NativeTorch.mulScalar(handle, scalar)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onMulScalar(this, scalar, out)
+    }
     operator fun times(scalar: Float): Tensor = times(scalar.toDouble())
-    operator fun div(scalar: Double): Tensor = Tensor(NativeTorch.mulScalar(handle, 1.0 / scalar))
+    operator fun div(scalar: Double): Tensor = Tensor(NativeTorch.mulScalar(handle, 1.0 / scalar)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onMulScalar(this, 1.0 / scalar, out)
+    }
     operator fun div(scalar: Float): Tensor = div(scalar.toDouble())
 
-    fun add(other: Tensor, alpha: Double = 1.0): Tensor = Tensor(NativeTorch.add(handle, other.handle, alpha))
-    fun sub(other: Tensor, alpha: Double = 1.0): Tensor = Tensor(NativeTorch.sub(handle, other.handle, alpha))
+    fun add(other: Tensor, alpha: Double = 1.0): Tensor = Tensor(NativeTorch.add(handle, other.handle, alpha)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onAdd(this, other, alpha, out)
+    }
+    fun sub(other: Tensor, alpha: Double = 1.0): Tensor = Tensor(NativeTorch.sub(handle, other.handle, alpha)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSub(this, other, alpha, out)
+    }
     fun addcmul(t1: Tensor, t2: Tensor, value: Double = 1.0): Tensor =
-        Tensor(NativeTorch.addcmul(handle, t1.handle, t2.handle, value))
+        Tensor(NativeTorch.addcmul(handle, t1.handle, t2.handle, value)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onAddcmul(this, t1, t2, value, out)
+        }
 
     /** In-place `this += value * t1 * t2` (zero allocation for residual connections). */
     fun addcmulInplace(t1: Tensor, t2: Tensor, value: Double = 1.0): Tensor {
         NativeTorch.addcmulInplace(handle, t1.handle, t2.handle, value)
+        TensorDispatchContext.currentOrNull()?.onAddcmulInplace(this, t1, t2, value)
         return this
     }
 
@@ -148,15 +220,30 @@ class Tensor internal constructor(
     fun sin(): Tensor = Tensor(NativeTorch.unaryOp(handle, 6))
     fun cos(): Tensor = Tensor(NativeTorch.unaryOp(handle, 7))
     fun tanh(): Tensor = Tensor(NativeTorch.unaryOp(handle, 8))
-    fun silu(): Tensor = Tensor(NativeTorch.unaryOp(handle, 9))
+    fun silu(): Tensor = Tensor(NativeTorch.unaryOp(handle, 9)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSilu(this, out)
+    }
     /** In-place `this = silu(this)` (avoids allocating a duplicate full-resolution activation buffer in VAEs). */
     fun siluInplace(): Tensor {
+        val listener = TensorDispatchContext.currentOrNull()
+        val snap = if (listener != null) TensorDispatchContext.withoutListener { clone() } else null
         NativeTorch.siluInplace(handle)
+        if (listener != null) {
+            try {
+                listener.onSiluInplace(this, snap)
+            } finally {
+                snap?.close()
+            }
+        }
         return this
     }
-    fun gelu(approximate: Boolean = false): Tensor = Tensor(NativeTorch.unaryOp(handle, if (approximate) 11 else 10))
+    fun gelu(approximate: Boolean = false): Tensor = Tensor(NativeTorch.unaryOp(handle, if (approximate) 11 else 10)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onGelu(this, approximate, out)
+    }
     fun relu(): Tensor = Tensor(NativeTorch.unaryOp(handle, 12))
-    fun sigmoid(): Tensor = Tensor(NativeTorch.unaryOp(handle, 13))
+    fun sigmoid(): Tensor = Tensor(NativeTorch.unaryOp(handle, 13)).also { out ->
+        TensorDispatchContext.currentOrNull()?.onSigmoid(this, out)
+    }
     fun erf(): Tensor = Tensor(NativeTorch.unaryOp(handle, 14))
     fun floor(): Tensor = Tensor(NativeTorch.unaryOp(handle, 15))
     fun ceil(): Tensor = Tensor(NativeTorch.unaryOp(handle, 16))
@@ -181,7 +268,9 @@ class Tensor internal constructor(
     fun matmul(other: Tensor): Tensor = Tensor(NativeTorch.matmul(handle, other.handle))
 
     fun linear(weight: Tensor, bias: Tensor? = null): Tensor =
-        Tensor(NativeTorch.linear(handle, weight.handle, bias?.handle ?: 0L))
+        Tensor(NativeTorch.linear(handle, weight.handle, bias?.handle ?: 0L)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onLinear(this, weight, out)
+        }
 
     fun conv2d(
         weight: Tensor,
@@ -262,10 +351,14 @@ class Tensor internal constructor(
         eps: Double = 1e-5,
     ): Tensor = Tensor(
         NativeTorch.layerNorm(handle, normalizedShape, weight?.handle ?: 0L, bias?.handle ?: 0L, eps)
-    )
+    ).also { out ->
+        TensorDispatchContext.currentOrNull()?.onLayerNorm(this, normalizedShape, weight, eps, out)
+    }
 
     fun rmsNorm(weight: Tensor? = null, eps: Double = 1e-6): Tensor =
-        Tensor(NativeTorch.rmsNorm(handle, weight?.handle ?: 0L, eps))
+        Tensor(NativeTorch.rmsNorm(handle, weight?.handle ?: 0L, eps)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onRmsNorm(this, weight, eps, out)
+        }
 
     fun l2Normalize(dim: Long = 1, eps: Double = 1e-12): Tensor =
         Tensor(NativeTorch.l2Normalize(handle, dim, eps))
@@ -277,15 +370,21 @@ class Tensor internal constructor(
         Tensor(NativeTorch.avgPool2d(handle, kernelSize.toLong(), kernelSize.toLong(), stride.toLong(), stride.toLong()))
 
     fun applyRopeSplitHalf(freqsCis: Tensor): Tensor =
-        Tensor(NativeTorch.applyRopeSplitHalf(handle, freqsCis.handle))
+        Tensor(NativeTorch.applyRopeSplitHalf(handle, freqsCis.handle)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onApplyRopeSplitHalf(this, freqsCis, out)
+        }
 
     /** Fused `LayerNorm(x, elementwise_affine=False, eps) * (1 + scale) + shift`. */
     fun adaLayerNorm(scale: Tensor, shift: Tensor, eps: Double = 1e-6): Tensor =
-        Tensor(NativeTorch.adaLayerNorm(handle, scale.handle, shift.handle, eps))
+        Tensor(NativeTorch.adaLayerNorm(handle, scale.handle, shift.handle, eps)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onAdaLayerNorm(this, scale, shift, eps, out)
+        }
 
     /** Fused `RMSNorm(x, weight, eps) * (1 + scale) + shift`. */
     fun adaRmsNorm(weight: Tensor?, scale: Tensor, shift: Tensor, eps: Double = 1e-6): Tensor =
-        Tensor(NativeTorch.adaRmsNorm(handle, weight?.handle ?: 0L, scale.handle, shift.handle, eps))
+        Tensor(NativeTorch.adaRmsNorm(handle, weight?.handle ?: 0L, scale.handle, shift.handle, eps)).also { out ->
+            TensorDispatchContext.currentOrNull()?.onAdaRmsNorm(this, weight, scale, shift, eps, out)
+        }
 
     fun int8Linear(
         qWeight: Tensor,
@@ -472,13 +571,17 @@ class Tensor internal constructor(
         fun cat(tensors: List<Tensor>, dim: Long = 0): Tensor {
             require(tensors.isNotEmpty()) { "cat() requires non-empty tensor list" }
             val handles = LongArray(tensors.size) { tensors[it].handle }
-            return Tensor(NativeTorch.cat(handles, dim))
+            return Tensor(NativeTorch.cat(handles, dim)).also { out ->
+                TensorDispatchContext.currentOrNull()?.onCat(tensors, out, dim)
+            }
         }
 
         fun stack(tensors: List<Tensor>, dim: Long = 0): Tensor {
             require(tensors.isNotEmpty()) { "stack() requires non-empty tensor list" }
             val handles = LongArray(tensors.size) { tensors[it].handle }
-            return Tensor(NativeTorch.stack(handles, dim))
+            return Tensor(NativeTorch.stack(handles, dim)).also { out ->
+                TensorDispatchContext.currentOrNull()?.onStack(tensors, out, dim)
+            }
         }
 
         fun where(cond: Tensor, x: Tensor, y: Tensor): Tensor =
@@ -506,7 +609,9 @@ class Tensor internal constructor(
         )
 
         fun situ(hidden: Tensor, gate: Tensor): Tensor =
-            Tensor(NativeTorch.situ(hidden.handle, gate.handle))
+            Tensor(NativeTorch.situ(hidden.handle, gate.handle)).also { out ->
+                TensorDispatchContext.currentOrNull()?.onSitu(hidden, gate, out)
+            }
 
         fun chunkGatedDeltaRule(
             q: Tensor,
@@ -528,12 +633,15 @@ class Tensor internal constructor(
             scale: Double? = null,
         ): Tensor {
             val hook = AttentionContext.currentHook
-            if (hook != null) {
-                return hook(q, k, v, attnMask, isCausal, scale) { q2, k2, v2, m2, c2, s2 ->
+            val out = if (hook != null) {
+                hook(q, k, v, attnMask, isCausal, scale) { q2, k2, v2, m2, c2, s2 ->
                     sdpaRaw(q2, k2, v2, m2, c2, s2)
                 }
+            } else {
+                sdpaRaw(q, k, v, attnMask, isCausal, scale)
             }
-            return sdpaRaw(q, k, v, attnMask, isCausal, scale)
+            TensorDispatchContext.currentOrNull()?.onSdpa(q, k, v, attnMask, isCausal, scale, out)
+            return out
         }
 
         private fun sdpaRaw(
@@ -594,7 +702,10 @@ class Tensor internal constructor(
                 freqsCis.handle,
                 eps,
             )
-            return Tensor(res[0]) to Tensor(res[1])
+            val qOut = Tensor(res[0])
+            val kOut = Tensor(res[1])
+            TensorDispatchContext.currentOrNull()?.onRmsRopeSplitHalfQK(q, k, qWeight, kWeight, freqsCis, eps, qOut, kOut)
+            return qOut to kOut
         }
     }
 }

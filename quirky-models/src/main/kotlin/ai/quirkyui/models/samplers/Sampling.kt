@@ -49,6 +49,33 @@ data class GuiderSpec(
 )
 
 /**
+ * Thread-local metadata for the active sampling step so model forward wrappers
+ * (such as ProbFormer token diversification) can observe `(stepIndex, totalSteps, seed, cfgScale)`.
+ */
+data class SamplingStepState(
+    val stepIndex: Int,
+    val totalSteps: Int,
+    val seed: Long,
+    val cfgScale: Float,
+)
+
+object SamplingStepContext {
+    private val local = ThreadLocal<SamplingStepState?>()
+
+    val current: SamplingStepState? get() = local.get()
+
+    fun <T> withStep(state: SamplingStepState, block: () -> T): T {
+        val prev = local.get()
+        local.set(state)
+        return try {
+            block()
+        } finally {
+            local.set(prev)
+        }
+    }
+}
+
+/**
  * Runtime context passed to every [SamplerImpl] (built-in and extension samplers).
  */
 class SamplerRunContext(
@@ -61,7 +88,29 @@ class SamplerRunContext(
     private val predictFn: (curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int) -> Tensor,
     private val emitStepFn: (step: Int, total: Int, denoised: Tensor) -> Unit,
     val cfgScale: Float = 1.0f,
+    private val postStepFn: ((nextX: Tensor, stepIndex: Int, totalSteps: Int, sigma: Float, sigmaNext: Float) -> Tensor)? = null,
+    val modelOptions: Map<String, Any?> = model.modelOptions,
+    val eta: Double = (modelOptions["eta"] as? Number)?.toDouble() ?: 0.0,
+    val sNoise: Double = (modelOptions["s_noise"] as? Number)?.toDouble() ?: 1.0,
 ) {
+    constructor(
+        model: DiffusionModel,
+        x: Tensor,
+        sigmas: FloatArray,
+        seed: Long,
+        device: Device,
+        checkCancelled: () -> Unit,
+        predictFn: (curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int) -> Tensor,
+        emitStepFn: (step: Int, total: Int, denoised: Tensor) -> Unit,
+        cfgScale: Float,
+        postStepFn: ((nextX: Tensor, stepIndex: Int, totalSteps: Int, sigma: Float, sigmaNext: Float) -> Tensor)?,
+    ) : this(
+        model, x, sigmas, seed, device, checkCancelled, predictFn, emitStepFn, cfgScale, postStepFn,
+        model.modelOptions,
+        (model.modelOptions["eta"] as? Number)?.toDouble() ?: 0.0,
+        (model.modelOptions["s_noise"] as? Number)?.toDouble() ?: 1.0,
+    )
+
     val totalSteps: Int get() = (sigmas.size - 1).coerceAtLeast(0)
 
     fun predictDenoised(curX: Tensor, sigma: Float, stepIndex: Int = 0, totalSteps: Int = this.totalSteps.coerceAtLeast(1)): Tensor =
@@ -69,12 +118,16 @@ class SamplerRunContext(
 
     fun emitStep(step: Int, total: Int, denoised: Tensor) = emitStepFn(step, total, denoised)
 
+    fun applyPostStep(nextX: Tensor, stepIndex: Int, totalSteps: Int, sigma: Float, sigmaNext: Float): Tensor =
+        postStepFn?.invoke(nextX, stepIndex, totalSteps, sigma, sigmaNext) ?: nextX
+
     fun copyWith(
         x: Tensor = this.x,
         sigmas: FloatArray = this.sigmas,
         predictFn: (curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int) -> Tensor = this.predictFn,
         emitStepFn: (step: Int, total: Int, denoised: Tensor) -> Unit = this.emitStepFn,
         cfgScale: Float = this.cfgScale,
+        postStepFn: ((nextX: Tensor, stepIndex: Int, totalSteps: Int, sigma: Float, sigmaNext: Float) -> Tensor)? = this.postStepFn,
     ): SamplerRunContext = SamplerRunContext(
         model = model,
         x = x,
@@ -85,6 +138,42 @@ class SamplerRunContext(
         predictFn = predictFn,
         emitStepFn = emitStepFn,
         cfgScale = cfgScale,
+        postStepFn = postStepFn,
+        modelOptions = modelOptions,
+        eta = eta,
+        sNoise = sNoise,
+    )
+
+    fun withModelOptions(extra: Map<String, Any?>): SamplerRunContext = SamplerRunContext(
+        model = model,
+        x = x,
+        sigmas = sigmas,
+        seed = seed,
+        device = device,
+        checkCancelled = checkCancelled,
+        predictFn = predictFn,
+        emitStepFn = emitStepFn,
+        cfgScale = cfgScale,
+        postStepFn = postStepFn,
+        modelOptions = modelOptions + extra,
+        eta = eta,
+        sNoise = sNoise,
+    )
+
+    fun withStochasticParams(eta: Double = this.eta, sNoise: Double = this.sNoise): SamplerRunContext = SamplerRunContext(
+        model = model,
+        x = x,
+        sigmas = sigmas,
+        seed = seed,
+        device = device,
+        checkCancelled = checkCancelled,
+        predictFn = predictFn,
+        emitStepFn = emitStepFn,
+        cfgScale = cfgScale,
+        postStepFn = postStepFn,
+        modelOptions = modelOptions,
+        eta = eta,
+        sNoise = sNoise,
     )
 
     /** Wraps the model-evaluation sigma (used by DetailDaemonSampler & LyingSigmaSampler). */
@@ -703,7 +792,38 @@ object SamplerRegistry {
                                 stepped
                             }
                         }
-                        "dpmpp_2m", "dpmpp_2m_cfg_pp", "uni_pc", "uni_pc_bh2", "res_multistep", "res_multistep_cfg_pp", "sa_solver" -> {
+                        "res_multistep", "res_multistep_cfg_pp" -> {
+                            if (sigmaNext <= 0f) {
+                                denoised.clone()
+                            } else {
+                                val s = sigma.toDouble()
+                                val sNext = sigmaNext.toDouble()
+                                val h = -ln(sNext / s)
+                                val p1 = if (abs(h) < 1e-6) 1.0 - h / 2.0 + h * h / 6.0 else -expm1(-h) / h
+                                val p2 = if (abs(h) < 1e-5) 0.5 - h / 6.0 + h * h / 24.0 else (1.0 - p1) / h
+                                val prev = oldDenoised
+                                val step = if (prev == null || lastH == 0.0) {
+                                    // Bootstrap step 0 with 2-stage RES-2S substep (c2 = 0.5)
+                                    val c2 = 0.5
+                                    val hMid = c2 * h
+                                    val sMid = (s * exp(-hMid)).toFloat()
+                                    val xMid = x * exp(-hMid) + denoised * (-expm1(-hMid))
+                                    val denoisedMid = ctx.predictDenoised(xMid, sMid, i, totalSteps)
+                                    val b2 = p2 / c2
+                                    val b1 = p1 - b2
+                                    x * exp(-h) + (denoised * b1 + denoisedMid * b2) * h
+                                } else {
+                                    val r = lastH / h
+                                    val c2 = p2 / r
+                                    val c1 = p1 + c2
+                                    x * exp(-h) + (denoised * c1 - prev * c2) * h
+                                }
+                                prevH = lastH
+                                lastH = h
+                                step
+                            }
+                        }
+                        "dpmpp_2m", "dpmpp_2m_cfg_pp", "uni_pc", "uni_pc_bh2", "sa_solver" -> {
                             if (sigmaNext <= 0f) {
                                 denoised.clone()
                             } else {
@@ -829,8 +949,12 @@ object SamplerRegistry {
                 oldDenoised2?.close()
                 oldDenoised2 = oldDenoised
                 oldDenoised = denoised
+                val refinedNextX = ctx.applyPostStep(nextX, i, totalSteps, sigma, sigmaNext)
+                if (refinedNextX !== nextX && !nextX.isClosed) {
+                    nextX.close()
+                }
                 x.close()
-                x = nextX
+                x = refinedNextX
             }
             returned = true
             return x
@@ -1043,6 +1167,7 @@ object KSamplerEngine {
         val rescaleMult = model.cfgRescaleMultiplier
         val customCfgPatch = model.cfgPatch
         val postCfgPatches = model.postCfgPatches
+        val postStepPatches = model.postStepPatches
 
         // Pre-batch `[pos, neg]` into a single B=2 forward pass when safe and VRAM allows (matching ComfyUI).
         // When not batching (e.g. different prompt lengths in MOSS-Image), still pre-stage pos/neg on GPU once!
@@ -1181,7 +1306,9 @@ object KSamplerEngine {
             return accOut!! / (accWeight!! + 1e-6)
         }
 
-        fun predictDenoised(curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int): Tensor = tensorScope {
+        fun predictDenoised(curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int): Tensor =
+            SamplingStepContext.withStep(SamplingStepState(stepIndex, totalSteps, seed, cfg)) {
+                tensorScope {
             val progress = if (totalSteps <= 1) 0f else stepIndex.toFloat() / totalSteps.toFloat()
             val modelIn = sampling.calculateInput(sigma, curX)
             val posOut: Tensor
@@ -1260,6 +1387,42 @@ object KSamplerEngine {
             }
             result
         }
+            }
+
+        val postStepFn: ((Tensor, Int, Int, Float, Float) -> Tensor)? = if (postStepPatches.isEmpty()) {
+            null
+        } else {
+            { nextX, stepIndex, totalSteps, sigma, sigmaNext ->
+                var cur = nextX
+                for (patch in postStepPatches) {
+                    val updated = untrackedScope {
+                        tensorScope {
+                            patch(
+                                PostStepPatchContext(
+                                    latent = cur,
+                                    stepIndex = stepIndex,
+                                    totalSteps = totalSteps,
+                                    sigma = sigma,
+                                    sigmaNext = sigmaNext,
+                                    seed = seed,
+                                    positive = posExec,
+                                    negative = negExec,
+                                    cfgScale = cfg,
+                                    device = device,
+                                    model = model,
+                                    predictDenoisedFn = ::predictDenoised,
+                                )
+                            )
+                        }
+                    }
+                    if (updated !== cur && cur !== nextX && !cur.isClosed) {
+                        cur.close()
+                    }
+                    cur = updated
+                }
+                cur
+            }
+        }
 
         // Keep lastDenoised on GPU during the loop so we don't force a blocking DtoH sync on every step!
         var lastDenoisedDev: Tensor? = null
@@ -1286,6 +1449,8 @@ object KSamplerEngine {
                 onStep(step, total, preview)
             },
             cfgScale = cfg,
+            postStepFn = postStepFn,
+            modelOptions = model.modelOptions,
         )
 
         var sampledX: Tensor? = null

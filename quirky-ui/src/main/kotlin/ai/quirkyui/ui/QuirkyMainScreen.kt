@@ -304,7 +304,18 @@ fun QuirkyMainScreen(serverUrl: String) {
                             state.requestCanvasFocus()
                             true
                         }
-                        else -> false
+                        else -> {
+                            // Dispatch plugin-contributed global hotkeys (ComfyUI keybindings parity)
+                            if (!state.isTextInputFocused) {
+                                val matched = state.frontendExtensions.hotkeys().firstOrNull { hk ->
+                                    hk.key == ev.key &&
+                                        hk.ctrl == ev.isCtrlPressed &&
+                                        hk.shift == ev.isShiftPressed &&
+                                        hk.alt == ev.isAltPressed
+                                }
+                                matched != null && runCatching { matched.handler(state) }.getOrDefault(false)
+                            } else false
+                        }
                     }
                 }
         ) {

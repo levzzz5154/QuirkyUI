@@ -84,7 +84,8 @@ class MossImageModel(
     /** Flux `timestep_embedding(t, dim=256, max_period=10000, time_factor=1000.0)`. */
     private fun fluxTimestepEmbedding(tVal: Float, batchSize: Int, device: Device): Tensor = tensorScope {
         val scaledT = tVal * 1000.0f
-        val ts = Tensor.fromFloatArray(FloatArray(batchSize) { scaledT }, batchSize.toLong(), 1L).to(device)
+        val ts = CudaGraphCaptureContext.scalarTimestepOnGpu(batchSize, scale = 1000.0)
+            ?: Tensor.fromFloatArray(FloatArray(batchSize) { scaledT }, batchSize.toLong(), 1L).to(device)
         val fr = getTimestepFreqs(device)
         val args = ts * fr
         Tensor.cat(listOf(args.cos(), args.sin()), dim = -1).to(dtype = computeDtype)
@@ -266,7 +267,8 @@ class MossImageModel(
             .reshape(b, latentChannels.toLong(), imgLen)
             .transpose(1, 2)
         val img = weights.linear("video_embedder", imgIn, device, computeDtype)
-        val seq = Tensor.cat(listOf(img, txt), dim = 1)
+        var seq = Tensor.cat(listOf(img, txt), dim = 1)
+        seq = TransformerBlockContext.onBoundary(0, numLayers, seq, tokenStart = 0L, tokenEnd = imgLen, patchSize = 1)
 
         // 42 single-stream transformer blocks (fused RMS-AdaLN + strided RMS+RoPE + fused SiTU+ConvRot256 + in-place residuals!)
         for (i in 0 until numLayers) {
@@ -288,6 +290,7 @@ class MossImageModel(
                     seq.addcmulInplace(mod[5], mlpOut)
                 }
             }
+            seq = TransformerBlockContext.onBoundary(i + 1, numLayers, seq, tokenStart = 0L, tokenEnd = imgLen, patchSize = 1)
         }
 
         // Final head on image tokens only -> [B, 128, H, W]

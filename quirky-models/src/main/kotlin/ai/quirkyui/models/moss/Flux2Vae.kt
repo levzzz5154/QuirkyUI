@@ -2,6 +2,7 @@ package ai.quirkyui.models.moss
 
 import ai.quirkyui.core.ImageBatch
 import ai.quirkyui.models.samplers.VaeModel
+import ai.quirkyui.models.samplers.VaeTiling
 import ai.quirkyui.models.samplers.WeightStore
 import ai.quirkyui.torch.*
 
@@ -70,11 +71,11 @@ class Flux2Vae(
         val b = x.size(0); val c = x.size(1); val h = x.size(2); val w = x.size(3)
         val hNorm = x.groupNorm(32, weights.weight("$bp.norm.weight", device, computeDtype), weights.weight("$bp.norm.bias", device, computeDtype), 1e-6)
         val q = hNorm.conv2d(weights.weight("$bp.q.weight", device, computeDtype), weights.weight("$bp.q.bias", device, computeDtype))
-            .reshape(b, 1, c, h * w).transpose(2, 3)
+            .reshape(b, 1, c, h * w).transpose(2, 3).contiguous()
         val k = hNorm.conv2d(weights.weight("$bp.k.weight", device, computeDtype), weights.weight("$bp.k.bias", device, computeDtype))
-            .reshape(b, 1, c, h * w).transpose(2, 3)
+            .reshape(b, 1, c, h * w).transpose(2, 3).contiguous()
         val v = hNorm.conv2d(weights.weight("$bp.v.weight", device, computeDtype), weights.weight("$bp.v.bias", device, computeDtype))
-            .reshape(b, 1, c, h * w).transpose(2, 3)
+            .reshape(b, 1, c, h * w).transpose(2, 3).contiguous()
         release(hNorm)
         val attn = Tensor.sdpa(q, k, v).transpose(2, 3).contiguous().reshape(b, c, h, w)
         release(q); release(k); release(v)
@@ -83,7 +84,7 @@ class Flux2Vae(
         x + out
     }
 
-    override fun decode(latent: Tensor): ImageBatch {
+    override fun decode(latent: Tensor): ImageBatch = VaeTiling.decodeWithTiledOomFallback(this, latent) {
         val device = Device.default()
         val img = runWithOomFallback(device, estimateDecodeReserveBytes(latent)) {
             untrackedScope {
@@ -147,12 +148,12 @@ class Flux2Vae(
             }
         }
         if (device.isCuda) TorchRuntime.emptyCache()
-        return ImageBatch(img)
+        ImageBatch(img)
     }
 
-    override fun encode(image: ImageBatch): Tensor {
+    override fun encode(image: ImageBatch): Tensor = VaeTiling.encodeWithTiledOomFallback(this, image) {
         val device = Device.default()
-        return runWithOomFallback(device, estimateEncodeReserveBytes(image)) {
+        runWithOomFallback(device, estimateEncodeReserveBytes(image)) {
             untrackedScope {
                 tensorScope {
                     var h = ((image.tensor.to(device = device, dtype = computeDtype).permute(0, 3, 1, 2).contiguous()) * 2.0) - 1.0

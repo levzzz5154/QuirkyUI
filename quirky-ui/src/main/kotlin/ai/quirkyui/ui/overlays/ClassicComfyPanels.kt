@@ -673,11 +673,14 @@ fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
                     }
                     HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
                 }
-                ContextMenuItem("Rename Node (F2)") {
-                    state.selectedNodeIds.clear()
-                    state.selectedNodeIds.add(targetNode.id)
-                    state.editingNodeTitleId = targetNode.id
-                    state.contextMenu = null
+                if (!state.isBoundaryNode(targetNode)) {
+                    val renameLabel = if (state.isSubgraphNode(targetNode)) "Rename Subgraph (F2)" else "Rename Node (F2)"
+                    ContextMenuItem(renameLabel) {
+                        state.selectedNodeIds.clear()
+                        state.selectedNodeIds.add(targetNode.id)
+                        state.editingNodeTitleId = targetNode.id
+                        state.contextMenu = null
+                    }
                 }
                 // Inline 10-swatch Node Color Picker + Default reset
                 Column(

@@ -145,11 +145,19 @@ class PromptQueue(
         extraData: JsonObject? = null,
         front: Boolean = false,
     ): Pair<QueuedPrompt, List<String>> {
-        val errors = engine.validate(prompt)
         val promptId = UUID.randomUUID().toString()
         val num = counter.incrementAndGet()
-        val workflowJson = extraData?.get("extra_pnginfo")?.jsonObject?.get("workflow")?.toString()
-        val item = QueuedPrompt(num, promptId, prompt, clientId, extraData, workflowJson)
+        val hookResult = PluginServerRegistry.runOnPromptHandlers(prompt, extraData)
+        val hookErr = hookResult.errorMessage
+        if (!hookErr.isNullOrBlank()) {
+            val wfJson = extraData?.get("extra_pnginfo")?.jsonObject?.get("workflow")?.toString()
+            return QueuedPrompt(num, promptId, prompt, clientId, extraData, wfJson) to listOf(hookErr)
+        }
+        val finalPrompt = hookResult.prompt
+        val finalExtra = hookResult.extraData
+        val errors = engine.validate(finalPrompt)
+        val workflowJson = finalExtra?.get("extra_pnginfo")?.jsonObject?.get("workflow")?.toString()
+        val item = QueuedPrompt(num, promptId, finalPrompt, clientId, finalExtra, workflowJson)
         if (errors.isEmpty()) {
             if (front) pending.add(0, item) else pending.add(item)
             signal.trySend(Unit)
@@ -421,6 +429,9 @@ class PromptQueue(
                     },
                     clientId,
                 )
+            }
+            is ExecutionEvent.CustomEvent -> {
+                broadcaster.sendJson(event.eventType, event.data, clientId)
             }
         }
     }

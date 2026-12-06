@@ -71,6 +71,18 @@ enum class AttentionBackend(val comfyName: String, val sdpaMode: Int) {
 }
 
 /**
+ * Optional metadata describing the active attention layer (ComfyUI `transformer_options` parity),
+ * readable inside any [AttentionHook] via [AttentionContext.currentMeta].
+ */
+data class AttentionCallMeta(
+    val blockType: String = "unknown",
+    val blockIndex: Int = -1,
+    val layerName: String = "",
+    val isCrossAttention: Boolean = false,
+    val transformerOptions: Map<String, Any?> = emptyMap(),
+)
+
+/**
  * Optional scoped SDPA interceptor for extensions (e.g. prompt attention-logit biasing,
  * value scaling, perturbed attention guidance, attention temperature scaling).
  */
@@ -91,11 +103,28 @@ object AttentionContext {
     @PublishedApi
     internal val hookLocal = ThreadLocal<AttentionHook?>()
 
+    @PublishedApi
+    internal val metaLocal = ThreadLocal<AttentionCallMeta?>()
+
     val current: AttentionBackend
         get() = currentLocal.get()
 
     val currentHook: AttentionHook?
         get() = hookLocal.get()
+
+    val currentMeta: AttentionCallMeta?
+        get() = metaLocal.get()
+
+    inline fun <T> withMeta(meta: AttentionCallMeta?, block: () -> T): T {
+        val prev = metaLocal.get()
+        if (prev === meta) return block()
+        metaLocal.set(meta)
+        return try {
+            block()
+        } finally {
+            metaLocal.set(prev)
+        }
+    }
 
     inline fun <T> withBackend(backend: AttentionBackend, block: () -> T): T {
         val prev = currentLocal.get()

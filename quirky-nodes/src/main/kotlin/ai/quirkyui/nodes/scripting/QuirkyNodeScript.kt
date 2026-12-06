@@ -23,7 +23,11 @@ import kotlin.script.experimental.jvm.jvm
 )
 abstract class QuirkyNodeScript {
     private val collected = mutableListOf<NodeDefinition>()
-    internal var scriptSourceName: String = "script"
+    internal var scriptSourceName: String = currentScriptSource.get() ?: "script"
+
+    companion object {
+        internal val currentScriptSource = ThreadLocal<String?>()
+    }
 
     fun node(classType: String, configure: NodeBuilder.() -> Unit) {
         val builder = NodeBuilder(classType).apply {
@@ -66,6 +70,22 @@ abstract class QuirkyNodeScript {
 
     fun registerScheduler(name: String, fn: (ModelSampling, Int) -> FloatArray) {
         SchedulerRegistry.register(name, owner = scriptSourceName, fn = fn)
+    }
+
+    fun registerRoute(
+        method: String,
+        pathPattern: String,
+        handler: suspend (ai.quirkyui.core.PluginHttpRequest) -> ai.quirkyui.core.PluginHttpResponse,
+    ) {
+        ai.quirkyui.core.PluginServerRegistry.registerRoute(method, pathPattern, owner = scriptSourceName, handler = handler)
+    }
+
+    fun addOnPromptHandler(priority: Int = 100, handler: ai.quirkyui.core.OnPromptHandler) {
+        ai.quirkyui.core.PluginServerRegistry.addOnPromptHandler(owner = scriptSourceName, priority = priority, handler = handler)
+    }
+
+    fun sendWsEvent(type: String, data: kotlinx.serialization.json.JsonObject, targetClientId: String? = null) {
+        ai.quirkyui.core.PluginServerRegistry.sendSync(type, data, targetClientId)
     }
 
     internal fun takeNodes(): List<NodeDefinition> = collected.toList()

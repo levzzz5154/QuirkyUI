@@ -7,10 +7,13 @@
 
 #ifdef QUIRKY_HAS_CUDA
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime_api.h>
 #endif
 
@@ -1013,8 +1016,9 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_l2Normalize(
     QUIRKY_TRY
     const auto& x = unboxTensor(input);
     at::Tensor x32 = x.to(at::kFloat);
-    at::Tensor denom = at::linalg_vector_norm(x32, 2.0, std::vector<int64_t>{dim}, true).clamp_min(eps);
-    return boxTensor((x32 / denom).to(x.scalar_type()));
+    at::Tensor denom = at::linalg_vector_norm(x32, 2.0, std::vector<int64_t>{dim}, true).clamp_min_(eps);
+    x32.div_(denom);
+    return boxTensor(x32.to(x.scalar_type()));
     QUIRKY_CATCH(0)
 }
 
@@ -1033,9 +1037,15 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_scaledDotProductAtten
     JNIEnv* env, jclass, jlong qH, jlong kH, jlong vH, jlong maskH, jboolean isCausal, jdouble scale, jboolean hasScale
 ) {
     QUIRKY_TRY
-    const auto& q = unboxTensor(qH);
-    const auto& k = unboxTensor(kH);
-    const auto& v = unboxTensor(vH);
+    const auto& qIn = unboxTensor(qH);
+    const auto& kIn = unboxTensor(kH);
+    const auto& vIn = unboxTensor(vH);
+    // Fused SDPA kernels (Flash, Memory-Efficient, cuDNN) require last-dim stride == 1.
+    // Non-contiguous last dim (e.g. VAE [B, 1, C, HW].transpose(2, 3)) otherwise silently
+    // falls back to O(L^2) math SDPA and allocates tens of GiB on high-res images.
+    at::Tensor q = (qIn.dim() >= 1 && qIn.stride(-1) != 1) ? qIn.contiguous() : qIn;
+    at::Tensor k = (kIn.dim() >= 1 && kIn.stride(-1) != 1) ? kIn.contiguous() : kIn;
+    at::Tensor v = (vIn.dim() >= 1 && vIn.stride(-1) != 1) ? vIn.contiguous() : vIn;
     std::optional<at::Tensor> maskOpt;
     if (maskH != 0) {
         const auto& m = unboxTensor(maskH);
@@ -1364,16 +1374,19 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_int8Sdpa(
     }
 #endif
 
-    // Fallback to standard PyTorch SDPA
+    // Fallback to standard PyTorch SDPA (ensure stride(-1) == 1 so fused kernels stay eligible)
+    at::Tensor qFb = (qIn.dim() >= 1 && qIn.stride(-1) != 1) ? qIn.contiguous() : qIn;
+    at::Tensor kFb = (kIn.dim() >= 1 && kIn.stride(-1) != 1) ? kIn.contiguous() : kIn;
+    at::Tensor vFb = (vIn.dim() >= 1 && vIn.stride(-1) != 1) ? vIn.contiguous() : vIn;
     std::optional<at::Tensor> maskOpt;
     if (maskH != 0) {
         const auto& m = unboxTensor(maskH);
-        maskOpt = (m.device() == qIn.device()) ? m : m.to(qIn.device());
+        maskOpt = (m.device() == qFb.device()) ? m : m.to(qFb.device());
     }
     std::optional<double> scaleOpt = (hasScale == JNI_TRUE) ? std::optional<double>(scale) : std::nullopt;
-    bool enableGqa = (qIn.dim() == 4 && kIn.dim() == 4 && qIn.size(1) != kIn.size(1));
+    bool enableGqa = (qFb.dim() == 4 && kFb.dim() == 4 && qFb.size(1) != kFb.size(1));
     return boxTensor(at::scaled_dot_product_attention(
-        qIn, kIn, vIn, maskOpt, /*dropout_p=*/0.0, isCausal == JNI_TRUE, scaleOpt, enableGqa
+        qFb, kFb, vFb, maskOpt, /*dropout_p=*/0.0, isCausal == JNI_TRUE, scaleOpt, enableGqa
     ));
     QUIRKY_CATCH(0)
 }
@@ -2477,11 +2490,53 @@ JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_setSdpaBackend(
     QUIRKY_CATCH()
 }
 
+#ifdef QUIRKY_HAS_CUDA
+namespace {
+struct QuirkyCudaGraph {
+    at::cuda::CUDAGraph graph;
+    c10::cuda::CUDAStream captureStream;
+    std::unique_ptr<c10::cuda::CUDAStreamGuard> activeGuard;
+    bool capturing = false;
+    bool captured = false;
+
+    QuirkyCudaGraph() : captureStream(c10::cuda::getStreamFromPool(/*isHighPriority=*/false)) {}
+
+    void enterCaptureStream() {
+        auto callerStream = c10::cuda::getCurrentCUDAStream();
+        at::cuda::CUDAEvent ev;
+        ev.record(callerStream);
+        ev.block(captureStream);
+        activeGuard = std::make_unique<c10::cuda::CUDAStreamGuard>(captureStream);
+    }
+
+    void exitCaptureStream() {
+        activeGuard.reset();
+        auto callerStream = c10::cuda::getCurrentCUDAStream();
+        at::cuda::CUDAEvent ev;
+        ev.record(captureStream);
+        ev.block(callerStream);
+    }
+
+    ~QuirkyCudaGraph() {
+        if (capturing) {
+            try { graph.capture_end(); } catch (...) {}
+            capturing = false;
+        }
+        activeGuard.reset();
+        if (captured) {
+            try { graph.reset(); } catch (...) {}
+            captured = false;
+        }
+    }
+};
+} // namespace
+#endif
+
 JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCreate(JNIEnv* env, jclass) {
     QUIRKY_TRY
 #ifdef QUIRKY_HAS_CUDA
     if (!at::cuda::is_available()) return 0;
-    auto* g = new at::cuda::CUDAGraph();
+    auto* g = new QuirkyCudaGraph();
     return reinterpret_cast<jlong>(g);
 #else
     return 0;
@@ -2489,11 +2544,32 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCreate(JNIEn
     QUIRKY_CATCH(0)
 }
 
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphWarmupBegin(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    reinterpret_cast<QuirkyCudaGraph*>(handle)->enterCaptureStream();
+#endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphWarmupEnd(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    reinterpret_cast<QuirkyCudaGraph*>(handle)->exitCaptureStream();
+#endif
+    QUIRKY_CATCH()
+}
+
 JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCaptureBegin(JNIEnv* env, jclass, jlong handle) {
     QUIRKY_TRY
 #ifdef QUIRKY_HAS_CUDA
     if (handle == 0) return;
-    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->capture_begin();
+    auto* g = reinterpret_cast<QuirkyCudaGraph*>(handle);
+    g->enterCaptureStream();
+    g->graph.capture_begin();
+    g->capturing = true;
 #endif
     QUIRKY_CATCH()
 }
@@ -2502,7 +2578,33 @@ JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCaptureEnd(JN
     QUIRKY_TRY
 #ifdef QUIRKY_HAS_CUDA
     if (handle == 0) return;
-    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->capture_end();
+    auto* g = reinterpret_cast<QuirkyCudaGraph*>(handle);
+    try {
+        g->graph.capture_end();
+        g->capturing = false;
+        g->captured = true;
+    } catch (...) {
+        g->capturing = false;
+        g->exitCaptureStream();
+        throw;
+    }
+    g->exitCaptureStream();
+#endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphCaptureAbort(JNIEnv* env, jclass, jlong handle) {
+    QUIRKY_TRY
+#ifdef QUIRKY_HAS_CUDA
+    if (handle == 0) return;
+    auto* g = reinterpret_cast<QuirkyCudaGraph*>(handle);
+    if (g->capturing) {
+        try { g->graph.capture_end(); } catch (...) {}
+        try { g->graph.reset(); } catch (...) {}
+        g->capturing = false;
+        g->captured = false;
+    }
+    g->activeGuard.reset();
 #endif
     QUIRKY_CATCH()
 }
@@ -2511,7 +2613,9 @@ JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphReplay(JNIEnv
     QUIRKY_TRY
 #ifdef QUIRKY_HAS_CUDA
     if (handle == 0) return;
-    reinterpret_cast<at::cuda::CUDAGraph*>(handle)->replay();
+    auto* g = reinterpret_cast<QuirkyCudaGraph*>(handle);
+    if (!g->captured) return;
+    g->graph.replay();
 #endif
     QUIRKY_CATCH()
 }
@@ -2520,8 +2624,23 @@ JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_cudaGraphDestroy(JNIEn
     QUIRKY_TRY
 #ifdef QUIRKY_HAS_CUDA
     if (handle == 0) return;
-    delete reinterpret_cast<at::cuda::CUDAGraph*>(handle);
+    delete reinterpret_cast<QuirkyCudaGraph*>(handle);
 #endif
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_copyInPlace(JNIEnv* env, jclass, jlong dstH, jlong srcH) {
+    QUIRKY_TRY
+    auto& dst = unboxTensor(dstH);
+    const auto& src = unboxTensor(srcH);
+    dst.copy_(src, /*non_blocking=*/true);
+    QUIRKY_CATCH()
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_fillScalarInPlace(JNIEnv* env, jclass, jlong dstH, jdouble value) {
+    QUIRKY_TRY
+    auto& dst = unboxTensor(dstH);
+    dst.fill_(value);
     QUIRKY_CATCH()
 }
 

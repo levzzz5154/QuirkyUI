@@ -273,4 +273,106 @@ class CustomPluginsSuiteTest {
         testMask.close()
         mgr.close()
     }
+
+    @Test
+    fun `RES4LYF and res_multistep perform substep warmup, match analytical order, and invoke post-step hooks`() {
+        val root = rootDir()
+        val customDir = File(root, "custom_nodes")
+        val registry = NodeRegistry()
+        BuiltinNodes.registerAll(registry)
+        val mgr = CustomNodeManager(registry, customDir)
+        mgr.loadAll()
+
+        try {
+            val dummyModel = DummyFlowModel()
+            val sigmasWithZero = floatArrayOf(1.0f, 0.75f, 0.5f, 0.25f, 0.1f, 0.0f)
+
+            fun runAndCountNfes(samplerName: String): Pair<List<Int>, Int> {
+                val perStepNfes = IntArray(sigmasWithZero.size - 1)
+                var postStepCalls = 0
+                val x0 = Tensor.ones(1, 2, 4, 4)
+                val ctx = SamplerRunContext(
+                    model = dummyModel,
+                    x = x0,
+                    sigmas = sigmasWithZero,
+                    seed = 1L,
+                    device = Device.CPU,
+                    checkCancelled = {},
+                    predictFn = { curX, _, stepIdx, _ ->
+                        perStepNfes[stepIdx]++
+                        curX * 0.5
+                    },
+                    emitStepFn = { _, _, _ -> },
+                    postStepFn = { nextX, _, _, _, _ ->
+                        postStepCalls++
+                        nextX
+                    },
+                )
+                val out = SamplerRegistry.get(samplerName).sample(ctx)
+                out.close()
+                x0.close()
+                return perStepNfes.toList() to postStepCalls
+            }
+
+            // 1. Substep warmup NFE counts + post-step hook invocation
+            assertEquals(listOf(2, 1, 1, 1, 1) to 5, runAndCountNfes("res_multistep"))
+            assertEquals(listOf(2, 1, 1, 1, 1) to 5, runAndCountNfes("res_2m"))
+            assertEquals(listOf(2, 1, 1, 1, 1) to 5, runAndCountNfes("deis_2m"))
+            assertEquals(listOf(3, 3, 1, 1, 1) to 5, runAndCountNfes("res_3m"))
+            assertEquals(listOf(3, 3, 1, 1, 1) to 5, runAndCountNfes("deis_3m"))
+            assertEquals(listOf(2, 2, 2, 2, 1) to 5, runAndCountNfes("res_2s"))
+            assertEquals(listOf(3, 3, 3, 3, 1) to 5, runAndCountNfes("res_3s"))
+            for (name in listOf("res_5s", "rk4", "midpoint", "ipndm", "gradient_estimation")) {
+                assertEquals(5, runAndCountNfes(name).second, "$name must invoke applyPostStep on every step")
+            }
+
+            // 2. Analytical order check on dx/dt = -x + x0(t), t = -ln(sigma), x(0) = 2.0
+            //    Stop at sigma = 0.1 (t = ln(10)) so all steps integrate continuously without final sigma=0 snap.
+            val sigmasNoZero = floatArrayOf(1.0f, 0.72f, 0.45f, 0.23f, 0.1f)
+            val tEnd = -kotlin.math.ln(0.1)
+            val xInitVal = 2.0
+
+            fun solvePolynomialOde(samplerName: String, quadCoeff: Double): Double {
+                val xInit = Tensor.fromFloatArray(floatArrayOf(xInitVal.toFloat()), 1L)
+                val ctx = SamplerRunContext(
+                    model = dummyModel,
+                    x = xInit,
+                    sigmas = sigmasNoZero,
+                    seed = 1L,
+                    device = Device.CPU,
+                    checkCancelled = {},
+                    predictFn = { _, sigma, _, _ ->
+                        val t = -kotlin.math.ln(sigma.toDouble())
+                        val v = 1.0 + 0.5 * t + quadCoeff * t * t
+                        Tensor.fromFloatArray(floatArrayOf(v.toFloat()), 1L)
+                    },
+                    emitStepFn = { _, _, _ -> },
+                )
+                val out = SamplerRegistry.get(samplerName).sample(ctx)
+                val res = out.toFloatArray()[0].toDouble()
+                out.close()
+                xInit.close()
+                return res
+            }
+
+            // Exact solution for x0(t) = 1 + 0.5*t (2nd order -> exact for res_multistep, res_2s, res_2m, res_3s, res_3m)
+            val exactLinear = xInitVal * kotlin.math.exp(-tEnd) +
+                (1.0 - kotlin.math.exp(-tEnd)) +
+                0.5 * (tEnd - 1.0 + kotlin.math.exp(-tEnd))
+            for (name in listOf("res_multistep", "res_2s", "res_2m", "res_3s", "res_3m")) {
+                val got = solvePolynomialOde(name, quadCoeff = 0.0)
+                assertEquals(exactLinear, got, 1e-4, "$name should integrate linear x0(t) exactly")
+            }
+
+            // Exact solution for x0(t) = 1 + 0.5*t + 0.25*t^2 (3rd order -> exact for res_3s and res_3m)
+            val exactQuad = exactLinear +
+                0.25 * (tEnd * tEnd - 2.0 * tEnd + 2.0 - 2.0 * kotlin.math.exp(-tEnd))
+            for (name in listOf("res_3s", "res_3m")) {
+                val got = solvePolynomialOde(name, quadCoeff = 0.25)
+                assertEquals(exactQuad, got, 1e-4, "$name should integrate quadratic x0(t) exactly")
+            }
+        } finally {
+            mgr.close()
+        }
+    }
 }

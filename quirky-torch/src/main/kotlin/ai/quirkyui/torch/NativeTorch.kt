@@ -363,10 +363,15 @@ object NativeTorch {
     /** 0=AUTO, 1=FLASH, 2=MEM_EFFICIENT, 3=MATH, 4=CUDNN */
     @JvmStatic external fun setSdpaBackend(mode: Int)
     @JvmStatic external fun cudaGraphCreate(): Long
+    @JvmStatic external fun cudaGraphWarmupBegin(handle: Long)
+    @JvmStatic external fun cudaGraphWarmupEnd(handle: Long)
     @JvmStatic external fun cudaGraphCaptureBegin(handle: Long)
     @JvmStatic external fun cudaGraphCaptureEnd(handle: Long)
+    @JvmStatic external fun cudaGraphCaptureAbort(handle: Long)
     @JvmStatic external fun cudaGraphReplay(handle: Long)
     @JvmStatic external fun cudaGraphDestroy(handle: Long)
+    @JvmStatic external fun copyInPlace(dstHandle: Long, srcHandle: Long)
+    @JvmStatic external fun fillScalarInPlace(dstHandle: Long, value: Double)
 
     // ---- On-The-Fly GGUF Dequantization, Linear & Embedding ----
     @JvmStatic external fun fromByteArray(data: ByteArray, shape: LongArray): Long

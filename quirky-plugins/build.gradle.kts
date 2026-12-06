@@ -45,6 +45,7 @@ val pluginPacks: Map<String, Pair<String, String>> = linkedMapOf(
     "was-node-suite" to ("ai/quirkyui/plugins/was/**" to "ai.quirkyui.plugins.was.WasNodeSuitePlugin"),
     "utils-collection" to ("ai/quirkyui/plugins/utilscollection/**" to "ai.quirkyui.plugins.utilscollection.UtilsCollectionPlugin"),
     "anima-lllite" to ("ai/quirkyui/plugins/animalllite/**" to "ai.quirkyui.plugins.animalllite.AnimaLLLitePlugin"),
+    "probformer" to ("ai/quirkyui/plugins/probformer/**" to "ai.quirkyui.plugins.probformer.ProbFormerPlugin"),
 )
 
 // Optional frontend QuirkyUiExtension SPI implementations packaged into the same plugin JAR

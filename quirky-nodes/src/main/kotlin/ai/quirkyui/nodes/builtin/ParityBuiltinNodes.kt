@@ -158,96 +158,9 @@ object ParityBuiltinNodes {
             execute { inp ->
                 val latent = inp.require<Latent>("samples")
                 val vae = inp.require<VaeModel>("vae")
-                val scale = vae.spatialDownscaleRatio.coerceAtLeast(1)
-                val tilePx = inp.int("tile_size", 512).coerceAtLeast(scale * 4)
-                val overlapPx = inp.int("overlap", 64).coerceIn(0, tilePx / 2)
-                val tileLat = (tilePx / scale).coerceAtLeast(4)
-                val overlapLat = (overlapPx / scale).coerceIn(0, tileLat / 2)
-
-                val x = latent.samples
-                val is5d = x.ndim == 5
-                val hLat = x.size(-2).toInt()
-                val wLat = x.size(-1).toInt()
-                if (hLat <= tileLat && wLat <= tileLat) {
-                    return@execute NodeResult(listOf(vae.decode(x)))
-                }
-
-                val b = x.size(0).toInt()
-                val outH = hLat * scale
-                val outW = wLat * scale
-                val outData = FloatArray(b * outH * outW * 3)
-                val wAcc = FloatArray(outH * outW)
-                val strideLat = (tileLat - overlapLat).coerceAtLeast(1)
-
-                var y0 = 0
-                while (y0 < hLat) {
-                    val y1 = min(hLat, y0 + tileLat)
-                    val sy = max(0, y1 - tileLat)
-                    var x0 = 0
-                    while (x0 < wLat) {
-                        val x1 = min(wLat, x0 + tileLat)
-                        val sx = max(0, x1 - tileLat)
-                        val sub = untrackedScope {
-                            tensorScope {
-                                val hDim = if (is5d) 3L else 2L
-                                val wDim = if (is5d) 4L else 3L
-                                val cropped = x.slice(hDim, sy.toLong(), y1.toLong()).slice(wDim, sx.toLong(), x1.toLong()).contiguous()
-                                keep(cropped)
-                                cropped
-                            }
-                        }
-                        val decoded = vae.decode(sub)
-                        sub.close()
-                        val tileFloats = tensorScope { decoded.tensor.float32().cpu().contiguous().toFloatArray() }
-                        val th = decoded.height
-                        val tw = decoded.width
-                        decoded.tensor.close()
-
-                        val pyBase = sy * scale
-                        val pxBase = sx * scale
-                        val feather = max(1, overlapPx)
-                        for (ty in 0 until th) {
-                            val wy = min(
-                                if (sy > 0) (ty + 1f) / feather else 1f,
-                                if (y1 < hLat) (th - ty) / feather.toFloat() else 1f,
-                            ).coerceIn(0.01f, 1f)
-                            val gy = pyBase + ty
-                            if (gy >= outH) continue
-                            for (tx in 0 until tw) {
-                                val wx = min(
-                                    if (sx > 0) (tx + 1f) / feather else 1f,
-                                    if (x1 < wLat) (tw - tx) / feather.toFloat() else 1f,
-                                ).coerceIn(0.01f, 1f)
-                                val gx = pxBase + tx
-                                if (gx >= outW) continue
-                                val wgt = wy * wx
-                                wAcc[gy * outW + gx] += wgt
-                                for (bi in 0 until b) {
-                                    val srcIdx = ((bi * th + ty) * tw + tx) * 3
-                                    val dstIdx = ((bi * outH + gy) * outW + gx) * 3
-                                    outData[dstIdx] += tileFloats[srcIdx] * wgt
-                                    outData[dstIdx + 1] += tileFloats[srcIdx + 1] * wgt
-                                    outData[dstIdx + 2] += tileFloats[srcIdx + 2] * wgt
-                                }
-                            }
-                        }
-                        if (x1 >= wLat) break
-                        x0 += strideLat
-                    }
-                    if (y1 >= hLat) break
-                    y0 += strideLat
-                }
-                for (bi in 0 until b) {
-                    val bOff = bi * outH * outW * 3
-                    for (p in 0 until outH * outW) {
-                        val inv = 1f / wAcc[p].coerceAtLeast(1e-6f)
-                        outData[bOff + p * 3] = (outData[bOff + p * 3] * inv).coerceIn(0f, 1f)
-                        outData[bOff + p * 3 + 1] = (outData[bOff + p * 3 + 1] * inv).coerceIn(0f, 1f)
-                        outData[bOff + p * 3 + 2] = (outData[bOff + p * 3 + 2] * inv).coerceIn(0f, 1f)
-                    }
-                }
-                val outTensor = untrackedScope { Tensor.fromFloatArray(outData, b.toLong(), outH.toLong(), outW.toLong(), 3L) }
-                NodeResult(listOf(ImageBatch(outTensor)))
+                val tilePx = inp.int("tile_size", 512)
+                val overlapPx = inp.int("overlap", 64)
+                NodeResult(listOf(VaeTiling.decodeTiled(vae, latent.samples, tileSize = tilePx, overlap = overlapPx)))
             }
         },
 
@@ -264,73 +177,9 @@ object ParityBuiltinNodes {
             execute { inp ->
                 val img = inp.require<ImageBatch>("pixels")
                 val vae = inp.require<VaeModel>("vae")
-                val scale = vae.spatialDownscaleRatio.coerceAtLeast(1)
-                val tilePx = (inp.int("tile_size", 512) / scale) * scale
-                val overlapPx = (inp.int("overlap", 64).coerceIn(0, tilePx / 2) / scale) * scale
-                val h = img.height; val w = img.width
-                if (h <= tilePx && w <= tilePx) {
-                    return@execute NodeResult(listOf(Latent(vae.encode(img))))
-                }
-                val b = img.batchSize
-                val outH = h / scale; val outW = w / scale
-                val ch = vae.latentChannels
-                val outData = FloatArray(b * ch * outH * outW)
-                val wAcc = FloatArray(outH * outW)
-                val stridePx = (tilePx - overlapPx).coerceAtLeast(scale)
-                var y0 = 0
-                while (y0 < h) {
-                    val y1 = min(h, y0 + tilePx)
-                    val sy = max(0, y1 - tilePx)
-                    var x0 = 0
-                    while (x0 < w) {
-                        val x1 = min(w, x0 + tilePx)
-                        val sx = max(0, x1 - tilePx)
-                        val tileImg = untrackedScope {
-                            ImageBatch(img.tensor.slice(1, sy.toLong(), y1.toLong()).slice(2, sx.toLong(), x1.toLong()).contiguous())
-                        }
-                        val encoded = vae.encode(tileImg)
-                        tileImg.tensor.close()
-                        val enc4 = tensorScope {
-                            val e = if (encoded.ndim == 5) encoded.select(2, 0) else encoded
-                            val arr = e.float32().cpu().contiguous().toFloatArray()
-                            arr to (e.size(2).toInt() to e.size(3).toInt())
-                        }
-                        encoded.close()
-                        val (tileLat, dims) = enc4
-                        val (th, tw) = dims
-                        val lyBase = sy / scale; val lxBase = sx / scale
-                        val feather = max(1, overlapPx / scale)
-                        for (ty in 0 until th) {
-                            val wy = min(if (sy > 0) (ty + 1f) / feather else 1f, if (y1 < h) (th - ty) / feather.toFloat() else 1f).coerceIn(0.01f, 1f)
-                            val gy = lyBase + ty
-                            if (gy >= outH) continue
-                            for (tx in 0 until tw) {
-                                val wx = min(if (sx > 0) (tx + 1f) / feather else 1f, if (x1 < w) (tw - tx) / feather.toFloat() else 1f).coerceIn(0.01f, 1f)
-                                val gx = lxBase + tx
-                                if (gx >= outW) continue
-                                val wgt = wy * wx
-                                wAcc[gy * outW + gx] += wgt
-                                for (bi in 0 until b) {
-                                    for (ci in 0 until ch) {
-                                        val sIdx = ((bi * ch + ci) * th + ty) * tw + tx
-                                        val dIdx = ((bi * ch + ci) * outH + gy) * outW + gx
-                                        outData[dIdx] += tileLat[sIdx] * wgt
-                                    }
-                                }
-                            }
-                        }
-                        if (x1 >= w) break
-                        x0 += stridePx
-                    }
-                    if (y1 >= h) break
-                    y0 += stridePx
-                }
-                for (bi in 0 until b) for (ci in 0 until ch) {
-                    val base = (bi * ch + ci) * outH * outW
-                    for (p in 0 until outH * outW) outData[base + p] /= wAcc[p].coerceAtLeast(1e-6f)
-                }
-                val latT = untrackedScope { Tensor.fromFloatArray(outData, b.toLong(), ch.toLong(), outH.toLong(), outW.toLong()) }
-                NodeResult(listOf(Latent(latT)))
+                val tilePx = inp.int("tile_size", 512)
+                val overlapPx = inp.int("overlap", 64)
+                NodeResult(listOf(Latent(VaeTiling.encodeTiled(vae, img, tileSize = tilePx, overlap = overlapPx))))
             }
         },
 
@@ -2356,18 +2205,19 @@ object ParityBuiltinNodes {
             displayName = "TorchCompileModel (Native)"
             category = "model_patches/optimization"
             input("model", "MODEL")
-            comboInput("backend", listOf("inductor", "cudagraphs", "flash_sdp", "teacache"), default = "cudagraphs")
+            comboInput("backend", listOf("cudagraphs", "inductor", "cudnn_sdp", "flash_sdp", "teacache"), default = "cudagraphs")
             output("MODEL", "MODEL")
             execute { inp ->
                 val model = inp.require<DiffusionModel>("model")
                 val backend = inp.string("backend", "cudagraphs").lowercase()
                 val optimized = when (backend) {
                     "flash_sdp" -> model.withAttentionBackend(AttentionBackend.FLASH_SDP)
+                    "cudnn_sdp" -> model.withAttentionBackend(AttentionBackend.CUDNN_SDP)
                     "teacache" -> wrapWithResidualCache(model, thresh = 0.22, startPct = 0.15f, endPct = 0.90f, maxSkips = 2)
                     else -> {
-                        // "cudagraphs" / "inductor": enable Flash SDPA fast path + CUDA graph readiness
-                        val flashModel = model.withAttentionBackend(AttentionBackend.FLASH_SDP)
-                        flashModel
+                        // "cudagraphs" / "inductor": capture & replay real native LibTorch CUDA Graphs
+                        // while preserving the model's attention backend (comfy kitchen INT8 / cuDNN / AUTO) & batched CFG!
+                        CudaGraphDiffusionModel(model)
                     }
                 }
                 NodeResult(listOf(optimized))
@@ -2530,53 +2380,6 @@ object ParityBuiltinNodes {
         maxSkips: Int,
     ): DiffusionModel {
         if (thresh <= 0.0 || maxSkips <= 0) return model
-        val slots = java.util.concurrent.ConcurrentHashMap<Boolean, StepCacheSlot>()
-        return model.withForwardWrapper { x, sigma, cond, device, isNegative, baseForward ->
-            val slot = slots.computeIfAbsent(isNegative) { StepCacheSlot() }
-            // Reset cache at start of a new sampling run (sigma increased or shape changed)
-            if (slot.prevX != null && (sigma > slot.prevSigma + 1e-5f || !slot.prevX!!.shape.contentEquals(x.shape))) {
-                slot.clear()
-            }
-            val progress = HookGroup.sigmaToProgress(model.modelSampling, sigma)
-            val inWindow = progress in startPct..endPct
-            val prevX = slot.prevX
-            val prevRes = slot.prevResidual
-
-            if (inWindow && prevX != null && prevRes != null && slot.consecutiveSkips < maxSkips) {
-                val relDiff = tensorScope {
-                    val diff = track(x.float32().sub(track(prevX.to(x.device, DType.FLOAT32))))
-                    val num = track(diff.abs().mean()).itemDouble()
-                    val den = track(track(prevX.to(x.device, DType.FLOAT32)).abs().mean()).itemDouble().coerceAtLeast(1e-6)
-                    num / den
-                }
-                slot.accumDiff += relDiff
-                if (slot.accumDiff < thresh) {
-                    slot.consecutiveSkips++
-                    slot.prevSigma = sigma
-                    return@withForwardWrapper untrackedScope {
-                        val resDev = prevRes.to(x.device, x.dtype)
-                        val approx = x.add(resDev)
-                        resDev.close()
-                        approx
-                    }
-                }
-            }
-
-            val out = baseForward(x, sigma, cond, device, isNegative)
-            slot.prevX?.close()
-            slot.prevResidual?.close()
-            slot.prevX = untrackedScope { x.to(Device.CPU, DType.FLOAT32) }
-            slot.prevResidual = untrackedScope {
-                val outF = out.float32()
-                val xF = x.float32()
-                val res = outF.sub(xF).to(Device.CPU, DType.FLOAT32)
-                outF.close(); xF.close()
-                res
-            }
-            slot.prevSigma = sigma
-            slot.accumDiff = 0.0
-            slot.consecutiveSkips = 0
-            out
-        }
+        return ResidualCacheDiffusionModel(model, thresh, startPct, endPct, maxSkips)
     }
 }

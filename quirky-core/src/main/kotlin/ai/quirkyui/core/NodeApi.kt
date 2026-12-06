@@ -5,13 +5,70 @@ import java.awt.image.BufferedImage
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Specification for a node input parameter (matching ComfyUI's `/object_info` schema).
+ * ComfyUI hidden input tokens emitted under `/object_info` -> `input.hidden`.
+ */
+enum class HiddenInput(val wireName: String) {
+    PROMPT("PROMPT"),
+    EXTRA_PNGINFO("EXTRA_PNGINFO"),
+    UNIQUE_ID("UNIQUE_ID"),
+    DYNPROMPT("DYNPROMPT"),
+}
+
+/**
+ * ComfyUI `DYNPROMPT` runtime view passed via [NodeExecutionContext.dynPrompt], allowing nodes
+ * to inspect the live executing prompt graph (upstream/downstream nodes, links, original prompt).
+ */
+class DynamicPromptView(
+    private val originalPrompt: PromptGraph,
+    private val workingPrompt: Map<String, PromptNode>,
+) {
+    fun getOriginalPrompt(): PromptGraph = originalPrompt
+    fun allNodeIds(): Set<String> = workingPrompt.keys.toSet()
+    fun getNode(nodeId: String): PromptNode? = workingPrompt[nodeId]
+    fun hasNode(nodeId: String): Boolean = nodeId in workingPrompt
+
+    fun getInputLink(nodeId: String, inputName: String): Pair<String, Int>? {
+        val raw = workingPrompt[nodeId]?.inputs?.get(inputName) as? JsonArray ?: return null
+        if (raw.size != 2) return null
+        val srcId = (raw[0] as? JsonPrimitive)?.contentOrNull ?: return null
+        val slot = (raw[1] as? JsonPrimitive)?.intOrNull ?: return null
+        return srcId to slot
+    }
+
+    fun getUpstreamNodeIds(nodeId: String): List<String> {
+        val node = workingPrompt[nodeId] ?: return emptyList()
+        return node.inputs.values.mapNotNull { el ->
+            val arr = el as? JsonArray ?: return@mapNotNull null
+            if (arr.size == 2) (arr[0] as? JsonPrimitive)?.contentOrNull else null
+        }.distinct()
+    }
+
+    fun getDownstreamNodeIds(nodeId: String): List<String> {
+        val out = mutableListOf<String>()
+        for ((id, node) in workingPrompt) {
+            for (v in node.inputs.values) {
+                val arr = v as? JsonArray ?: continue
+                if (arr.size == 2 && (arr[0] as? JsonPrimitive)?.contentOrNull == nodeId) {
+                    out.add(id)
+                    break
+                }
+            }
+        }
+        return out
+    }
+}
+
+/**
+ * Specification for a node input parameter (matching ComfyUI's `/object_info` V1/V2 and V3 schema).
  */
 sealed class InputSpec {
     abstract val name: String
     abstract val type: String
     abstract val required: Boolean
     abstract val tooltip: String?
+    open val forceInput: Boolean get() = false
+    open val defaultInput: Boolean get() = false
+    open val advanced: Boolean get() = false
 
     abstract fun toObjectInfoJson(): JsonArray
 
@@ -21,13 +78,34 @@ sealed class InputSpec {
         override val required: Boolean = true,
         override val tooltip: String? = null,
         val lazy: Boolean = false,
+        val allowedTypes: List<String> = emptyList(),
+        val matchGroup: String? = null,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            type: String,
+            required: Boolean,
+            tooltip: String?,
+            lazy: Boolean,
+        ) : this(name, type, required, tooltip, lazy, emptyList(), null, false)
+
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
-            add(type)
-            if (tooltip != null || lazy) {
+            val effectiveTypes = if (allowedTypes.isNotEmpty()) allowedTypes else listOf(type)
+            if (effectiveTypes.size > 1) {
+                add(effectiveTypes.joinToString(","))
+            } else {
+                add(effectiveTypes.first())
+            }
+            if (tooltip != null || lazy || allowedTypes.size > 1 || matchGroup != null || advanced) {
                 add(buildJsonObject {
                     if (tooltip != null) put("tooltip", tooltip)
                     if (lazy) put("lazy", true)
+                    if (allowedTypes.size > 1) {
+                        put("multi_types", buildJsonArray { allowedTypes.forEach { add(it) } })
+                    }
+                    if (matchGroup != null) put("match_type", matchGroup)
+                    if (advanced) put("advanced", true)
                 })
             }
         }
@@ -42,7 +120,22 @@ sealed class InputSpec {
         val controlAfterGenerate: Boolean = false,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val display: String? = null,
+        override val forceInput: Boolean = false,
+        override val defaultInput: Boolean = false,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            default: Long,
+            min: Long,
+            max: Long,
+            step: Long,
+            controlAfterGenerate: Boolean,
+            required: Boolean,
+            tooltip: String?,
+        ) : this(name, default, min, max, step, controlAfterGenerate, required, tooltip, null, false, false, false)
+
         override val type: String = "INT"
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             add("INT")
@@ -52,6 +145,10 @@ sealed class InputSpec {
                 put("max", max)
                 put("step", step)
                 if (controlAfterGenerate) put("control_after_generate", true)
+                if (display != null) put("display", display)
+                if (forceInput) put("forceInput", true)
+                if (defaultInput) put("defaultInput", true)
+                if (advanced) put("advanced", true)
                 if (tooltip != null) put("tooltip", tooltip)
             })
         }
@@ -66,7 +163,22 @@ sealed class InputSpec {
         val round: Double? = null,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val display: String? = null,
+        override val forceInput: Boolean = false,
+        override val defaultInput: Boolean = false,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            default: Double,
+            min: Double,
+            max: Double,
+            step: Double,
+            round: Double?,
+            required: Boolean,
+            tooltip: String?,
+        ) : this(name, default, min, max, step, round, required, tooltip, null, false, false, false)
+
         override val type: String = "FLOAT"
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             add("FLOAT")
@@ -76,6 +188,10 @@ sealed class InputSpec {
                 put("max", max)
                 put("step", step)
                 if (round != null) put("round", round)
+                if (display != null) put("display", display)
+                if (forceInput) put("forceInput", true)
+                if (defaultInput) put("defaultInput", true)
+                if (advanced) put("advanced", true)
                 if (tooltip != null) put("tooltip", tooltip)
             })
         }
@@ -88,7 +204,20 @@ sealed class InputSpec {
         val dynamicPrompts: Boolean = false,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val placeholder: String? = null,
+        override val forceInput: Boolean = false,
+        override val defaultInput: Boolean = false,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            default: String,
+            multiline: Boolean,
+            dynamicPrompts: Boolean,
+            required: Boolean,
+            tooltip: String?,
+        ) : this(name, default, multiline, dynamicPrompts, required, tooltip, null, false, false, false)
+
         override val type: String = "STRING"
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             add("STRING")
@@ -96,6 +225,10 @@ sealed class InputSpec {
                 put("default", default)
                 if (multiline) put("multiline", true)
                 if (dynamicPrompts) put("dynamicPrompts", true)
+                if (placeholder != null) put("placeholder", placeholder)
+                if (forceInput) put("forceInput", true)
+                if (defaultInput) put("defaultInput", true)
+                if (advanced) put("advanced", true)
                 if (tooltip != null) put("tooltip", tooltip)
             })
         }
@@ -106,12 +239,29 @@ sealed class InputSpec {
         val default: Boolean = false,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val labelOn: String? = null,
+        val labelOff: String? = null,
+        override val forceInput: Boolean = false,
+        override val defaultInput: Boolean = false,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            default: Boolean,
+            required: Boolean,
+            tooltip: String?,
+        ) : this(name, default, required, tooltip, null, null, false, false, false)
+
         override val type: String = "BOOLEAN"
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             add("BOOLEAN")
             add(buildJsonObject {
                 put("default", default)
+                if (labelOn != null) put("label_on", labelOn)
+                if (labelOff != null) put("label_off", labelOff)
+                if (forceInput) put("forceInput", true)
+                if (defaultInput) put("defaultInput", true)
+                if (advanced) put("advanced", true)
                 if (tooltip != null) put("tooltip", tooltip)
             })
         }
@@ -123,19 +273,106 @@ sealed class InputSpec {
         val default: String? = null,
         override val required: Boolean = true,
         override val tooltip: String? = null,
+        val imageUpload: Boolean = false,
+        val audioUpload: Boolean = false,
+        override val forceInput: Boolean = false,
+        override val defaultInput: Boolean = false,
+        override val advanced: Boolean = false,
     ) : InputSpec() {
+        constructor(
+            name: String,
+            optionsProvider: () -> List<String>,
+            default: String?,
+            required: Boolean,
+            tooltip: String?,
+        ) : this(name, optionsProvider, default, required, tooltip, false, false, false, false, false)
+
         override val type: String = "COMBO"
         val options: List<String> get() = optionsProvider()
 
         override fun toObjectInfoJson(): JsonArray = buildJsonArray {
             val opts = optionsProvider()
             add(buildJsonArray { opts.forEach { add(it) } })
-            if (default != null || tooltip != null) {
+            if (default != null || tooltip != null || imageUpload || audioUpload || forceInput || defaultInput || advanced) {
                 add(buildJsonObject {
                     if (default != null) put("default", default)
+                    if (imageUpload) put("image_upload", true)
+                    if (audioUpload) put("audio_upload", true)
+                    if (forceInput) put("forceInput", true)
+                    if (defaultInput) put("defaultInput", true)
+                    if (advanced) put("advanced", true)
                     if (tooltip != null) put("tooltip", tooltip)
                 })
             }
+        }
+    }
+
+    /**
+     * ComfyUI V3 `Autogrow` variadic input slot template (e.g. `image_0`, `image_1`, ...).
+     * During execution, [ExecutionEngine] collects matching `prefix*` inputs into a `List<Any?>`
+     * under `inputs[name]` (while keeping the individual `prefix*` keys available).
+     */
+    data class Autogrow(
+        override val name: String,
+        val valueType: String = "*",
+        val prefix: String = "${name}_",
+        val min: Int = 1,
+        val max: Int = 16,
+        override val required: Boolean = false,
+        override val tooltip: String? = null,
+        val lazy: Boolean = false,
+    ) : InputSpec() {
+        override val type: String = "COMFY_AUTOGROW_V3"
+        override fun toObjectInfoJson(): JsonArray = buildJsonArray {
+            add("COMFY_AUTOGROW_V3")
+            add(buildJsonObject {
+                put("template", buildJsonObject {
+                    put("prefix", prefix)
+                    put("min", min)
+                    put("max", max)
+                    put("input", buildJsonArray { add(valueType) })
+                })
+                if (lazy) put("lazy", true)
+                if (tooltip != null) put("tooltip", tooltip)
+            })
+        }
+    }
+
+    /**
+     * ComfyUI V3 `DynamicCombo` input whose selection reveals conditional sub-inputs per choice.
+     */
+    data class DynamicCombo(
+        override val name: String,
+        val options: Map<String, List<InputSpec>>,
+        val default: String? = options.keys.firstOrNull(),
+        override val required: Boolean = true,
+        override val tooltip: String? = null,
+    ) : InputSpec() {
+        override val type: String = "COMFY_DYNAMICCOMBO_V3"
+        override fun toObjectInfoJson(): JsonArray = buildJsonArray {
+            add("COMFY_DYNAMICCOMBO_V3")
+            add(buildJsonObject {
+                if (default != null) put("default", default)
+                if (tooltip != null) put("tooltip", tooltip)
+                put("options", buildJsonArray {
+                    for ((key, subSpecs) in options) {
+                        add(buildJsonObject {
+                            put("key", key)
+                            put("inputs", buildJsonObject {
+                                put("required", buildJsonObject {
+                                    subSpecs.filter { it.required }.forEach { put(it.name, it.toObjectInfoJson()) }
+                                })
+                                val opt = subSpecs.filter { !it.required }
+                                if (opt.isNotEmpty()) {
+                                    put("optional", buildJsonObject {
+                                        opt.forEach { put(it.name, it.toObjectInfoJson()) }
+                                    })
+                                }
+                            })
+                        })
+                    }
+                })
+            })
         }
     }
 }
@@ -144,7 +381,11 @@ data class OutputSpec(
     val name: String,
     val type: String,
     val isList: Boolean = false,
-)
+    val tooltip: String? = null,
+    val matchGroup: String? = null,
+) {
+    constructor(name: String, type: String, isList: Boolean) : this(name, type, isList, null, null)
+}
 
 class NodeExecutionContext(
     val promptId: String,
@@ -153,9 +394,29 @@ class NodeExecutionContext(
     val workflowJson: String? = null,
     private val checkCancelledFn: () -> Unit = {},
     private val progressFn: (step: Int, total: Int, preview: BufferedImage?) -> Unit = { _, _, _ -> },
+    val dynPrompt: DynamicPromptView? = null,
+    private val customEventFn: ((eventType: String, data: JsonObject) -> Unit)? = null,
 ) {
+    constructor(
+        promptId: String,
+        nodeId: String,
+        promptJson: String?,
+        workflowJson: String?,
+        checkCancelledFn: () -> Unit,
+        progressFn: (step: Int, total: Int, preview: BufferedImage?) -> Unit,
+    ) : this(promptId, nodeId, promptJson, workflowJson, checkCancelledFn, progressFn, null, null)
+
     fun checkCancelled() = checkCancelledFn()
     fun reportProgress(step: Int, total: Int, preview: BufferedImage? = null) = progressFn(step, total, preview)
+
+    /**
+     * Broadcasts a custom WebSocket JSON event to connected clients (ComfyUI `PromptServer.instance.send_sync` parity).
+     * Falls back to [PluginServerRegistry.sendSync] when executed outside a server-managed event callback.
+     */
+    fun sendEvent(type: String, data: JsonObject) {
+        val fn = customEventFn
+        if (fn != null) fn(type, data) else PluginServerRegistry.sendSync(type, data)
+    }
 }
 
 class NodeInputs(private val values: Map<String, Any?>) {
@@ -322,7 +583,7 @@ data class NodeResult(
 }
 
 /**
- * Definition of an executable ComfyUI-compatible node (used by both built-in nodes and `.quirky.kts` custom nodes).
+ * Definition of an executable ComfyUI-compatible node (used by both built-in nodes, `.quirky.kts`, and `.jar` plugins).
  */
 data class NodeDefinition(
     val classType: String,
@@ -338,7 +599,35 @@ data class NodeDefinition(
     val checkLazyStatus: ((inputs: NodeInputs, needed: List<String>) -> List<String>)? = null,
     val validateInputs: ((inputs: NodeInputs) -> String?)? = null,
     val execute: suspend (ctx: NodeExecutionContext, inputs: NodeInputs) -> NodeResult,
+    val notIdempotent: Boolean = false,
+    val acceptAllInputs: Boolean = false,
+    val deprecated: Boolean = false,
+    val experimental: Boolean = false,
+    val searchAliases: List<String> = emptyList(),
+    val hiddenInputs: Map<String, String> = emptyMap(),
+    val validateInputsWithTypes: ((inputs: NodeInputs, inputTypes: Map<String, String>) -> String?)? = null,
+    val isChangedWithContext: ((ctx: NodeExecutionContext, inputs: NodeInputs) -> Any?)? = null,
 ) {
+    constructor(
+        classType: String,
+        displayName: String,
+        category: String,
+        description: String,
+        isOutputNode: Boolean,
+        inputIsList: Boolean,
+        inputs: List<InputSpec>,
+        outputs: List<OutputSpec>,
+        source: String,
+        isChanged: ((inputs: NodeInputs) -> Any?)?,
+        checkLazyStatus: ((inputs: NodeInputs, needed: List<String>) -> List<String>)?,
+        validateInputs: ((inputs: NodeInputs) -> String?)?,
+        execute: suspend (ctx: NodeExecutionContext, inputs: NodeInputs) -> NodeResult,
+    ) : this(
+        classType, displayName, category, description, isOutputNode, inputIsList, inputs, outputs,
+        source, isChanged, checkLazyStatus, validateInputs, execute,
+        false, false, false, false, emptyList(), emptyMap(), null, null,
+    )
+
     fun toObjectInfoJson(): JsonObject = buildJsonObject {
         put("input", buildJsonObject {
             put("required", buildJsonObject {
@@ -348,6 +637,11 @@ data class NodeDefinition(
             if (opt.isNotEmpty()) {
                 put("optional", buildJsonObject {
                     opt.forEach { put(it.name, it.toObjectInfoJson()) }
+                })
+            }
+            if (hiddenInputs.isNotEmpty()) {
+                put("hidden", buildJsonObject {
+                    hiddenInputs.forEach { (k, v) -> put(k, v) }
                 })
             }
         })
@@ -361,19 +655,45 @@ data class NodeDefinition(
         put("output", buildJsonArray { outputs.forEach { add(it.type) } })
         put("output_is_list", buildJsonArray { outputs.forEach { add(it.isList) } })
         put("output_name", buildJsonArray { outputs.forEach { add(it.name) } })
+        if (outputs.any { it.tooltip != null }) {
+            put("output_tooltips", buildJsonArray { outputs.forEach { add(it.tooltip ?: "") } })
+        }
+        if (outputs.any { it.matchGroup != null }) {
+            put("output_match_types", buildJsonArray {
+                outputs.forEach { mg -> if (mg.matchGroup != null) add(mg.matchGroup) else add(JsonNull) }
+            })
+        }
         put("name", classType)
         put("display_name", displayName)
         put("description", description)
         put("category", category)
         put("output_node", isOutputNode)
         if (inputIsList) put("input_is_list", true)
+        if (notIdempotent) put("not_idempotent", true)
+        if (acceptAllInputs) put("accept_all_inputs", true)
+        if (deprecated) put("deprecated", true)
+        if (experimental) put("experimental", true)
+        if (searchAliases.isNotEmpty()) {
+            put("search_aliases", buildJsonArray { searchAliases.forEach { add(it) } })
+        }
     }
 
-    /** Returns widget inputs (non-link primitive/combo inputs) in declaration order. */
-    fun widgetInputs(): List<InputSpec> = inputs.filter { it !is InputSpec.Link }
+    /** Returns widget inputs (non-link, non-autogrow inputs that aren't forceInput) in declaration order. */
+    fun widgetInputs(): List<InputSpec> =
+        inputs.filter { it !is InputSpec.Link && it !is InputSpec.Autogrow && !it.forceInput }
 
     /** Returns pure link inputs in declaration order. */
     fun linkInputs(): List<InputSpec.Link> = inputs.filterIsInstance<InputSpec.Link>()
+}
+
+/** DSL builder for conditional sub-inputs of a ComfyUI V3 [InputSpec.DynamicCombo]. */
+class DynamicComboBuilder {
+    internal val options = LinkedHashMap<String, List<InputSpec>>()
+
+    fun option(key: String, configure: NodeBuilder.() -> Unit = {}) {
+        val sub = NodeBuilder("__dynamic_combo_$key").apply(configure)
+        options[key] = sub.snapshotInputs()
+    }
 }
 
 /**
@@ -385,14 +705,28 @@ class NodeBuilder(private val classType: String) {
     var description: String = ""
     var isOutputNode: Boolean = false
     var inputIsList: Boolean = false
+    var notIdempotent: Boolean = false
+    var acceptAllInputs: Boolean = false
+    var deprecated: Boolean = false
+    var experimental: Boolean = false
+    var searchAliases: MutableList<String> = mutableListOf()
     var source: String = "builtin"
 
     private val inputs = mutableListOf<InputSpec>()
     private val outputs = mutableListOf<OutputSpec>()
+    private val hiddenInputs = LinkedHashMap<String, String>()
     private var isChangedFn: ((NodeInputs) -> Any?)? = null
+    private var isChangedWithContextFn: ((NodeExecutionContext, NodeInputs) -> Any?)? = null
     private var checkLazyStatusFn: ((NodeInputs, List<String>) -> List<String>)? = null
     private var validateInputsFn: ((NodeInputs) -> String?)? = null
+    private var validateInputsWithTypesFn: ((NodeInputs, Map<String, String>) -> String?)? = null
     private var executor: (suspend (NodeExecutionContext, NodeInputs) -> NodeResult)? = null
+
+    internal fun snapshotInputs(): List<InputSpec> = inputs.toList()
+
+    fun inputSpec(spec: InputSpec) {
+        inputs.add(spec)
+    }
 
     fun input(name: String, type: String, required: Boolean = true, tooltip: String? = null) {
         inputs.add(InputSpec.Link(name, type, required, tooltip, lazy = false))
@@ -400,6 +734,62 @@ class NodeBuilder(private val classType: String) {
 
     fun input(name: String, type: String, required: Boolean = true, tooltip: String? = null, lazy: Boolean) {
         inputs.add(InputSpec.Link(name, type, required, tooltip, lazy = lazy))
+    }
+
+    /** ComfyUI V3 MultiType link input accepting any of [types] (e.g. `listOf("IMAGE", "MASK")`). */
+    fun multiInput(
+        name: String,
+        types: List<String>,
+        required: Boolean = true,
+        tooltip: String? = null,
+        lazy: Boolean = false,
+    ) {
+        val primary = types.firstOrNull() ?: "*"
+        inputs.add(InputSpec.Link(name, primary, required, tooltip, lazy = lazy, allowedTypes = types))
+    }
+
+    /** ComfyUI V3 MatchType link input that unifies its concrete type across matching inputs/outputs in [matchGroup]. */
+    fun matchInput(
+        name: String,
+        matchGroup: String,
+        baseType: String = "*",
+        required: Boolean = true,
+        tooltip: String? = null,
+        lazy: Boolean = false,
+    ) {
+        inputs.add(InputSpec.Link(name, baseType, required, tooltip, lazy = lazy, matchGroup = matchGroup))
+    }
+
+    /** ComfyUI V3 Autogrow variadic input template (e.g. `image_0`, `image_1`, ...). */
+    fun autogrowInput(
+        name: String,
+        valueType: String = "*",
+        prefix: String = "${name}_",
+        min: Int = 1,
+        max: Int = 16,
+        required: Boolean = false,
+        tooltip: String? = null,
+        lazy: Boolean = false,
+    ) {
+        inputs.add(InputSpec.Autogrow(name, valueType, prefix, min, max, required, tooltip, lazy))
+    }
+
+    /** ComfyUI V3 DynamicCombo whose choice dynamically enables nested sub-inputs. */
+    fun dynamicComboInput(
+        name: String,
+        default: String? = null,
+        required: Boolean = true,
+        tooltip: String? = null,
+        configure: DynamicComboBuilder.() -> Unit,
+    ) {
+        val builder = DynamicComboBuilder().apply(configure)
+        val effDefault = default ?: builder.options.keys.firstOrNull()
+        inputs.add(InputSpec.DynamicCombo(name, builder.options.toMap(), effDefault, required, tooltip))
+    }
+
+    /** Declares a ComfyUI hidden input (`PROMPT`, `EXTRA_PNGINFO`, `UNIQUE_ID`, `DYNPROMPT`) in `/object_info`. */
+    fun hiddenInput(name: String, hidden: HiddenInput) {
+        hiddenInputs[name] = hidden.wireName
     }
 
     fun intInput(
@@ -468,12 +858,86 @@ class NodeBuilder(private val classType: String) {
         inputs.add(InputSpec.ComboInput(name, optionsProvider, default, required, tooltip))
     }
 
+    /**
+     * Attaches V1/V3 widget/slot metadata (`forceInput`, `defaultInput`, `display`, `placeholder`,
+     * `labelOn`/`labelOff`, `imageUpload`, `audioUpload`, `advanced`) to an already-declared input.
+     */
+    fun inputMeta(
+        name: String,
+        forceInput: Boolean? = null,
+        defaultInput: Boolean? = null,
+        display: String? = null,
+        placeholder: String? = null,
+        labelOn: String? = null,
+        labelOff: String? = null,
+        imageUpload: Boolean? = null,
+        audioUpload: Boolean? = null,
+        advanced: Boolean? = null,
+    ) {
+        val idx = inputs.indexOfLast { it.name == name }
+        if (idx < 0) return
+        inputs[idx] = when (val cur = inputs[idx]) {
+            is InputSpec.IntInput -> cur.copy(
+                display = display ?: cur.display,
+                forceInput = forceInput ?: cur.forceInput,
+                defaultInput = defaultInput ?: cur.defaultInput,
+                advanced = advanced ?: cur.advanced,
+            )
+            is InputSpec.FloatInput -> cur.copy(
+                display = display ?: cur.display,
+                forceInput = forceInput ?: cur.forceInput,
+                defaultInput = defaultInput ?: cur.defaultInput,
+                advanced = advanced ?: cur.advanced,
+            )
+            is InputSpec.StringInput -> cur.copy(
+                placeholder = placeholder ?: cur.placeholder,
+                forceInput = forceInput ?: cur.forceInput,
+                defaultInput = defaultInput ?: cur.defaultInput,
+                advanced = advanced ?: cur.advanced,
+            )
+            is InputSpec.BoolInput -> cur.copy(
+                labelOn = labelOn ?: cur.labelOn,
+                labelOff = labelOff ?: cur.labelOff,
+                forceInput = forceInput ?: cur.forceInput,
+                defaultInput = defaultInput ?: cur.defaultInput,
+                advanced = advanced ?: cur.advanced,
+            )
+            is InputSpec.ComboInput -> cur.copy(
+                imageUpload = imageUpload ?: cur.imageUpload,
+                audioUpload = audioUpload ?: cur.audioUpload,
+                forceInput = forceInput ?: cur.forceInput,
+                defaultInput = defaultInput ?: cur.defaultInput,
+                advanced = advanced ?: cur.advanced,
+            )
+            is InputSpec.Link -> cur.copy(advanced = advanced ?: cur.advanced)
+            else -> cur
+        }
+    }
+
     fun output(name: String, type: String = name, isList: Boolean = false) {
         outputs.add(OutputSpec(name, type, isList))
     }
 
+    fun output(name: String, type: String, isList: Boolean, tooltip: String?, matchGroup: String?) {
+        outputs.add(OutputSpec(name, type, isList, tooltip, matchGroup))
+    }
+
+    fun outputMeta(name: String, tooltip: String? = null, matchGroup: String? = null) {
+        val idx = outputs.indexOfLast { it.name == name }
+        if (idx < 0) return
+        val cur = outputs[idx]
+        outputs[idx] = cur.copy(
+            tooltip = tooltip ?: cur.tooltip,
+            matchGroup = matchGroup ?: cur.matchGroup,
+        )
+    }
+
     fun isChanged(block: (NodeInputs) -> Any?) {
         isChangedFn = block
+    }
+
+    fun isChangedWithContext(block: (NodeExecutionContext, NodeInputs) -> Any?) {
+        isChangedWithContextFn = block
     }
 
     fun checkLazyStatus(block: (NodeInputs, List<String>) -> List<String>) {
@@ -482,6 +946,10 @@ class NodeBuilder(private val classType: String) {
 
     fun validateInputs(block: (NodeInputs) -> String?) {
         validateInputsFn = block
+    }
+
+    fun validateInputsWithTypes(block: (NodeInputs, Map<String, String>) -> String?) {
+        validateInputsWithTypesFn = block
     }
 
     fun execute(block: suspend NodeExecutionContext.(NodeInputs) -> NodeResult) {
@@ -502,6 +970,14 @@ class NodeBuilder(private val classType: String) {
         checkLazyStatus = checkLazyStatusFn,
         validateInputs = validateInputsFn,
         execute = executor ?: error("Node '$classType' must define an execute { ... } block"),
+        notIdempotent = notIdempotent,
+        acceptAllInputs = acceptAllInputs,
+        deprecated = deprecated,
+        experimental = experimental,
+        searchAliases = searchAliases.toList(),
+        hiddenInputs = hiddenInputs.toMap(),
+        validateInputsWithTypes = validateInputsWithTypesFn,
+        isChangedWithContext = isChangedWithContextFn,
     )
 }
 

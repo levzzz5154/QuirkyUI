@@ -5,6 +5,7 @@ import ai.quirkyui.core.CustomNodeSummaryDto
 import ai.quirkyui.core.CustomNodesInventoryDto
 import ai.quirkyui.core.FolderPaths
 import ai.quirkyui.core.NodeRegistry
+import ai.quirkyui.core.PluginServerRegistry
 import ai.quirkyui.models.samplers.ModelLoaderRegistry
 import ai.quirkyui.models.samplers.SamplerRegistry
 import ai.quirkyui.models.samplers.SchedulerRegistry
@@ -179,6 +180,7 @@ class CustomNodeManager(
         ModelLoaderRegistry.unregisterByOwner(sourceKey)
         SamplerRegistry.unregisterByOwner(sourceKey)
         SchedulerRegistry.unregisterByOwner(sourceKey)
+        PluginServerRegistry.unregisterByOwner(sourceKey)
         activePlugins.remove(sourceKey)?.forEach { p ->
             runCatching { p.onUnload() }
         }
@@ -208,7 +210,12 @@ class CustomNodeManager(
         val evalConfig = ScriptEvaluationConfiguration {
             scriptsInstancesSharing(false)
         }
-        val result = scriptingHost.eval(file.toScriptSource(), compilationConfig, evalConfig)
+        QuirkyNodeScript.currentScriptSource.set(sourceKey)
+        val result = try {
+            scriptingHost.eval(file.toScriptSource(), compilationConfig, evalConfig)
+        } finally {
+            QuirkyNodeScript.currentScriptSource.remove()
+        }
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
 
         val errors = result.reports

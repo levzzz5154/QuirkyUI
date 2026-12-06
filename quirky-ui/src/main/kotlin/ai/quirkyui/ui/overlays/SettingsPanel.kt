@@ -36,6 +36,7 @@ private enum class SettingsCategory(val label: String) {
     OUTPUT("Output"),
     CANVAS("Canvas"),
     SERVER("Server"),
+    EXTENSIONS("Plugins"),
 }
 
 @Composable
@@ -134,6 +135,7 @@ fun SettingsSidebarPanel(state: GraphEditorState) {
                     SettingsCategory.OUTPUT -> OutputSettingsSection(state, s)
                     SettingsCategory.CANVAS -> CanvasSettingsSection(state, s)
                     SettingsCategory.SERVER -> ServerSettingsSection(state)
+                    SettingsCategory.EXTENSIONS -> PluginExtensionsSettingsSection(state)
                 }
             }
             VerticalScrollbar(
@@ -866,6 +868,62 @@ private fun <T> SettingsChipPickerRow(
                         fontSize = 10.5.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginExtensionsSettingsSection(state: GraphEditorState) {
+    @Suppress("UNUSED_VARIABLE")
+    val extRev = state.frontendExtensions.revision
+    val specs = state.frontendExtensions.pluginSettings()
+    if (specs.isEmpty()) {
+        Text(
+            "No custom plugin settings registered yet.",
+            color = LiteGraphTheme.TextSecondary,
+            fontSize = 11.sp,
+        )
+        return
+    }
+    val grouped = specs.groupBy { it.category }
+    for ((cat, items) in grouped) {
+        SettingsSectionTitle(cat.uppercase())
+        for (spec in items) {
+            val curVal = state.getPluginSetting(spec.id, spec.defaultValue)
+            when (spec.type.uppercase()) {
+                "BOOLEAN" -> {
+                    SettingsToggleRow(
+                        label = spec.label,
+                        checked = curVal.equals("true", ignoreCase = true),
+                        subtitle = spec.description.ifBlank { null },
+                    ) { checked ->
+                        state.setPluginSetting(spec, checked.toString())
+                    }
+                }
+                "COMBO" -> {
+                    SettingsChipPickerRow(
+                        label = spec.label,
+                        options = spec.options.map { it to it },
+                        selected = curVal,
+                    ) { chosen ->
+                        state.setPluginSetting(spec, chosen)
+                    }
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text(spec.label, color = LiteGraphTheme.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        if (spec.description.isNotBlank()) {
+                            Text(spec.description, color = LiteGraphTheme.TextSecondary, fontSize = 9.5.sp)
+                        }
+                        SettingsTextInput(
+                            value = curVal,
+                            onValueChange = { state.setPluginSetting(spec, it) },
+                            placeholder = spec.defaultValue,
+                            state = state,
+                        )
+                    }
                 }
             }
         }

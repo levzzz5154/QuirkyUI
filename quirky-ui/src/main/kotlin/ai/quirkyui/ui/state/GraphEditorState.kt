@@ -93,10 +93,16 @@ class UiSlot(
     val fromWidget: Boolean = false,
     val isAddPlaceholder: Boolean = false,
     val tooltip: String? = null,
+    val allowedTypes: List<String> = emptyList(),
+    val matchGroup: String? = null,
+    val autogrowPrefix: String? = null,
+    val autogrowMax: Int = 16,
+    optional: Boolean = false,
 ) {
     var name by mutableStateOf(name)
     var type by mutableStateOf(type)
     var linkId by mutableStateOf(linkId)
+    var isOptional by mutableStateOf(optional)
 }
 
 class UiWidget(
@@ -112,6 +118,12 @@ class UiWidget(
     controlMode: String = "randomize",
     convertedToInput: Boolean = false,
     val tooltip: String? = null,
+    val display: String? = null,
+    val placeholder: String? = null,
+    val labelOn: String? = null,
+    val labelOff: String? = null,
+    val advanced: Boolean = false,
+    val optional: Boolean = false,
 ) {
     var value by mutableStateOf(value)
     var options by mutableStateOf(options)
@@ -183,6 +195,7 @@ enum class SidebarTab {
     CUSTOM_NODES,
     QUEUE_HISTORY,
     SETTINGS,
+    PLUGIN,
 }
 
 data class GraphNavFrame(
@@ -227,6 +240,14 @@ class GraphEditorState(
         for (node in nodes) {
             val schema = _schemas[node.type]
             if (schema != null) {
+                val inputDefs = schema.inputs.associateBy { it.name }
+                for (slot in node.inputs) {
+                    if (slot.isAddPlaceholder) continue
+                    val def = inputDefs[slot.name]
+                    if (def != null) {
+                        slot.isOptional = !def.required
+                    }
+                }
                 val widgetDefs = schema.widgetInputs().associateBy { it.name }
                 for (w in node.widgets) {
                     if (w.type != "COMBO") continue
@@ -649,6 +670,23 @@ class GraphEditorState(
 
     // Drawers, Sidebar, Workflows, Settings & Lightbox
     var activeSidebarTab by mutableStateOf(SidebarTab.NONE)
+    var activePluginSidebarTabId by mutableStateOf<String?>(null)
+    val pluginSettingValues = mutableStateMapOf<String, String>()
+
+    fun getPluginSetting(id: String, default: String = ""): String =
+        pluginSettingValues[id] ?: frontendExtensions.pluginSettings().firstOrNull { it.id == id }?.defaultValue ?: default
+
+    fun setPluginSetting(spec: PluginSettingSpec, value: String) {
+        pluginSettingValues[spec.id] = value
+        runCatching { spec.onChanged?.invoke(value, this) }
+    }
+
+    fun notifyWidgetChanged(node: UiNode, widget: UiWidget, oldValue: String, newValue: String) {
+        if (oldValue == newValue) return
+        for (ext in frontendExtensions.loadedExtensions()) {
+            runCatching { ext.onWidgetChanged(node, widget, oldValue, newValue, this) }
+        }
+    }
     var showHistoryPanel: Boolean
         get() = activeSidebarTab == SidebarTab.QUEUE_HISTORY
         set(value) { activeSidebarTab = if (value) SidebarTab.QUEUE_HISTORY else SidebarTab.NONE }
@@ -740,7 +778,30 @@ class GraphEditorState(
             runCatching { client.fetchModelPathsStatus()?.let { modelPathsStatus = it } }
             statusMessage = "Connected (${fetched.size} nodes)"
             if (loadTemplateIfEmpty && nodes.isEmpty()) {
-                loadAnimaTemplate()
+                val savedAnima = savedWorkflows.firstOrNull {
+                    it.name.equals("anima.json", ignoreCase = true) && it.source == "quirkyui"
+                } ?: savedWorkflows.firstOrNull {
+                    it.name.equals("anima.json", ignoreCase = true)
+                }
+                val loadedSaved = if (savedAnima != null) {
+                    runCatching {
+                        val text = client.loadWorkflowJson(savedAnima.name)
+                        if (!text.isNullOrBlank()) {
+                            val parsed = WorkflowJson.parseWorkflow(text)
+                            if (parsed.nodes.isNotEmpty() && nodes.isEmpty()) {
+                                loadLiteGraphWorkflow(parsed)
+                                currentWorkflowName = savedAnima.name
+                                syncActiveTabMeta()
+                                markActiveTabDirty(false)
+                                statusMessage = "Loaded '${savedAnima.name}' (${fetched.size} nodes)"
+                                true
+                            } else !nodes.isEmpty()
+                        } else false
+                    }.getOrDefault(false)
+                } else false
+                if (!loadedSaved && nodes.isEmpty()) {
+                    loadAnimaTemplate()
+                }
             }
         }.onFailure { err ->
             System.err.println("[QuirkyUI] refreshFromServer(${client.baseUrl}) failed: ${err.javaClass.simpleName}: ${err.message}")
@@ -923,6 +984,11 @@ class GraphEditorState(
                 lastError = "${event.nodeType ?: "Node"}: ${event.message}"
                 statusMessage = "Error: ${event.message}"
             }
+            is ServerEvent.CustomEvent -> {
+                for (ext in frontendExtensions.loadedExtensions()) {
+                    runCatching { ext.onCustomWsEvent(event.type, event.data, this) }
+                }
+            }
         }
     }
 
@@ -982,9 +1048,39 @@ class GraphEditorState(
         val widgets = mutableListOf<UiWidget>()
 
         if (schema != null) {
-            schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip)) }
-            schema.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
-            schema.widgetInputs().forEach { w ->
+            schema.linkInputs().forEach { inp ->
+                if (inp.isAutogrow && !inp.autogrowPrefix.isNullOrBlank()) {
+                    val count = inp.autogrowMin.coerceAtLeast(1)
+                    val vType = inp.autogrowValueType ?: inp.type
+                    for (idx in 0 until count) {
+                        inputs.add(
+                            UiSlot(
+                                name = "${inp.autogrowPrefix}$idx",
+                                type = vType,
+                                tooltip = inp.tooltip,
+                                autogrowPrefix = inp.autogrowPrefix,
+                                autogrowMax = inp.autogrowMax,
+                                optional = !inp.required,
+                            )
+                        )
+                    }
+                } else {
+                    inputs.add(
+                        UiSlot(
+                            name = inp.name,
+                            type = inp.type,
+                            tooltip = inp.tooltip,
+                            allowedTypes = inp.allowedTypes,
+                            matchGroup = inp.matchGroup,
+                            optional = !inp.required,
+                        )
+                    )
+                }
+            }
+            schema.outputs.forEach { out ->
+                outputs.add(UiSlot(out.name, out.type, tooltip = out.tooltip, matchGroup = out.matchGroup))
+            }
+            fun appendWidgetDef(w: RemoteInputDef) {
                 val defVal = presetWidgets[w.name] ?: when {
                     classType == "SaveImage" && w.name == "filename_prefix" && settings.defaultFilenamePrefix.isNotBlank() ->
                         settings.defaultFilenamePrefix
@@ -995,6 +1091,7 @@ class GraphEditorState(
                     w.type == "BOOLEAN" -> "false"
                     else -> ""
                 }
+                val startAsInput = w.defaultInput
                 widgets.add(
                     UiWidget(
                         name = w.name,
@@ -1007,10 +1104,28 @@ class GraphEditorState(
                         multiline = w.multiline,
                         controlAfterGenerate = w.controlAfterGenerate,
                         controlMode = settings.defaultSeedControl,
+                        convertedToInput = startAsInput,
                         tooltip = w.tooltip,
+                        display = w.display,
+                        placeholder = w.placeholder,
+                        labelOn = w.labelOn,
+                        labelOff = w.labelOff,
+                        advanced = w.advanced,
+                        optional = !w.required,
                     )
                 )
+                if (startAsInput) {
+                    inputs.add(UiSlot(name = w.name, type = w.type, fromWidget = true, tooltip = w.tooltip, optional = !w.required))
+                }
+                if (w.dynamicComboOptions.isNotEmpty()) {
+                    val subDefs = w.dynamicComboOptions[defVal] ?: w.dynamicComboOptions.values.firstOrNull().orEmpty()
+                    for (sub in subDefs) {
+                        if (sub.isWidget) appendWidgetDef(sub)
+                        else inputs.add(UiSlot(sub.name, sub.type, tooltip = sub.tooltip, allowedTypes = sub.allowedTypes, matchGroup = sub.matchGroup, optional = !sub.required))
+                    }
+                }
             }
+            schema.widgetInputs().forEach(::appendWidgetDef)
         } else if (virtualSpec != null) {
             virtualSpec.inputs.forEach { inputs.add(UiSlot(it.name, it.type)) }
             virtualSpec.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
@@ -1074,7 +1189,7 @@ class GraphEditorState(
             return@recordUndoable existingIdx
         }
         widget.isConvertedToInput = true
-        node.inputs.add(UiSlot(name = widget.name, type = widget.type, linkId = null, fromWidget = true))
+        node.inputs.add(UiSlot(name = widget.name, type = widget.type, linkId = null, fromWidget = true, tooltip = widget.tooltip, optional = widget.optional))
         node.height = max(node.height, computeNodeMinHeight(node))
         node.inputs.lastIndex
     }
@@ -1134,8 +1249,53 @@ class GraphEditorState(
         return max(58f, h + 3f)
     }
 
-    fun isCompatibleSlotType(a: String, b: String): Boolean =
-        a == "*" || b == "*" || a.equals("ANY", ignoreCase = true) || b.equals("ANY", ignoreCase = true) || a.equals(b, ignoreCase = true)
+    fun isCompatibleSlotType(a: String, b: String): Boolean {
+        val aParts = a.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val bParts = b.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (aParts.any { it == "*" || it.equals("ANY", ignoreCase = true) }) return true
+        if (bParts.any { it == "*" || it.equals("ANY", ignoreCase = true) }) return true
+        return aParts.any { ap -> bParts.any { bp -> ap.equals(bp, ignoreCase = true) } }
+    }
+
+    private fun isCompatibleSlots(outSlot: UiSlot, inSlot: UiSlot): Boolean {
+        if (inSlot.allowedTypes.isNotEmpty()) {
+            return inSlot.allowedTypes.any { allowed -> isCompatibleSlotType(outSlot.type, allowed) }
+        }
+        return isCompatibleSlotType(outSlot.type, inSlot.type)
+    }
+
+    private fun propagateMatchTypeGroup(node: UiNode, matchGroup: String, concreteType: String?) {
+        val resolved = concreteType?.takeIf { it != "*" && !it.equals("ANY", ignoreCase = true) }
+        val targetType = resolved ?: run {
+            val anyLinked = node.inputs.any { it.matchGroup == matchGroup && it.linkId != null }
+            if (anyLinked) return else "*"
+        }
+        node.inputs.forEach { if (it.matchGroup == matchGroup) it.type = targetType }
+        node.outputs.forEach { if (it.matchGroup == matchGroup) it.type = targetType }
+    }
+
+    private fun maybeExpandAutogrow(node: UiNode, connectedSlot: UiSlot) {
+        val prefix = connectedSlot.autogrowPrefix ?: return
+        val groupSlots = node.inputs.filter { it.autogrowPrefix == prefix }
+        if (groupSlots.size >= connectedSlot.autogrowMax) return
+        if (groupSlots.all { it.linkId != null }) {
+            val nextIdx = groupSlots.mapNotNull { it.name.removePrefix(prefix).toIntOrNull() }.maxOrNull()?.plus(1)
+                ?: groupSlots.size
+            val insertAt = node.inputs.indexOfLast { it.autogrowPrefix == prefix } + 1
+            node.inputs.add(
+                insertAt.coerceIn(0, node.inputs.size),
+                UiSlot(
+                    name = "$prefix$nextIdx",
+                    type = connectedSlot.type,
+                    tooltip = connectedSlot.tooltip,
+                    autogrowPrefix = prefix,
+                    autogrowMax = connectedSlot.autogrowMax,
+                    optional = true,
+                )
+            )
+            node.height = max(node.height, computeNodeMinHeight(node))
+        }
+    }
 
     fun connect(originNodeId: Int, originSlot: Int, targetNodeId: Int, targetSlot: Int): Boolean =
         recordUndoable("Connect link") {
@@ -1164,7 +1324,7 @@ class GraphEditorState(
             inSlot = target.inputs.getOrNull(actualTargetSlot) ?: return@recordUndoable false
         }
 
-        if (!isCompatibleSlotType(outSlot.type, inSlot.type)) {
+        if (!isCompatibleSlots(outSlot, inSlot)) {
             statusMessage = "Type mismatch: ${outSlot.type} -> ${inSlot.type}"
             return@recordUndoable false
         }
@@ -1192,6 +1352,9 @@ class GraphEditorState(
         val link = LiteGraphLink(nextLinkId++, originNodeId, actualOriginSlot, targetNodeId, actualTargetSlot, linkType)
         links.add(link)
         inSlot.linkId = link.id
+        inSlot.matchGroup?.let { mg -> propagateMatchTypeGroup(target, mg, linkType) }
+        outSlot.matchGroup?.let { mg -> propagateMatchTypeGroup(origin, mg, linkType) }
+        maybeExpandAutogrow(target, inSlot)
         frontendExtensions.rendererFor(origin.type)?.onLinksChanged(origin, this)
         frontendExtensions.rendererFor(target.type)?.onLinksChanged(target, this)
         if (activeSubgraphId != null) commitActiveSubgraph()
@@ -1205,6 +1368,7 @@ class GraphEditorState(
         val removed = links.firstOrNull { it.id == lid }
         links.removeAll { it.id == lid }
         slot.linkId = null
+        slot.matchGroup?.let { mg -> propagateMatchTypeGroup(node, mg, null) }
         frontendExtensions.rendererFor(node.type)?.onLinksChanged(node, this)
         removed?.let { l ->
             nodes.firstOrNull { it.id == l.originId }?.let { orig ->
@@ -1230,8 +1394,14 @@ class GraphEditorState(
             nodes.forEach { n ->
                 n.inputs.forEach { if (it.linkId in removedLinks) it.linkId = null }
             }
+            val removedNodes = nodes.filter { it.id in toDelete }
             nodes.removeAll { it.id in toDelete }
             selectedNodeIds.clear()
+            for (removed in removedNodes) {
+                for (ext in frontendExtensions.loadedExtensions()) {
+                    runCatching { ext.onNodeRemoved(removed, this) }
+                }
+            }
             for (nid in affectedNeighborIds) {
                 nodes.firstOrNull { it.id == nid }?.let { neighbor ->
                     frontendExtensions.rendererFor(neighbor.type)?.onLinksChanged(neighbor, this)
@@ -1383,6 +1553,18 @@ class GraphEditorState(
 
     fun renameNode(nodeId: Int, newTitle: String) = recordUndoable("Rename node") {
         val node = nodes.firstOrNull { it.id == nodeId } ?: return@recordUndoable
+        val sg = subgraphs[node.type]
+        if (sg != null) {
+            val clean = newTitle.trim().ifBlank { sg.name }
+            val updated = sg.copy(name = clean)
+            subgraphs[sg.id] = updated
+            nodes.filter { it.type == sg.id }.forEach { it.title = clean }
+            if (activeSubgraphId != null) commitActiveSubgraph()
+            syncSubgraphInstancesInParents(updated)
+            subgraphIoRevision++
+            statusMessage = "Renamed subgraph to '$clean'"
+            return@recordUndoable
+        }
         val fallback = schemas[node.type]?.displayName ?: frontendExtensions.virtualNode(node.type)?.displayName ?: node.type
         node.title = newTitle.trim().ifBlank { fallback }
     }
@@ -2665,9 +2847,17 @@ class GraphEditorState(
         val virtualSpec = frontendExtensions.virtualNode(lg.type)
         val renderer = frontendExtensions.rendererFor(lg.type)
         val sgDef = subgraphs[lg.type]
-        val schemaInputTooltips = schema?.inputs?.associate { it.name to it.tooltip } ?: emptyMap()
+        val schemaInputDefs = schema?.inputs?.associateBy { it.name } ?: emptyMap()
         val inputs = lg.inputs.map {
-            UiSlot(it.name, it.typeString(), it.link, fromWidget = it.widget != null, tooltip = schemaInputTooltips[it.name])
+            val def = schemaInputDefs[it.name]
+            UiSlot(
+                it.name,
+                it.typeString(),
+                it.link,
+                fromWidget = it.widget != null,
+                tooltip = def?.tooltip,
+                optional = def?.let { d -> !d.required } ?: false,
+            )
         }.toMutableList()
         val outputs = lg.outputs.map { UiSlot(it.name, it.typeString()) }.toMutableList()
 
@@ -2715,7 +2905,7 @@ class GraphEditorState(
                 }
             }
         } else if (schema != null) {
-            if (inputs.isEmpty()) schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip)) }
+            if (inputs.isEmpty()) schema.linkInputs().forEach { inputs.add(UiSlot(it.name, it.type, tooltip = it.tooltip, optional = !it.required)) }
             if (outputs.isEmpty()) schema.outputs.forEach { outputs.add(UiSlot(it.name, it.type)) }
 
             var wi = 0
@@ -2753,6 +2943,7 @@ class GraphEditorState(
                         controlMode = ctrl,
                         convertedToInput = wDef.name in linkedWidgetNames,
                         tooltip = wDef.tooltip,
+                        optional = !wDef.required,
                     )
                 )
             }
@@ -2885,17 +3076,24 @@ class GraphEditorState(
     }
 
     fun loadLiteGraphWorkflow(wf: LiteGraphWorkflow) = withoutUndoRecording {
+        var effectiveWf = wf
+        for (ext in frontendExtensions.loadedExtensions()) {
+            effectiveWf = runCatching { ext.beforeConfigureGraph(effectiveWf, this) }.getOrDefault(effectiveWf)
+        }
         subgraphStack.clear()
         activeSubgraphId = null
         subgraphs.clear()
-        wf.definitions?.subgraphs?.forEach { subgraphs[it.id] = it }
+        effectiveWf.definitions?.subgraphs?.forEach { subgraphs[it.id] = it }
 
-        loadCanvasElements(wf.nodes, wf.links, wf.groups)
-        nextNodeId = max(wf.lastNodeId, nodes.maxOfOrNull { it.id } ?: 0) + 1
-        nextLinkId = max(wf.lastLinkId, links.maxOfOrNull { it.id } ?: 0) + 1
+        loadCanvasElements(effectiveWf.nodes, effectiveWf.links, effectiveWf.groups)
+        nextNodeId = max(effectiveWf.lastNodeId, nodes.maxOfOrNull { it.id } ?: 0) + 1
+        nextLinkId = max(effectiveWf.lastLinkId, links.maxOfOrNull { it.id } ?: 0) + 1
         clearUndoHistory()
         refreshMissingNodeStatus(showDialogIfFound = true)
         markActiveTabDirty(false)
+        for (ext in frontendExtensions.loadedExtensions()) {
+            runCatching { ext.afterConfigureGraph(this) }
+        }
         statusMessage = "Loaded workflow (${nodes.size} nodes, ${links.size} links" +
             if (subgraphs.isNotEmpty()) ", ${subgraphs.size} subgraph(s))" else ")"
     }
@@ -2944,6 +3142,26 @@ class GraphEditorState(
         }
     }
 
+    private fun openWorkflowInTab(
+        parsed: LiteGraphWorkflow,
+        name: String,
+        viewportW: Float = 1280f,
+        viewportH: Float = 760f,
+    ) {
+        val currentIsBlankUntitled = nodes.isEmpty() && currentWorkflowName == "untitled.json"
+        if (!currentIsBlankUntitled) {
+            snapshotActiveTab()
+            val tab = WorkflowTabSession(id = "tab-${nextTabSeq++}", name = name)
+            workflowTabs.add(tab)
+            activeTabIndex = workflowTabs.lastIndex
+        }
+        loadLiteGraphWorkflow(parsed)
+        currentWorkflowName = name
+        syncActiveTabMeta()
+        markActiveTabDirty(false)
+        fitView(viewportW, viewportH)
+    }
+
     fun openSavedWorkflow(name: String, viewportW: Float = 1280f, viewportH: Float = 760f) {
         // If this workflow is already open in a tab, switch directly to it!
         val existingIdx = workflowTabs.indexOfFirst { tab ->
@@ -2960,17 +3178,7 @@ class GraphEditorState(
             if (text != null) {
                 runCatching {
                     val parsed = WorkflowJson.parseWorkflow(text)
-                    val currentIsBlankUntitled = nodes.isEmpty() && currentWorkflowName == "untitled.json"
-                    if (!currentIsBlankUntitled) {
-                        snapshotActiveTab()
-                        val tab = WorkflowTabSession(id = "tab-${nextTabSeq++}", name = name)
-                        workflowTabs.add(tab)
-                        activeTabIndex = workflowTabs.lastIndex
-                    }
-                    loadLiteGraphWorkflow(parsed)
-                    currentWorkflowName = name
-                    syncActiveTabMeta()
-                    fitView(viewportW, viewportH)
+                    openWorkflowInTab(parsed, name, viewportW, viewportH)
                 }.onFailure {
                     lastError = "Load failed: ${it.message}"
                     statusMessage = "Load failed: ${it.message}"
@@ -3160,7 +3368,7 @@ class GraphEditorState(
         isImageLoaderNode(node) || frontendExtensions.rendererFor(node.type)?.fileDropHint(node, this) != null
 
     fun externalDropHintForNode(node: UiNode?): String = when {
-        node == null -> "Drop image to load workflow (or create Load Image)"
+        node == null -> "Drop image to open workflow in new tab (or create Load Image)"
         else -> frontendExtensions.rendererFor(node.type)?.fileDropHint(node, this)
             ?: "Drop image into ${node.title}"
     }
@@ -3571,11 +3779,22 @@ class GraphEditorState(
         val worldPos = screenToWorld(dropScreenPos)
         val hitNode = hitTestNodeWorld(worldPos)
 
-        // 1. Workflow JSON file dropped directly onto canvas
+        // 1. Workflow JSON file dropped directly onto canvas -> open in a new tab
         val jsonFile = valid.firstOrNull { it.extension.equals("json", ignoreCase = true) }
         if (jsonFile != null) {
-            loadFromFile(jsonFile)
-            fitView(viewportSize.width.toFloat(), viewportSize.height.toFloat())
+            runCatching {
+                val parsed = WorkflowJson.parseWorkflow(jsonFile.readText())
+                openWorkflowInTab(
+                    parsed = parsed,
+                    name = "${jsonFile.nameWithoutExtension}.json",
+                    viewportW = viewportSize.width.toFloat(),
+                    viewportH = viewportSize.height.toFloat(),
+                )
+                statusMessage = "Opened workflow '${jsonFile.name}' in new tab"
+            }.onFailure {
+                lastError = "Load failed: ${it.message}"
+                statusMessage = "Load failed: ${it.message}"
+            }
             return
         }
 
@@ -3609,17 +3828,20 @@ class GraphEditorState(
             return
         }
 
-        // 4. Dropped onto empty space (or non-image-loader node): check for embedded workflow first!
+        // 4. Dropped onto empty space (or non-image-loader node): check for embedded workflow first -> open in a new tab!
         if (imageFiles.size == 1) {
             val first = imageFiles.first()
             val embeddedWorkflow = ImageCodec.extractComfyWorkflowJson(first)
             if (!embeddedWorkflow.isNullOrBlank()) {
                 val parsed = runCatching { WorkflowJson.parseWorkflow(embeddedWorkflow) }.getOrNull()
                 if (parsed != null && parsed.nodes.isNotEmpty()) {
-                    loadLiteGraphWorkflow(parsed)
-                    currentWorkflowName = "${first.nameWithoutExtension}.json"
-                    fitView(viewportSize.width.toFloat(), viewportSize.height.toFloat())
-                    statusMessage = "Loaded workflow from ${first.name}"
+                    openWorkflowInTab(
+                        parsed = parsed,
+                        name = "${first.nameWithoutExtension}.json",
+                        viewportW = viewportSize.width.toFloat(),
+                        viewportH = viewportSize.height.toFloat(),
+                    )
+                    statusMessage = "Opened workflow from ${first.name} in new tab"
                     return
                 }
             }
@@ -3678,16 +3900,24 @@ class GraphEditorState(
         }
     }
 
-    fun loadFromFile(file: File) {
+    fun loadFromFile(file: File, openInNewTab: Boolean = true) {
         try {
-            if (file.extension.equals("png", ignoreCase = true)) {
-                val meta = ImageCodec.readPngMetadata(file)
-                val wfStr = meta["workflow"] ?: error("PNG file has no embedded ComfyUI 'workflow' metadata")
-                loadLiteGraphWorkflow(WorkflowJson.parseWorkflow(wfStr))
+            val parsed = if (isImageExtension(file.name)) {
+                val wfStr = ImageCodec.extractComfyWorkflowJson(file)
+                    ?: error("Image file has no embedded ComfyUI 'workflow' metadata")
+                WorkflowJson.parseWorkflow(wfStr)
             } else {
-                loadLiteGraphWorkflow(WorkflowJson.parseWorkflow(file.readText()))
+                WorkflowJson.parseWorkflow(file.readText())
             }
-            currentWorkflowName = file.nameWithoutExtension + ".json"
+            val name = file.nameWithoutExtension + ".json"
+            if (openInNewTab) {
+                openWorkflowInTab(parsed, name)
+            } else {
+                loadLiteGraphWorkflow(parsed)
+                currentWorkflowName = name
+                syncActiveTabMeta()
+                markActiveTabDirty(false)
+            }
         } catch (e: Exception) {
             lastError = "Load failed: ${e.message}"
             statusMessage = "Load failed: ${e.message}"
@@ -3706,7 +3936,7 @@ class GraphEditorState(
 
     fun buildPromptGraph(): PromptGraph {
         val wf = exportLiteGraphWorkflow()
-        return WorkflowJson.toPromptGraph(
+        var prompt = WorkflowJson.toPromptGraph(
             workflow = wf,
             virtualOmitTypes = frontendExtensions.virtualOmitTypes(),
             virtualPassthroughTypes = frontendExtensions.virtualPassthroughTypes(),
@@ -3720,6 +3950,10 @@ class GraphEditorState(
                 )
             }
         }
+        for (ext in frontendExtensions.loadedExtensions()) {
+            prompt = runCatching { ext.beforeQueuePrompt(prompt, this) }.getOrDefault(prompt)
+        }
+        return prompt
     }
 
     fun exportApiPromptJson(): String {

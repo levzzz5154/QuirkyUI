@@ -1463,4 +1463,429 @@ class Nodes10UiRenderTest {
             client.close()
         }
     }
+
+    @Test
+    fun `refreshFromServer loads saved anima workflow instead of default template when present`() = runBlocking {
+        val port = ServerSocket(0).use { it.localPort }
+        val customSavedAnimaJson = """
+            {
+              "last_node_id": 2,
+              "last_link_id": 0,
+              "nodes": [
+                {
+                  "id": 1,
+                  "type": "UNETLoader",
+                  "pos": [40, 60],
+                  "size": [320, 110],
+                  "widgets_values": ["anima-custom-saved.safetensors", "default"]
+                },
+                {
+                  "id": 2,
+                  "type": "SaveImage",
+                  "pos": [420, 60],
+                  "size": [260, 110],
+                  "widgets_values": ["CustomSavedAnima"]
+                }
+              ],
+              "links": []
+            }
+        """.trimIndent()
+        val objectInfoJson = """
+            {
+              "UNETLoader": {
+                "display_name": "Load Diffusion Model",
+                "category": "loaders",
+                "input": { "required": {
+                  "unet_name": [["anima-custom-saved.safetensors", "anima-base-v1.0.safetensors"]],
+                  "weight_dtype": [["default"]]
+                } },
+                "output": ["MODEL"],
+                "output_name": ["MODEL"]
+              },
+              "SaveImage": {
+                "display_name": "Save Image",
+                "category": "image",
+                "input": { "required": {
+                  "images": ["IMAGE"],
+                  "filename_prefix": ["STRING", {"default": "QuirkyUI"}]
+                } },
+                "output": [],
+                "output_name": []
+              }
+            }
+        """.trimIndent()
+
+        var serveSavedAnima = true
+        val httpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", port), 0)
+        httpServer.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val (code, body) = when {
+                path == "/object_info" -> 200 to objectInfoJson
+                path == "/quirky/workflows" && serveSavedAnima ->
+                    200 to """[{"name":"anima.json","source":"quirkyui","modified":1000,"size":100}]"""
+                path == "/quirky/workflows" -> 200 to "[]"
+                path == "/quirky/workflows/anima.json" && serveSavedAnima -> 200 to customSavedAnimaJson
+                path == "/history" || path == "/queue" -> 200 to "{}"
+                else -> 404 to "{}"
+            }
+            val bytes = body.toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(code, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        httpServer.start()
+
+        val client = QuirkyApiClient("http://127.0.0.1:$port")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            // Case 1: server has saved anima.json -> startup loads the saved file, NOT the hardcoded campfire template
+            val stateWithSaved = GraphEditorState(client, scope)
+            stateWithSaved.refreshFromServer(loadTemplateIfEmpty = true)
+            assertEquals("anima.json", stateWithSaved.currentWorkflowName)
+            assertEquals(2, stateWithSaved.nodes.size, "Should load the 2-node saved anima.json instead of the 10-node default template")
+            assertEquals(
+                "anima-custom-saved.safetensors",
+                stateWithSaved.nodes.first { it.type == "UNETLoader" }.widgets.first { it.name == "unet_name" }.value,
+            )
+            stateWithSaved.extensionManager.close()
+
+            // Case 2: server has no saved anima.json -> startup falls back to built-in Anima template
+            serveSavedAnima = false
+            val stateFallback = GraphEditorState(client, scope)
+            stateFallback.refreshFromServer(loadTemplateIfEmpty = true)
+            assertEquals("anima.json", stateFallback.currentWorkflowName)
+            assertEquals(10, stateFallback.nodes.size, "Should fall back to 10-node built-in Anima template when no saved anima.json exists")
+            stateFallback.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+            httpServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `dropping workflow image or json opens a new tab without replacing current tab`() {
+        val client = QuirkyApiClient("http://127.0.0.1:1")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val tmpPng = File.createTempFile("quirky_drop_wf_", ".png")
+        val tmpJson = File.createTempFile("quirky_drop_wf_", ".json")
+        try {
+            val state = GraphEditorState(client, scope)
+            // Start with an active workflow in tab 0
+            state.loadAnimaTemplate()
+            val originalNodeCount = state.nodes.size
+            assertEquals(1, state.workflowTabs.size)
+            assertEquals(0, state.activeTabIndex)
+            assertEquals("anima.json", state.currentWorkflowName)
+
+            // Build a distinct workflow to embed in a PNG and save as JSON
+            val embeddedJson = """
+                {
+                  "last_node_id": 1,
+                  "last_link_id": 0,
+                  "nodes": [
+                    {
+                      "id": 1,
+                      "type": "SaveImage",
+                      "pos": [100, 100],
+                      "size": [260, 120]
+                    }
+                  ],
+                  "links": []
+                }
+            """.trimIndent()
+            val img = java.awt.image.BufferedImage(32, 32, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            ai.quirkyui.core.ImageCodec.savePngWithMetadata(img, tmpPng, workflowJson = embeddedJson)
+            tmpJson.writeText(embeddedJson)
+
+            // Drop PNG with embedded workflow -> must open in a NEW tab (tab 1) and keep tab 0 untouched
+            state.handleExternalDropFiles(listOf(tmpPng), Offset(10f, 10f), IntSize(1280, 760))
+            assertEquals(2, state.workflowTabs.size, "Dropping workflow PNG must open a new tab")
+            assertEquals(1, state.activeTabIndex)
+            assertEquals("${tmpPng.nameWithoutExtension}.json", state.currentWorkflowName)
+            assertEquals(1, state.nodes.size)
+            assertEquals("SaveImage", state.nodes.first().type)
+
+            // Drop .json workflow file -> must open in another NEW tab (tab 2)
+            state.handleExternalDropFiles(listOf(tmpJson), Offset(10f, 10f), IntSize(1280, 760))
+            assertEquals(3, state.workflowTabs.size, "Dropping workflow JSON must open a new tab")
+            assertEquals(2, state.activeTabIndex)
+            assertEquals("${tmpJson.nameWithoutExtension}.json", state.currentWorkflowName)
+
+            // Switching back to tab 0 must restore the original anima workflow untouched
+            state.switchWorkflowTab(0)
+            assertEquals(0, state.activeTabIndex)
+            assertEquals("anima.json", state.currentWorkflowName)
+            assertEquals(originalNodeCount, state.nodes.size)
+
+            state.extensionManager.close()
+        } finally {
+            tmpPng.delete()
+            tmpJson.delete()
+            scope.cancel()
+            client.close()
+        }
+    }
+
+    @Test
+    fun `UI parses V3 schemas, supports MultiType MatchType Autogrow, and fires QuirkyUiExtension lifecycle hooks`() {
+        val client = QuirkyApiClient("http://127.0.0.1:1")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val state = GraphEditorState(client, scope)
+            val v3SchemaJson = """
+            {
+              "ImageSrc": {
+                "display_name": "Image Source",
+                "category": "test",
+                "input": { "required": {} },
+                "output": ["IMAGE"],
+                "output_name": ["image"]
+              },
+              "MaskSrc": {
+                "display_name": "Mask Source",
+                "category": "test",
+                "input": { "required": {} },
+                "output": ["MASK"],
+                "output_name": ["mask"]
+              },
+              "LatentSrc": {
+                "display_name": "Latent Source",
+                "category": "test",
+                "input": { "required": {} },
+                "output": ["LATENT"],
+                "output_name": ["latent"]
+              },
+              "V3ParityNode": {
+                "display_name": "V3 Parity",
+                "category": "test",
+                "deprecated": true,
+                "experimental": true,
+                "search_aliases": ["v3magic"],
+                "input": {
+                  "required": {
+                    "forced_int": ["INT", {"default": 5, "forceInput": true}],
+                    "default_in_str": ["STRING", {"default": "hi", "defaultInput": true, "placeholder": "Type..."}],
+                    "flag": ["BOOLEAN", {"default": true, "label_on": "Yes", "label_off": "No"}],
+                    "media": ["IMAGE,MASK", {"multi_types": ["IMAGE", "MASK"]}],
+                    "matched_in": ["*", {"match_type": "T"}]
+                  },
+                  "optional": {
+                    "items": ["COMFY_AUTOGROW_V3", {"template": {"prefix": "item_", "min": 1, "max": 4, "input": ["IMAGE"]}}]
+                  }
+                },
+                "output": ["*"],
+                "output_name": ["matched_out"],
+                "output_tooltips": ["Matched type out"],
+                "output_match_types": ["T"]
+              }
+            }
+            """.trimIndent()
+            state.schemas = client.parseObjectInfoJson(v3SchemaJson)
+            val v3Schema = state.schemas["V3ParityNode"]!!
+            assertTrue(v3Schema.deprecated)
+            assertTrue(v3Schema.experimental)
+            assertEquals(listOf("v3magic"), v3Schema.searchAliases)
+            assertEquals("Matched type out", v3Schema.outputs[0].tooltip)
+            assertEquals("T", v3Schema.outputs[0].matchGroup)
+
+            val imgSrc = state.addNode("ImageSrc", 0f, 0f)
+            val maskSrc = state.addNode("MaskSrc", 0f, 120f)
+            val latSrc = state.addNode("LatentSrc", 0f, 240f)
+            val target = state.addNode("V3ParityNode", 300f, 0f)
+
+            // forceInput appears as link input, not inline widget; defaultInput widget starts converted to input
+            assertTrue(target.inputs.any { it.name == "forced_int" })
+            assertFalse(target.widgets.any { it.name == "forced_int" })
+            assertTrue(target.widgets.first { it.name == "default_in_str" }.isConvertedToInput)
+            assertEquals("Yes", target.widgets.first { it.name == "flag" }.labelOn)
+            assertEquals("No", target.widgets.first { it.name == "flag" }.labelOff)
+
+            // MultiType accepts IMAGE and MASK, rejects LATENT
+            val mediaIdx = target.inputs.indexOfFirst { it.name == "media" }
+            assertFalse(state.connect(latSrc.id, 0, target.id, mediaIdx), "MultiType IMAGE,MASK must reject LATENT")
+            assertTrue(state.connect(imgSrc.id, 0, target.id, mediaIdx), "MultiType IMAGE,MASK must accept IMAGE")
+            assertTrue(state.connect(maskSrc.id, 0, target.id, mediaIdx), "MultiType IMAGE,MASK must accept MASK")
+
+            // MatchType propagates concrete type to matching output and resets on disconnect
+            val matchIdx = target.inputs.indexOfFirst { it.name == "matched_in" }
+            assertTrue(state.connect(imgSrc.id, 0, target.id, matchIdx))
+            assertEquals("IMAGE", target.outputs[0].type)
+            state.disconnectInput(target.id, matchIdx)
+            assertEquals("*", target.outputs[0].type)
+
+            // Autogrow expands item_0 -> adds item_1 when connected
+            val item0Idx = target.inputs.indexOfFirst { it.name == "item_0" }
+            assertTrue(item0Idx >= 0)
+            assertFalse(target.inputs.any { it.name == "item_1" })
+            assertTrue(state.connect(imgSrc.id, 0, target.id, item0Idx))
+            assertTrue(target.inputs.any { it.name == "item_1" }, "Autogrow must append item_1 once item_0 is connected")
+
+            // QuirkyUiExtension lifecycle hooks, settings, and custom WS events
+            val eventsLog = mutableListOf<String>()
+            val ext = object : ai.quirkyui.ui.ext.QuirkyUiExtension {
+                override val id: String = "test-ext"
+                override fun settings() = listOf(
+                    ai.quirkyui.ui.ext.PluginSettingSpec(
+                        id = "test.flag",
+                        label = "Flag",
+                        defaultValue = "false",
+                        onChanged = { v, _ -> eventsLog.add("setting:$v") },
+                    )
+                )
+                override fun beforeConfigureGraph(workflow: ai.quirkyui.core.LiteGraphWorkflow, state: GraphEditorState): ai.quirkyui.core.LiteGraphWorkflow {
+                    eventsLog.add("beforeConfigure")
+                    return workflow
+                }
+                override fun afterConfigureGraph(state: GraphEditorState) {
+                    eventsLog.add("afterConfigure")
+                }
+                override fun beforeQueuePrompt(prompt: ai.quirkyui.core.PromptGraph, state: GraphEditorState): ai.quirkyui.core.PromptGraph {
+                    eventsLog.add("beforeQueue")
+                    return prompt
+                }
+                override fun onNodeRemoved(node: ai.quirkyui.ui.state.UiNode, state: GraphEditorState) {
+                    eventsLog.add("removed:${node.type}")
+                }
+                override fun onWidgetChanged(node: ai.quirkyui.ui.state.UiNode, widget: ai.quirkyui.ui.state.UiWidget, oldValue: String, newValue: String, state: GraphEditorState) {
+                    eventsLog.add("widget:${widget.name}:$oldValue->$newValue")
+                }
+                override fun onCustomWsEvent(type: String, data: kotlinx.serialization.json.JsonObject, state: GraphEditorState) {
+                    eventsLog.add("ws:$type")
+                }
+            }
+            state.frontendExtensions.registerExtension(ext, owner = "test")
+            state.setPluginSetting(ext.settings().first(), "true")
+            assertEquals("true", state.getPluginSetting("test.flag"))
+            state.buildPromptGraph()
+            val flagWidget = target.widgets.first { it.name == "flag" }
+            state.notifyWidgetChanged(target, flagWidget, "true", "false")
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.add(latSrc.id)
+            state.deleteSelectedNodes()
+            state.loadLiteGraphWorkflow(state.exportLiteGraphWorkflow())
+
+            assertTrue("setting:true" in eventsLog)
+            assertTrue("beforeQueue" in eventsLog)
+            assertTrue("widget:flag:true->false" in eventsLog)
+            assertTrue("removed:LatentSrc" in eventsLog)
+            assertTrue("beforeConfigure" in eventsLog)
+            assertTrue("afterConfigure" in eventsLog)
+
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+        }
+    }
+
+    @Test
+    fun `subgraph can be renamed inline on canvas and from breadcrumb bar`() {
+        val client = QuirkyApiClient("http://127.0.0.1:8189")
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        try {
+            val state = GraphEditorState(client, scope)
+            state.loadAnimaTemplate()
+            val vaeDecode = state.nodes.first { it.type == "VAEDecode" }
+            state.selectedNodeIds.clear()
+            state.selectedNodeIds.add(vaeDecode.id)
+
+            val sgNode = checkNotNull(state.convertSelectionToSubgraph()) {
+                "Expected convertSelectionToSubgraph to create a subgraph node"
+            }
+            val sgId = sgNode.type
+            assertEquals("Subgraph 1", state.subgraphs[sgId]?.name)
+
+            // 1. Inline rename via renameNode (used by NodeInlineTitleEditor / F2 / pencil icon)
+            state.renameNode(sgNode.id, "Inpaint Encode")
+            assertEquals("Inpaint Encode", sgNode.title)
+            assertEquals("Inpaint Encode", state.subgraphs[sgId]?.name, "Inline rename must update SubgraphDefinition.name")
+
+            // Opening subgraph should show the new name in the breadcrumb bar
+            state.openSubgraph(sgId)
+            assertEquals("Inpaint Encode", state.breadcrumbs().last())
+
+            // 2. Rename from inside the subgraph breadcrumb bar
+            state.renameActiveSubgraph("Masked Latent Prep")
+            assertEquals("Masked Latent Prep", state.subgraphs[sgId]?.name)
+            assertEquals("Masked Latent Prep", state.breadcrumbs().last())
+
+            // Navigating back must reflect the updated name on the parent subgraph node
+            state.navigateToBreadcrumb(0)
+            val parentSgNode = state.nodes.first { it.type == sgId }
+            assertEquals("Masked Latent Prep", parentSgNode.title)
+
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+        }
+    }
+
+    @Test
+    fun `optional input slots are flagged across spawn, load, widget conversion, and schema sync`() {
+        val client = QuirkyApiClient("http://127.0.0.1:8189")
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        try {
+            val state = GraphEditorState(client, scope)
+            val testSchema = ai.quirkyui.ui.client.RemoteNodeSchema(
+                classType = "OptionalTestNode",
+                displayName = "Optional Test Node",
+                category = "test",
+                description = "",
+                isOutputNode = false,
+                inputs = listOf(
+                    ai.quirkyui.ui.client.RemoteInputDef(name = "image", type = "IMAGE", required = true, isWidget = false),
+                    ai.quirkyui.ui.client.RemoteInputDef(name = "mask", type = "MASK", required = false, isWidget = false),
+                    ai.quirkyui.ui.client.RemoteInputDef(name = "strength", type = "FLOAT", required = false, isWidget = true),
+                ),
+                outputs = listOf(ai.quirkyui.ui.client.RemoteOutputDef(name = "IMAGE", type = "IMAGE")),
+            )
+            state.schemas = mapOf(testSchema.classType to testSchema)
+
+            // 1. Spawn from schema
+            val spawned = state.addNode("OptionalTestNode", 100f, 100f)
+            assertFalse(spawned.inputs.first { it.name == "image" }.isOptional, "Required input must not be optional")
+            assertTrue(spawned.inputs.first { it.name == "mask" }.isOptional, "Optional link input must be marked optional")
+
+            // 2. Converting an optional widget to an input preserves optionality
+            state.convertWidgetToInput(spawned.id, "strength")
+            assertTrue(spawned.inputs.first { it.name == "strength" }.isOptional, "Converted optional widget must be marked optional")
+
+            // 3. Reload workflow BEFORE schemas are available, then sync schemas
+            val savedWf = state.exportLiteGraphWorkflow()
+            val state2 = GraphEditorState(client, scope)
+            state2.loadLiteGraphWorkflow(savedWf)
+            val loadedNode = state2.nodes.first { it.type == "OptionalTestNode" }
+            assertFalse(loadedNode.inputs.first { it.name == "mask" }.isOptional)
+            state2.schemas = mapOf(testSchema.classType to testSchema)
+            assertFalse(loadedNode.inputs.first { it.name == "image" }.isOptional)
+            assertTrue(loadedNode.inputs.first { it.name == "mask" }.isOptional, "Schema sync must mark optional inputs on loaded nodes")
+            // If strength was kept as a converted input slot, schema sync also marks it optional
+            loadedNode.inputs.firstOrNull { it.name == "strength" }?.let { assertTrue(it.isOptional) }
+
+            // 4. Render canvas with both required and optional inputs cleanly
+            val scene = ImageComposeScene(
+                width = 640,
+                height = 420,
+                density = Density(1f),
+                coroutineContext = Dispatchers.Unconfined,
+            ) {
+                MaterialTheme(colorScheme = darkColorScheme(primary = LiteGraphTheme.AccentBlue)) {
+                    Box(modifier = Modifier.fillMaxSize().background(LiteGraphTheme.CanvasBg)) {
+                        NodeGraphCanvas(state = state2, modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+            val bytes = scene.render(1_000_000L).encodeToData(EncodedImageFormat.PNG)!!.bytes
+            assertTrue(bytes.size > 500)
+            scene.close()
+
+            state2.extensionManager.close()
+            state.extensionManager.close()
+        } finally {
+            scope.cancel()
+            client.close()
+        }
+    }
 }

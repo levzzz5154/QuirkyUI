@@ -37,6 +37,12 @@ sealed class ExecutionEvent {
         val exceptionType: String,
         val traceback: List<String>,
     ) : ExecutionEvent()
+    data class CustomEvent(
+        val promptId: String,
+        val nodeId: String?,
+        val eventType: String,
+        val data: JsonObject,
+    ) : ExecutionEvent()
 }
 
 data class PromptExecutionResult(
@@ -136,11 +142,18 @@ class ExecutionEngine(
                 continue
             }
             val literalValues = LinkedHashMap<String, Any?>()
+            val connectedTypes = LinkedHashMap<String, String>()
             for ((inName, inVal) in node.inputs) {
                 if (isLinkRef(inVal)) {
                     val srcId = inVal.jsonArray[0].jsonPrimitive.content
-                    if (srcId !in prompt) {
+                    val srcSlot = inVal.jsonArray[1].jsonPrimitive.int
+                    val srcNode = prompt[srcId]
+                    if (srcNode == null) {
                         errors.add("Node $nodeId input '$inName' links to missing node '$srcId'")
+                    } else {
+                        val srcDef = registry[srcNode.classType]
+                        val srcOutType = srcDef?.outputs?.getOrNull(srcSlot)?.type ?: "*"
+                        connectedTypes[inName] = srcOutType
                     }
                 } else {
                     literalValues[inName] = decodePrimitive(inVal)
@@ -148,6 +161,12 @@ class ExecutionEngine(
             }
             def.validateInputs?.let { validator ->
                 val msg = runCatching { validator(NodeInputs(literalValues)) }.getOrElse { it.message ?: "validation failed" }
+                if (!msg.isNullOrBlank()) {
+                    errors.add("Node $nodeId (${node.classType}): $msg")
+                }
+            }
+            def.validateInputsWithTypes?.let { validator ->
+                val msg = runCatching { validator(NodeInputs(literalValues), connectedTypes) }.getOrElse { it.message ?: "validation failed" }
                 if (!msg.isNullOrBlank()) {
                     errors.add("Node $nodeId (${node.classType}): $msg")
                 }
@@ -241,6 +260,23 @@ class ExecutionEngine(
             return value
         }
 
+        fun buildExecContext(nodeId: String): NodeExecutionContext = NodeExecutionContext(
+            promptId = promptId,
+            nodeId = nodeId,
+            promptJson = promptJsonStr,
+            workflowJson = workflowJson,
+            checkCancelledFn = {
+                if (interruptRequested.get()) throw InterruptedExecutionException(nodeId)
+            },
+            progressFn = { step, total, preview ->
+                onEvent(ExecutionEvent.Progress(promptId, nodeId, step, total, preview))
+            },
+            dynPrompt = DynamicPromptView(prompt, workingPrompt),
+            customEventFn = { eventType, data ->
+                onEvent(ExecutionEvent.CustomEvent(promptId, nodeId, eventType, data))
+            },
+        )
+
         suspend fun executeNodeSingle(
             nodeId: String,
             def: NodeDefinition,
@@ -253,18 +289,7 @@ class ExecutionEngine(
                 return NodeResult(outputs = blockedOuts, ui = null)
             }
 
-            val ctx = NodeExecutionContext(
-                promptId = promptId,
-                nodeId = nodeId,
-                promptJson = promptJsonStr,
-                workflowJson = workflowJson,
-                checkCancelledFn = {
-                    if (interruptRequested.get()) throw InterruptedExecutionException(nodeId)
-                },
-                progressFn = { step, total, preview ->
-                    onEvent(ExecutionEvent.Progress(promptId, nodeId, step, total, preview))
-                },
-            )
+            val ctx = buildExecContext(nodeId)
             return def.execute(ctx, NodeInputs(resolvedInputs))
         }
 
@@ -282,16 +307,41 @@ class ExecutionEngine(
                 val def = registry[node.classType]
                     ?: error("Unknown class_type '${node.classType}' on node '$nodeId'")
 
-                val inputSpecsByName = def.inputs.associateBy { it.name }
+                val inputSpecsByName = LinkedHashMap<String, InputSpec>().apply {
+                    for (spec in def.inputs) {
+                        put(spec.name, spec)
+                        if (spec is InputSpec.DynamicCombo) {
+                            for (subList in spec.options.values) {
+                                for (sub in subList) putIfAbsent(sub.name, sub)
+                            }
+                        }
+                    }
+                }
+                val autogrowSpecs = def.inputs.filterIsInstance<InputSpec.Autogrow>()
                 val lazyInputNames = def.inputs
                     .filterIsInstance<InputSpec.Link>()
                     .filter { it.lazy }
                     .map { it.name }
                     .toSet()
+                val lazyAutogrowPrefixes = autogrowSpecs.filter { it.lazy }.map { it.prefix }
 
                 val resolvedInputs = LinkedHashMap<String, Any?>()
                 val depSignatures = LinkedHashMap<String, String>()
                 val deferredLazyLinks = LinkedHashMap<String, Pair<String, Int>>() // inputName -> (srcId, slot)
+
+                // Inject declared hidden inputs (`UNIQUE_ID`, `PROMPT`, `EXTRA_PNGINFO`, `DYNPROMPT`)
+                if (def.hiddenInputs.isNotEmpty()) {
+                    val dynView = DynamicPromptView(prompt, workingPrompt)
+                    for ((hName, hType) in def.hiddenInputs) {
+                        resolvedInputs[hName] = when (hType) {
+                            HiddenInput.UNIQUE_ID.wireName -> nodeId
+                            HiddenInput.PROMPT.wireName -> prompt
+                            HiddenInput.EXTRA_PNGINFO.wireName -> workflowJson
+                            HiddenInput.DYNPROMPT.wireName -> dynView
+                            else -> null
+                        }
+                    }
+                }
 
                 // Pass 1: Decode literals (with dynamic prompts) and evaluate non-lazy linked inputs
                 for (inName in node.inputs.keys.sorted()) {
@@ -299,7 +349,8 @@ class ExecutionEngine(
                     if (isLinkRef(rawVal)) {
                         val srcId = rawVal.jsonArray[0].jsonPrimitive.content
                         val slot = rawVal.jsonArray[1].jsonPrimitive.int
-                        if (inName in lazyInputNames && def.checkLazyStatus != null) {
+                        val isLazy = inName in lazyInputNames || lazyAutogrowPrefixes.any { inName.startsWith(it) }
+                        if (isLazy && def.checkLazyStatus != null) {
                             deferredLazyLinks[inName] = srcId to slot
                         } else {
                             val srcRes = evaluateNode(srcId)
@@ -329,20 +380,39 @@ class ExecutionEngine(
                     }
                 }
 
-                // Evaluate IS_CHANGED invalidation token (NaN = always dirty, like ComfyUI)
-                var forceUncached = false
-                val isChangedToken = def.isChanged?.let { fn ->
-                    val token = runCatching { fn(NodeInputs(resolvedInputs)) }.getOrNull()
-                    if (token is Double && token.isNaN()) {
+                // Collect V3 Autogrow prefix* slots into an ordered list under `resolvedInputs[autogrow.name]`
+                for (ag in autogrowSpecs) {
+                    val matched = resolvedInputs.entries
+                        .filter { (k, _) -> k.startsWith(ag.prefix) && k != ag.name }
+                        .sortedWith(compareBy({ it.key.removePrefix(ag.prefix).toIntOrNull() ?: Int.MAX_VALUE }, { it.key }))
+                        .map { it.value }
+                    if (matched.isNotEmpty() || ag.name !in resolvedInputs) {
+                        resolvedInputs[ag.name] = matched
+                    }
+                }
+
+                // Evaluate NOT_IDEMPOTENT & IS_CHANGED invalidation token (NaN = always dirty, like ComfyUI)
+                var forceUncached = def.notIdempotent
+                val rawChangedToken: Any? = when {
+                    def.isChangedWithContext != null -> runCatching {
+                        def.isChangedWithContext.invoke(buildExecContext(nodeId), NodeInputs(resolvedInputs))
+                    }.getOrNull()
+                    def.isChanged != null -> runCatching {
+                        def.isChanged.invoke(NodeInputs(resolvedInputs))
+                    }.getOrNull()
+                    else -> null
+                }
+                val isChangedToken = if (def.isChangedWithContext != null || def.isChanged != null) {
+                    if (rawChangedToken is Double && rawChangedToken.isNaN()) {
                         forceUncached = true
                         "NaN_${System.nanoTime()}"
-                    } else if (token is Float && token.isNaN()) {
+                    } else if (rawChangedToken is Float && rawChangedToken.isNaN()) {
                         forceUncached = true
                         "NaN_${System.nanoTime()}"
                     } else {
-                        token?.toString() ?: "null"
+                        rawChangedToken?.toString() ?: "null"
                     }
-                }
+                } else null
 
                 // Compute content signature for this node
                 val sig = buildString {

@@ -28,6 +28,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -107,6 +109,27 @@ fun ComfyLeftSidebar(
                 state.activeSidebarTab = if (state.activeSidebarTab == SidebarTab.QUEUE_HISTORY) SidebarTab.NONE else SidebarTab.QUEUE_HISTORY
             }
 
+            // Plugin-contributed custom sidebar tabs (ComfyUI `registerSidebarTab` parity)
+            @Suppress("UNUSED_VARIABLE")
+            val extRev = state.frontendExtensions.revision
+            val pluginTabs = state.frontendExtensions.sidebarTabs()
+            for (ptab in pluginTabs) {
+                val isActive = state.activeSidebarTab == SidebarTab.PLUGIN && state.activePluginSidebarTabId == ptab.id
+                SidebarRailButton(
+                    icon = ptab.icon,
+                    tooltip = ptab.tooltip,
+                    active = isActive,
+                ) {
+                    if (isActive) {
+                        state.activeSidebarTab = SidebarTab.NONE
+                        state.activePluginSidebarTabId = null
+                    } else {
+                        state.activePluginSidebarTabId = ptab.id
+                        state.activeSidebarTab = SidebarTab.PLUGIN
+                    }
+                }
+            }
+
             Spacer(Modifier.weight(1f))
 
             SidebarRailButton(
@@ -126,6 +149,43 @@ fun ComfyLeftSidebar(
             SidebarTab.CUSTOM_NODES -> CustomNodesSidebarPanel(state, viewportSize)
             SidebarTab.QUEUE_HISTORY -> HistoryDrawerOverlay(state)
             SidebarTab.SETTINGS -> SettingsSidebarPanel(state)
+            SidebarTab.PLUGIN -> {
+                val activeTab = state.frontendExtensions.sidebarTabs()
+                    .firstOrNull { it.id == state.activePluginSidebarTabId }
+                if (activeTab != null) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .width(340.dp)
+                            .fillMaxHeight()
+                            .background(LiteGraphTheme.PanelBg)
+                            .border(1.dp, LiteGraphTheme.PanelBorder)
+                            .padding(12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                activeTab.title,
+                                color = LiteGraphTheme.TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "✕",
+                                color = LiteGraphTheme.TextSecondary,
+                                modifier = Modifier.clickable {
+                                    state.activeSidebarTab = SidebarTab.NONE
+                                    state.activePluginSidebarTabId = null
+                                }.padding(4.dp),
+                            )
+                        }
+                        HorizontalDivider(color = LiteGraphTheme.PanelBorder)
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            activeTab.content(state, viewportSize)
+                        }
+                    }
+                }
+            }
             SidebarTab.NONE -> Unit
         }
     }
@@ -522,6 +582,14 @@ fun SubgraphBreadcrumbBar(
     val sg = state.activeSubgraph()
     var editingName by remember(sg?.id) { mutableStateOf(false) }
     var nameDraft by remember(sg?.id, sg?.name) { mutableStateOf(sg?.name ?: "") }
+    val nameFocusRequester = remember { FocusRequester() }
+    var nameEverFocused by remember(sg?.id, editingName) { mutableStateOf(false) }
+
+    LaunchedEffect(sg?.id, editingName) {
+        if (editingName) {
+            runCatching { nameFocusRequester.requestFocus() }
+        }
+    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -571,9 +639,12 @@ fun SubgraphBreadcrumbBar(
                         cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onFocusChanged {
-                                state.isTextInputFocused = it.isFocused
-                                if (!it.isFocused && editingName) {
+                            .focusRequester(nameFocusRequester)
+                            .onFocusChanged { fs ->
+                                state.isTextInputFocused = fs.isFocused
+                                if (fs.isFocused) {
+                                    nameEverFocused = true
+                                } else if (nameEverFocused && editingName) {
                                     if (nameDraft.isNotBlank()) state.renameActiveSubgraph(nameDraft)
                                     editingName = false
                                 }

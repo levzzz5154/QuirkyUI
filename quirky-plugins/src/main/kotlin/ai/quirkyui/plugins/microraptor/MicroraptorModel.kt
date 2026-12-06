@@ -268,6 +268,7 @@ class MicroraptorModel(
         val totalBlocks = enc + mid + dec
         val skipMid = isNegative // Path-Drop Guidance!
         var beforeMid: Tensor? = null
+        h = TransformerBlockContext.onBoundary(0, totalBlocks, h, patchSize = 1)
 
         for (i in 0 until totalBlocks) {
             if (skipMid && i in enc until (enc + mid)) continue
@@ -326,6 +327,7 @@ class MicroraptorModel(
                     cur + g2 * runSwiGlu(bp, modulatedNorm(cur, s2, b2), device)
                 }
             }
+            h = TransformerBlockContext.onBoundary(i + 1, totalBlocks, h, patchSize = 1)
         }
         beforeMid?.close()
 

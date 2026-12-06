@@ -1,13 +1,19 @@
 package ai.quirkyui.ui.ext
 
+import ai.quirkyui.core.LiteGraphWorkflow
+import ai.quirkyui.core.PromptGraph
 import ai.quirkyui.ui.state.GraphEditorState
 import ai.quirkyui.ui.state.UiNode
+import ai.quirkyui.ui.state.UiWidget
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -269,7 +275,67 @@ interface NodeUiRenderer {
 }
 
 /**
- * SPI interface for QuirkyUI frontend extensions.
+ * Custom left-sidebar tab contributed by a [QuirkyUiExtension] (ComfyUI `registerSidebarTab` parity).
+ */
+data class CustomSidebarTabSpec(
+    val id: String,
+    val tooltip: String,
+    val icon: ImageVector,
+    val title: String = tooltip,
+    val content: @Composable (state: GraphEditorState, viewportSize: IntSize) -> Unit,
+)
+
+/**
+ * Custom toolbar/action button contributed by a [QuirkyUiExtension].
+ */
+data class CustomToolbarAction(
+    val id: String,
+    val label: String,
+    val tooltip: String = label,
+    val onClick: (state: GraphEditorState) -> Unit,
+)
+
+/**
+ * Plugin-contributed setting rendered inside QuirkyUI's Settings drawer (ComfyUI `settings` extension parity).
+ */
+data class PluginSettingSpec(
+    val id: String,
+    val category: String = "Extensions",
+    val label: String,
+    val description: String = "",
+    val type: String = "BOOLEAN", // BOOLEAN, STRING, INT, FLOAT, COMBO
+    val defaultValue: String = "false",
+    val options: List<String> = emptyList(),
+    val onChanged: ((value: String, state: GraphEditorState) -> Unit)? = null,
+)
+
+/**
+ * Global keyboard shortcut contributed by a [QuirkyUiExtension] (ComfyUI `commands`/`keybindings` parity).
+ */
+data class PluginHotkeySpec(
+    val id: String,
+    val key: Key,
+    val ctrl: Boolean = false,
+    val shift: Boolean = false,
+    val alt: Boolean = false,
+    val description: String = "",
+    val handler: (state: GraphEditorState) -> Boolean,
+)
+
+/**
+ * Reusable cross-node custom widget renderer (ComfyUI `addCustomWidget` parity).
+ * Unlike [NodeUiRenderer], this can intercept specific widget types/names across *any* node class.
+ */
+interface CustomWidgetRenderer {
+    val id: String
+    fun matches(node: UiNode, widget: UiWidget): Boolean
+    fun extraHeight(node: UiNode, widget: UiWidget): Float = 0f
+    @Composable
+    fun RenderWidget(node: UiNode, widget: UiWidget, ctx: NodeRenderContext, modifier: Modifier)
+}
+
+/**
+ * SPI interface for QuirkyUI frontend extensions (native Compose equivalent of ComfyUI `app.registerExtension`).
  *
  * Custom node plugins packaged as JARs inside `custom_nodes/` can expose a frontend extension alongside
  * their backend `QuirkyPlugin` by registering the class name in:
@@ -280,6 +346,19 @@ interface QuirkyUiExtension {
     val name: String get() = id
     fun frontendNodes(): List<FrontendNodeSpec> = emptyList()
     fun nodeRenderers(): List<NodeUiRenderer> = emptyList()
+    fun sidebarTabs(): List<CustomSidebarTabSpec> = emptyList()
+    fun toolbarActions(): List<CustomToolbarAction> = emptyList()
+    fun settings(): List<PluginSettingSpec> = emptyList()
+    fun hotkeys(): List<PluginHotkeySpec> = emptyList()
+    fun customWidgets(): List<CustomWidgetRenderer> = emptyList()
     fun onLoad(registry: FrontendExtensionRegistry) {}
     fun onUnload() {}
+
+    // ---- Graph & Server Lifecycle Hooks (ComfyUI WebExtension parity) ----
+    fun beforeConfigureGraph(workflow: LiteGraphWorkflow, state: GraphEditorState): LiteGraphWorkflow = workflow
+    fun afterConfigureGraph(state: GraphEditorState) {}
+    fun beforeQueuePrompt(prompt: PromptGraph, state: GraphEditorState): PromptGraph = prompt
+    fun onNodeRemoved(node: UiNode, state: GraphEditorState) {}
+    fun onWidgetChanged(node: UiNode, widget: UiWidget, oldValue: String, newValue: String, state: GraphEditorState) {}
+    fun onCustomWsEvent(type: String, data: JsonObject, state: GraphEditorState) {}
 }

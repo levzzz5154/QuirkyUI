@@ -120,6 +120,32 @@ class FrontendExtensionRegistry {
         extensions.map { it.extension }
     }
 
+    fun sidebarTabs(): List<CustomSidebarTabSpec> = synchronized(lock) {
+        extensions.flatMap { it.extension.sidebarTabs() }
+    }
+
+    fun toolbarActions(): List<CustomToolbarAction> = synchronized(lock) {
+        extensions.flatMap { it.extension.toolbarActions() }
+    }
+
+    fun pluginSettings(): List<PluginSettingSpec> = synchronized(lock) {
+        extensions.flatMap { it.extension.settings() }
+    }
+
+    fun hotkeys(): List<PluginHotkeySpec> = synchronized(lock) {
+        extensions.flatMap { it.extension.hotkeys() }
+    }
+
+    fun customWidgetFor(node: ai.quirkyui.ui.state.UiNode, widget: ai.quirkyui.ui.state.UiWidget): CustomWidgetRenderer? =
+        synchronized(lock) {
+            for (entry in extensions) {
+                for (w in entry.extension.customWidgets()) {
+                    if (w.matches(node, widget)) return w
+                }
+            }
+            null
+        }
+
     fun virtualNodes(): List<FrontendNodeSpec> = synchronized(lock) {
         virtualNodesByType.values.toList()
     }

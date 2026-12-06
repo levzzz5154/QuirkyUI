@@ -23,6 +23,11 @@ import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.utils.io.toByteArray
 import io.ktor.websocket.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -111,6 +116,21 @@ class QuirkyServer(
 
     val engine = ExecutionEngine(registry)
     val queue = PromptQueue(engine, broadcaster)
+    private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val wsBridge = object : PluginWsBridge {
+        override suspend fun sendJson(type: String, data: JsonObject, targetClientId: String?) {
+            broadcaster.sendJson(type, data, targetClientId)
+        }
+
+        override fun sendJsonAsync(type: String, data: JsonObject, targetClientId: String?) {
+            serverScope.launch { broadcaster.sendJson(type, data, targetClientId) }
+        }
+    }
+
+    init {
+        PluginServerRegistry.setWsBridge(wsBridge)
+    }
 
     val userDir: File = File(FolderPaths.quirkyRootDir, "user/default").also { it.mkdirs() }
     val workflowsDir: File = File(userDir, "workflows").also { it.mkdirs() }
@@ -166,6 +186,8 @@ class QuirkyServer(
     }
 
     override fun close() {
+        PluginServerRegistry.setWsBridge(null)
+        serverScope.cancel()
         serverEngine?.stop(500, 1500)
         serverEngine = null
         queue.close()
@@ -484,6 +506,46 @@ class QuirkyServer(
                             buildJsonObject { put("deleted", safe) }.toString(),
                             ContentType.Application.Json,
                         )
+                    }
+
+                    // ---- Dynamic Custom Plugin HTTP Routes (PromptServer.instance.routes parity) ----
+                    route("{...}") {
+                        handle {
+                            val rawPath = call.request.path()
+                            val method = call.request.httpMethod.value
+                            val matched = PluginServerRegistry.matchRoute(method, rawPath)
+                                ?: if (rawPath.startsWith("/api/")) {
+                                    PluginServerRegistry.matchRoute(method, rawPath.removePrefix("/api"))
+                                } else null
+                            if (matched == null) {
+                                call.respond(HttpStatusCode.NotFound, """{"error":"Not found"}""")
+                                return@handle
+                            }
+                            val (entry, pathParams) = matched
+                            val queryMap = LinkedHashMap<String, List<String>>()
+                            call.request.queryParameters.forEach { k, v -> queryMap[k] = v }
+                            val headerMap = LinkedHashMap<String, String>()
+                            call.request.headers.forEach { k, v -> headerMap[k] = v.joinToString(", ") }
+                            val bodyBytes = if (method in setOf("POST", "PUT", "PATCH")) {
+                                runCatching { call.receive<ByteArray>() }.getOrDefault(ByteArray(0))
+                            } else ByteArray(0)
+                            val req = PluginHttpRequest(
+                                method = method,
+                                path = rawPath,
+                                pathParams = pathParams,
+                                queryParams = queryMap,
+                                headers = headerMap,
+                                bodyBytes = bodyBytes,
+                            )
+                            val resp = runCatching { entry.handler(req) }.getOrElse { err ->
+                                PluginHttpResponse.error(err.message ?: err.javaClass.simpleName, status = 500)
+                            }
+                            for ((hk, hv) in resp.headers) {
+                                call.response.headers.append(hk, hv)
+                            }
+                            val ct = runCatching { ContentType.parse(resp.contentType) }.getOrDefault(ContentType.Application.Json)
+                            call.respondBytes(resp.bodyBytes, contentType = ct, status = HttpStatusCode.fromValue(resp.status))
+                        }
                     }
                 }
             }

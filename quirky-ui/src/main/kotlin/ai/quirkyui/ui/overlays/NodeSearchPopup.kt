@@ -216,15 +216,17 @@ fun NodeSearchPopupCard(
         val sc = entry.schema ?: return -1
         return if (link.isFromOutput) {
             when {
-                sc.linkInputs().any { it.type == link.type } -> 0
+                sc.linkInputs().any { inp ->
+                    inp.type == link.type || inp.allowedTypes.any { it.equals(link.type, ignoreCase = true) }
+                } -> 0
                 sc.widgetInputs().any { it.type == link.type } -> 1
-                sc.linkInputs().any { it.type == "*" } -> 2
+                sc.linkInputs().any { it.type == "*" || it.matchGroup != null } -> 2
                 else -> -1
             }
         } else {
             when {
                 sc.outputs.any { it.type == link.type } -> 0
-                sc.outputs.any { it.type == "*" } -> 2
+                sc.outputs.any { it.type == "*" || it.matchGroup != null } -> 2
                 else -> -1
             }
         }
@@ -247,7 +249,8 @@ fun NodeSearchPopupCard(
             if (q.isEmpty()) true
             else e.displayName.contains(q, ignoreCase = true) ||
                 e.classType.contains(q, ignoreCase = true) ||
-                e.category.contains(q, ignoreCase = true)
+                e.category.contains(q, ignoreCase = true) ||
+                e.schema?.searchAliases?.any { it.contains(q, ignoreCase = true) } == true
         }
         if (q.isEmpty()) {
             if (filterByPendingLink && pendingLink != null) {

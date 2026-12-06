@@ -83,15 +83,22 @@ class Krea2Model(
         x.float32().rmsNorm(w, 1e-5).to(dtype = x.dtype)
     }
 
-    /** Flux `timestep_embedding(t, dim=256, max_period=10000, time_factor=1000.0)` -> `[B, 1, tdim]`. */
-    private fun timestepEmbedding(tVal: Float, batchSize: Int, device: Device): Tensor = tensorScope {
+    private val timestepFreqsCache = java.util.concurrent.ConcurrentHashMap<Device, Tensor>()
+
+    private fun getTimestepFreqs(device: Device): Tensor = timestepFreqsCache.computeIfAbsent(device) { dev ->
         val half = tdim / 2
-        val scaledT = tVal * 1000.0f
         val freqs = FloatArray(half) { i ->
             exp(-ln(10000.0) * i.toDouble() / half.toDouble()).toFloat()
         }
-        val ts = Tensor.fromFloatArray(FloatArray(batchSize) { scaledT }, batchSize.toLong(), 1L).to(device)
-        val fr = Tensor.fromFloatArray(freqs, 1L, half.toLong()).to(device)
+        untrackedScope { Tensor.fromFloatArray(freqs, 1L, half.toLong()).to(dev) }
+    }
+
+    /** Flux `timestep_embedding(t, dim=256, max_period=10000, time_factor=1000.0)` -> `[B, 1, tdim]`. */
+    private fun timestepEmbedding(tVal: Float, batchSize: Int, device: Device): Tensor = tensorScope {
+        val scaledT = tVal * 1000.0f
+        val ts = CudaGraphCaptureContext.scalarTimestepOnGpu(batchSize, scale = 1000.0)
+            ?: Tensor.fromFloatArray(FloatArray(batchSize) { scaledT }, batchSize.toLong(), 1L).to(device)
+        val fr = getTimestepFreqs(device)
         val args = ts * fr
         Tensor.cat(listOf(args.cos(), args.sin()), dim = -1).unsqueeze(1).to(dtype = computeDtype)
     }
@@ -375,6 +382,7 @@ class Krea2Model(
         val (ropeCos, ropeSin) = buildFluxRope3D(pos0, pos1, pos2, device)
 
         // 5. 28 Single-Stream Transformer Blocks with automatic comfy-aimdo VBAR per-layer streaming!
+        combined = TransformerBlockContext.onBoundary(0, layers, combined, tokenStart = txtLen, tokenEnd = txtLen + imgTokens, patchSize = patch)
         for (i in 0 until layers) {
             val bp = "blocks.$i"
             val nextCombined = weights.withLayerOnDevice("$bp.", device) {
@@ -425,7 +433,7 @@ class Krea2Model(
                 }
             }
             release(combined)
-            combined = nextCombined
+            combined = TransformerBlockContext.onBoundary(i + 1, layers, nextCombined, tokenStart = txtLen, tokenEnd = txtLen + imgTokens, patchSize = patch)
         }
 
         // 6. LastLayer: SimpleModulation -> RMSNorm -> Linear -> unpatchify image tokens

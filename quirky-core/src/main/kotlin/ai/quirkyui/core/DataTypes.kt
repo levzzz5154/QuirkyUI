@@ -47,9 +47,105 @@ data class ImageBatch(
 data class ConditioningEntry(
     val cond: Tensor,
     val metadata: Map<String, Any?> = emptyMap(),
-)
+) {
+    /** Returns any attached [ControlNetHint] chain on this conditioning entry. */
+    @Suppress("UNCHECKED_CAST")
+    val controls: List<ControlNetHint>
+        get() = when (val c = metadata["control"]) {
+            is ControlNetHint -> listOf(c)
+            is List<*> -> c.filterIsInstance<ControlNetHint>()
+            else -> emptyList()
+        }
+
+    fun withControl(hint: ControlNetHint): ConditioningEntry =
+        copy(metadata = metadata + ("control" to (controls + hint)))
+}
 
 typealias Conditioning = List<ConditioningEntry>
+
+/**
+ * ComfyUI standard AUDIO payload: `waveform` shape `[B, C, T]` float32 in `[-1, 1]` + `sampleRate` (Hz).
+ */
+data class AudioData(
+    val waveform: Tensor,
+    val sampleRate: Int = 44100,
+) : CacheableResource {
+    override val isCacheValid: Boolean get() = !waveform.isClosed
+    val batchSize: Int get() = if (waveform.ndim >= 3) waveform.size(0).toInt() else 1
+    val channels: Int get() = if (waveform.ndim >= 3) waveform.size(1).toInt() else if (waveform.ndim == 2) waveform.size(0).toInt() else 1
+    val numSamples: Int get() = waveform.size(waveform.ndim - 1).toInt()
+}
+
+/**
+ * ComfyUI standard VIDEO payload: `frames` `[F, H, W, C]` or `[B, F, H, W, C]` float32 in `[0, 1]`,
+ * frame rate `fps`, and optional synchronized [AudioData].
+ */
+data class VideoData(
+    val frames: Tensor,
+    val fps: Double = 24.0,
+    val audio: AudioData? = null,
+) : CacheableResource {
+    override val isCacheValid: Boolean get() = !frames.isClosed && (audio == null || audio.isCacheValid)
+    val frameCount: Int get() = if (frames.ndim == 5) frames.size(1).toInt() else frames.size(0).toInt()
+}
+
+/**
+ * ComfyUI standard 3D MESH payload: `vertices` `[V, 3]` float32, `faces` `[F, 3]` int32/int64,
+ * plus optional vertex normals, UVs, and arbitrary metadata.
+ */
+data class MeshData(
+    val vertices: Tensor,
+    val faces: Tensor,
+    val normals: Tensor? = null,
+    val uvs: Tensor? = null,
+    val metadata: Map<String, Any?> = emptyMap(),
+) : CacheableResource {
+    override val isCacheValid: Boolean
+        get() = !vertices.isClosed && !faces.isClosed && normals?.isClosed != true && uvs?.isClosed != true
+}
+
+/**
+ * ComfyUI-compatible ControlNet / adapter hint entry attached to `ConditioningEntry.metadata["control"]`.
+ * Evaluated automatically during model forward passes via `BlockPatchContext` / `ControlNetHint.applyFn`.
+ */
+data class ControlNetHint(
+    val name: String,
+    val strength: Float = 1.0f,
+    val startPercent: Float = 0.0f,
+    val endPercent: Float = 1.0f,
+    val hintTensor: Tensor? = null,
+    val metadata: Map<String, Any?> = emptyMap(),
+    val applyFn: ((hidden: Tensor, sigma: Float, blockType: String, blockIndex: Int) -> Tensor?)? = null,
+) : CacheableResource {
+    override val isCacheValid: Boolean get() = hintTensor?.isClosed != true
+}
+
+/** Generic core vision-encoder output payload (for custom `CLIP_VISION_OUTPUT` / SigLIP / Redux nodes). */
+data class VisionEncoderOutput(
+    val imageEmbeds: Tensor,
+    val penultimateHiddenStates: Tensor? = null,
+    val pooledOutput: Tensor? = null,
+) : CacheableResource {
+    override val isCacheValid: Boolean
+        get() = !imageEmbeds.isClosed && penultimateHiddenStates?.isClosed != true && pooledOutput?.isClosed != true
+}
+
+/** Generic core vision-encoder interface for custom vision encoders (`CLIP_VISION` / SigLIP). */
+interface VisionEncoderModel : CacheableResource {
+    val name: String
+    fun encodeImage(image: ImageBatch, crop: Boolean = true): VisionEncoderOutput
+}
+
+/** ComfyUI standard `STYLE_MODEL` interface (e.g. Redux / IP-Adapter style conditioning). */
+interface StyleModel : CacheableResource {
+    val name: String
+    fun applyStyle(
+        conditioning: Conditioning,
+        visionOutput: VisionEncoderOutput,
+        strength: Float = 1.0f,
+        strengthType: String = "multiply",
+    ): Conditioning
+}
 
 data class SavedImageRef(
     val filename: String,

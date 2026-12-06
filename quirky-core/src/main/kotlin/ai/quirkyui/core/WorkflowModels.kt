@@ -239,7 +239,8 @@ object WorkflowJson {
                     is InputSpec.StringInput -> JsonPrimitive(spec.default)
                     is InputSpec.BoolInput -> JsonPrimitive(spec.default)
                     is InputSpec.ComboInput -> (spec.default ?: spec.options.firstOrNull())?.let(::JsonPrimitive)
-                    is InputSpec.Link -> null
+                    is InputSpec.DynamicCombo -> (spec.default ?: spec.options.keys.firstOrNull())?.let(::JsonPrimitive)
+                    is InputSpec.Link, is InputSpec.Autogrow -> null
                 }
                 WidgetSpecInfo(
                     name = spec.name,

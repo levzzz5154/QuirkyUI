@@ -2,6 +2,7 @@ package ai.quirkyui.models.samplers
 
 import ai.quirkyui.core.CacheableResource
 import ai.quirkyui.core.Conditioning
+import ai.quirkyui.core.ControlNetHint
 import ai.quirkyui.core.ImageBatch
 import ai.quirkyui.torch.*
 import kotlinx.serialization.json.*
@@ -94,6 +95,9 @@ class WeightStore(
         streamingVbar = null
     }
 
+    val isStreamingActive: Boolean
+        get() = streamingVbar != null || currentDevice.isCpu
+
     val isQuantized: Boolean
         get() = quantConfigs.isNotEmpty() || ggufQuantSpecs.isNotEmpty() || tensors.values.any {
             !it.isClosed && (it.dtype == DType.INT8 || it.dtype == DType.FLOAT8_E4M3FN || it.dtype == DType.FLOAT8_E5M2)
@@ -135,6 +139,17 @@ class WeightStore(
     fun linear(layerPrefix: String, x: Tensor, device: Device, outDtype: DType = x.dtype, inputAct: Int = 0): Tensor {
         val hook = linearInputHookLocal.get()
         val xEff = if (hook != null) hook(layerPrefix, x, device) else x
+        val dispatchListener = TensorDispatchContext.currentOrNull()
+        val result = if (dispatchListener != null) {
+            TensorDispatchContext.withoutListener { linearImpl(layerPrefix, xEff, device, outDtype, inputAct) }
+        } else {
+            linearImpl(layerPrefix, xEff, device, outDtype, inputAct)
+        }
+        dispatchListener?.onCustomLinear(this, layerPrefix, xEff, result, device, inputAct)
+        return result
+    }
+
+    private fun linearImpl(layerPrefix: String, xEff: Tensor, device: Device, outDtype: DType, inputAct: Int): Tensor {
         val wKey = "$layerPrefix.weight"
         val bKey = "$layerPrefix.bias"
         val w = this[wKey]
@@ -291,15 +306,36 @@ class WeightStore(
         }
 
         if (allInt8Same) {
-            return x.int8LinearMulti(
-                qWeights = qWeights,
-                weightScales = wScales,
-                biases = biases,
-                convrot = firstConvrot,
-                convrotGroupSize = firstGroupSize,
-                outDtype = outDtype,
-                inputAct = inputAct,
-            )
+            val dispatchListener = TensorDispatchContext.currentOrNull()
+            val outs = if (dispatchListener != null) {
+                TensorDispatchContext.withoutListener {
+                    x.int8LinearMulti(
+                        qWeights = qWeights,
+                        weightScales = wScales,
+                        biases = biases,
+                        convrot = firstConvrot,
+                        convrotGroupSize = firstGroupSize,
+                        outDtype = outDtype,
+                        inputAct = inputAct,
+                    )
+                }
+            } else {
+                x.int8LinearMulti(
+                    qWeights = qWeights,
+                    weightScales = wScales,
+                    biases = biases,
+                    convrot = firstConvrot,
+                    convrotGroupSize = firstGroupSize,
+                    outDtype = outDtype,
+                    inputAct = inputAct,
+                )
+            }
+            if (dispatchListener != null) {
+                for (i in layerPrefixes.indices) {
+                    dispatchListener.onCustomLinear(this, layerPrefixes[i], x, outs[i], device, inputAct)
+                }
+            }
+            return outs
         }
         return layerPrefixes.map { linear(it, x, device, outDtype, inputAct) }
     }
@@ -955,8 +991,32 @@ interface TextEncoderModel : CacheableResource {
     fun releaseWeights() { weightStore?.close() }
     fun encode(prompt: String, extraOptions: Map<String, Any?> = emptyMap()): Conditioning
     fun withWeightStore(newWeights: WeightStore, suffix: String = "+LoRA"): TextEncoderModel? = null
+    /** Non-destructively stacks LoRA/dense weight patches onto this text encoder (ComfyUI `CLIP.add_patches` parity). */
+    fun withWeightPatches(extraAdapters: Map<String, List<LoraAdapter>>, suffix: String = "+patch"): TextEncoderModel? =
+        weightStore?.withLoraAdapters(extraAdapters, suffix)?.let { withWeightStore(it, suffix) }
+    /** Wraps [encode] cleanly (e.g. prompt preprocessing, embedding steering, textual inversion). */
+    fun withForwardWrapper(
+        wrapper: (prompt: String, extraOptions: Map<String, Any?>, next: (String, Map<String, Any?>) -> Conditioning) -> Conditioning,
+    ): TextEncoderModel = WrappedTextEncoderModel(this, wrapper)
     /** Returns a shallow clone configured with ComfyUI CLIP-skip `stopAtLayer` (e.g. `-1`, `-2`, `-3`). */
     fun withClipSkip(stopAtLayer: Int): TextEncoderModel = this
+}
+
+private class WrappedTextEncoderModel(
+    private val delegate: TextEncoderModel,
+    private val wrapper: (String, Map<String, Any?>, (String, Map<String, Any?>) -> Conditioning) -> Conditioning,
+) : TextEncoderModel {
+    override val name: String get() = delegate.name
+    override val weightStore: WeightStore? get() = delegate.weightStore
+    override val isClosed: Boolean get() = delegate.isClosed
+    override val isCacheValid: Boolean get() = delegate.isCacheValid
+    override fun releaseWeights() = delegate.releaseWeights()
+    override fun encode(prompt: String, extraOptions: Map<String, Any?>): Conditioning =
+        wrapper(prompt, extraOptions) { p, opts -> delegate.encode(p, opts) }
+    override fun withWeightStore(newWeights: WeightStore, suffix: String): TextEncoderModel? =
+        delegate.withWeightStore(newWeights, suffix)?.let { WrappedTextEncoderModel(it, wrapper) }
+    override fun withClipSkip(stopAtLayer: Int): TextEncoderModel =
+        WrappedTextEncoderModel(delegate.withClipSkip(stopAtLayer), wrapper)
 }
 
 interface VaeModel : CacheableResource {
@@ -972,6 +1032,36 @@ interface VaeModel : CacheableResource {
 
     /** Decodes latent to unclamped float32 `[B, H, W, C]` tensor (for HDR workflows). Defaults to `[0, 1]` `decode`. */
     fun decodeRaw(latent: Tensor): Tensor = decode(latent).tensor
+
+    fun withWeightStore(newWeights: WeightStore, suffix: String = "+LoRA"): VaeModel? = null
+    fun withWeightPatches(extraAdapters: Map<String, List<LoraAdapter>>, suffix: String = "+patch"): VaeModel? =
+        weightStore?.withLoraAdapters(extraAdapters, suffix)?.let { withWeightStore(it, suffix) }
+    fun withDecodeWrapper(wrapper: (latent: Tensor, next: (Tensor) -> ImageBatch) -> ImageBatch): VaeModel =
+        WrappedVaeModel(this, decodeWrapper = wrapper)
+    fun withEncodeWrapper(wrapper: (image: ImageBatch, next: (ImageBatch) -> Tensor) -> Tensor): VaeModel =
+        WrappedVaeModel(this, encodeWrapper = wrapper)
+}
+
+private class WrappedVaeModel(
+    private val delegate: VaeModel,
+    private val decodeWrapper: ((Tensor, (Tensor) -> ImageBatch) -> ImageBatch)? = null,
+    private val encodeWrapper: ((ImageBatch, (ImageBatch) -> Tensor) -> Tensor)? = null,
+) : VaeModel {
+    override val name: String get() = delegate.name
+    override val spatialDownscaleRatio: Int get() = delegate.spatialDownscaleRatio
+    override val latentChannels: Int get() = delegate.latentChannels
+    override val weightStore: WeightStore? get() = delegate.weightStore
+    override val isClosed: Boolean get() = delegate.isClosed
+    override val isCacheValid: Boolean get() = delegate.isCacheValid
+    override fun releaseWeights() = delegate.releaseWeights()
+    override fun decode(latent: Tensor): ImageBatch =
+        decodeWrapper?.invoke(latent) { delegate.decode(it) } ?: delegate.decode(latent)
+    override fun encode(image: ImageBatch): Tensor =
+        encodeWrapper?.invoke(image) { delegate.encode(it) } ?: delegate.encode(image)
+    override fun decodeRaw(latent: Tensor): Tensor =
+        decodeWrapper?.invoke(latent) { delegate.decode(it) }?.tensor ?: delegate.decodeRaw(latent)
+    override fun withWeightStore(newWeights: WeightStore, suffix: String): VaeModel? =
+        delegate.withWeightStore(newWeights, suffix)?.let { WrappedVaeModel(it, decodeWrapper, encodeWrapper) }
 }
 
 /** Context passed to a ComfyUI-compatible custom CFG function (`set_model_sampler_cfg_function`). */
@@ -1009,6 +1099,260 @@ data class PostCfgPatchContext(
 /** Post-processes the denoised prediction after CFG. Returns updated denoised x0. */
 typealias PostCfgPatch = (PostCfgPatchContext) -> Tensor
 
+/** Context passed to a post-step latent patch (runs at step end on `nextX` at `sigmaNext`, e.g. ProbFormer refinement). */
+data class PostStepPatchContext(
+    val latent: Tensor,
+    val stepIndex: Int,
+    val totalSteps: Int,
+    val sigma: Float,
+    val sigmaNext: Float,
+    val seed: Long,
+    val positive: Conditioning,
+    val negative: Conditioning?,
+    val cfgScale: Float,
+    val device: Device,
+    val model: DiffusionModel,
+    val predictDenoisedFn: (curX: Tensor, sigma: Float, stepIndex: Int, totalSteps: Int) -> Tensor,
+)
+
+/** Post-processes the noisy latent `nextX` at the end of a sampling step (at noise level `sigmaNext`). */
+typealias PostStepPatch = (PostStepPatchContext) -> Tensor
+
+/**
+ * ComfyUI `ModelPatcher` block/layer hook targets (equivalent to `set_model_input_block_patch`,
+ * `set_model_middle_block_patch`, `set_model_output_block_patch`, `set_model_attn1_patch`,
+ * `set_model_attn2_patch`, `set_model_double_block_patch`, `set_model_single_block_patch`, etc.).
+ */
+enum class ModelPatchType {
+    INPUT_BLOCK,
+    MIDDLE_BLOCK,
+    OUTPUT_BLOCK,
+    DOUBLE_BLOCK,
+    SINGLE_BLOCK,
+    ATTN1,
+    ATTN2,
+    ATTN1_OUTPUT,
+    BLOCK_BOUNDARY,
+}
+
+data class BlockPatchContext(
+    val patchType: ModelPatchType,
+    val blockIndex: Int,
+    val totalBlocks: Int,
+    val layerName: String,
+    val hidden: Tensor,
+    val sigma: Float,
+    val isNegative: Boolean,
+    val tokenStart: Long = 0L,
+    val tokenEnd: Long = -1L,
+    val patchSize: Int = 1,
+    val transformerOptions: Map<String, Any?> = emptyMap(),
+)
+
+typealias BlockPatch = (BlockPatchContext) -> Tensor
+
+data class BlockPatchEntry(
+    val patchType: ModelPatchType,
+    val blockIndex: Int? = null, // null = all blocks of this patchType
+    val patch: BlockPatch,
+)
+
+/**
+ * Thread-local carrier for `model_options` / `transformer_options`, chainable [BlockPatchEntry] hooks,
+ * and active [ControlNetHint]s during `DiffusionModel.forward(...)` — zero overhead when unused.
+ */
+object ModelOptionsContext {
+    private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val optionsLocal = ThreadLocal<Map<String, Any?>>()
+    private val blockPatchesLocal = ThreadLocal<List<BlockPatchEntry>>()
+    private val controlsLocal = ThreadLocal<List<ControlNetHint>>()
+    private val sigmaLocal = ThreadLocal<Float>()
+    private val isNegLocal = ThreadLocal<Boolean>()
+
+    val hasActivePatches: Boolean get() = activeCount.get() > 0
+    val hasActiveControls: Boolean get() = !controlsLocal.get().isNullOrEmpty()
+    val currentModelOptions: Map<String, Any?> get() = optionsLocal.get() ?: emptyMap()
+
+    @Suppress("UNCHECKED_CAST")
+    val currentTransformerOptions: Map<String, Any?>
+        get() = (optionsLocal.get()?.get("transformer_options") as? Map<String, Any?>) ?: emptyMap()
+
+    fun <T> withForwardState(
+        modelOptions: Map<String, Any?>,
+        blockPatches: List<BlockPatchEntry>,
+        controls: List<ControlNetHint>,
+        sigma: Float,
+        isNegative: Boolean,
+        block: () -> T,
+    ): T {
+        val prevOpts = optionsLocal.get()
+        val prevPatches = blockPatchesLocal.get()
+        val prevControls = controlsLocal.get()
+        val prevSigma = sigmaLocal.get()
+        val prevNeg = isNegLocal.get()
+
+        val mergedOpts = if (prevOpts.isNullOrEmpty()) modelOptions
+        else if (modelOptions.isEmpty()) prevOpts
+        else LinkedHashMap<String, Any?>(prevOpts).apply {
+            for ((k, v) in modelOptions) {
+                if (k == "transformer_options" && v is Map<*, *> && this[k] is Map<*, *>) {
+                    @Suppress("UNCHECKED_CAST")
+                    put(k, (this[k] as Map<String, Any?>) + (v as Map<String, Any?>))
+                } else {
+                    put(k, v)
+                }
+            }
+        }
+        val mergedPatches = if (prevPatches.isNullOrEmpty()) blockPatches
+        else if (blockPatches.isEmpty()) prevPatches
+        else prevPatches + blockPatches
+        val mergedControls = if (prevControls.isNullOrEmpty()) controls
+        else if (controls.isEmpty()) prevControls
+        else prevControls + controls
+
+        val hadActive = !prevPatches.isNullOrEmpty() || !prevControls.isNullOrEmpty()
+        val nowActive = mergedPatches.isNotEmpty() || mergedControls.isNotEmpty()
+        if (!hadActive && nowActive) activeCount.incrementAndGet()
+        else if (hadActive && !nowActive) activeCount.decrementAndGet()
+
+        optionsLocal.set(mergedOpts)
+        blockPatchesLocal.set(mergedPatches)
+        controlsLocal.set(mergedControls)
+        sigmaLocal.set(sigma)
+        isNegLocal.set(isNegative)
+        return try {
+            block()
+        } finally {
+            optionsLocal.set(prevOpts)
+            blockPatchesLocal.set(prevPatches)
+            controlsLocal.set(prevControls)
+            sigmaLocal.set(prevSigma)
+            isNegLocal.set(prevNeg)
+            if (!hadActive && nowActive) activeCount.decrementAndGet()
+            else if (hadActive && !nowActive) activeCount.incrementAndGet()
+        }
+    }
+
+    /** Applies all matching [BlockPatchEntry] hooks and [ControlNetHint]s at a block/layer site. */
+    fun applyBlockPatches(
+        patchType: ModelPatchType,
+        blockIndex: Int,
+        totalBlocks: Int,
+        hidden: Tensor,
+        layerName: String = "${patchType.name.lowercase()}.$blockIndex",
+        tokenStart: Long = 0L,
+        tokenEnd: Long = -1L,
+        patchSize: Int = 1,
+    ): Tensor {
+        if (activeCount.get() == 0) return hidden
+        var cur = hidden
+        val sigma = sigmaLocal.get() ?: 0f
+        val isNeg = isNegLocal.get() ?: false
+        val tOpts = currentTransformerOptions
+        val patches = blockPatchesLocal.get()
+        if (!patches.isNullOrEmpty()) {
+            for (entry in patches) {
+                if (entry.patchType == patchType && (entry.blockIndex == null || entry.blockIndex == blockIndex)) {
+                    cur = entry.patch(
+                        BlockPatchContext(
+                            patchType = patchType,
+                            blockIndex = blockIndex,
+                            totalBlocks = totalBlocks,
+                            layerName = layerName,
+                            hidden = cur,
+                            sigma = sigma,
+                            isNegative = isNeg,
+                            tokenStart = tokenStart,
+                            tokenEnd = tokenEnd,
+                            patchSize = patchSize,
+                            transformerOptions = tOpts,
+                        )
+                    )
+                }
+            }
+        }
+        val controls = controlsLocal.get()
+        if (!controls.isNullOrEmpty()) {
+            for (hint in controls) {
+                val fn = hint.applyFn ?: continue
+                val delta = fn(cur, sigma, patchType.name.lowercase(), blockIndex)
+                if (delta != null && delta !== cur) {
+                    cur = cur + delta * hint.strength.toDouble()
+                }
+            }
+        }
+        return cur
+    }
+}
+
+/**
+ * Generic observer invoked at Transformer block boundaries (`completedBlocks = 0..totalBlocks`).
+ * Enables training-free extensions (ProbFormer, TeaCache, activation steering, block patches, ControlNet)
+ * with zero duplicated model code.
+ */
+fun interface TransformerBlockHook {
+    fun onBoundary(
+        completedBlocks: Int,
+        totalBlocks: Int,
+        hidden: Tensor,
+        tokenStart: Long,
+        tokenEnd: Long,
+        patchSize: Int,
+    ): Tensor
+}
+
+object TransformerBlockContext {
+    private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val local = ThreadLocal<TransformerBlockHook?>()
+
+    val hasActiveHook: Boolean get() = activeCount.get() > 0 || ModelOptionsContext.hasActivePatches
+
+    fun onBoundary(
+        completedBlocks: Int,
+        totalBlocks: Int,
+        hidden: Tensor,
+        tokenStart: Long = 0L,
+        tokenEnd: Long = -1L,
+        patchSize: Int = 1,
+    ): Tensor {
+        var cur = hidden
+        if (activeCount.get() > 0) {
+            val hook = local.get()
+            if (hook != null) {
+                cur = hook.onBoundary(completedBlocks, totalBlocks, cur, tokenStart, tokenEnd, patchSize)
+            }
+        }
+        if (ModelOptionsContext.hasActivePatches) {
+            cur = ModelOptionsContext.applyBlockPatches(
+                patchType = ModelPatchType.BLOCK_BOUNDARY,
+                blockIndex = completedBlocks,
+                totalBlocks = totalBlocks,
+                hidden = cur,
+                layerName = "block.$completedBlocks",
+                tokenStart = tokenStart,
+                tokenEnd = tokenEnd,
+                patchSize = patchSize,
+            )
+        }
+        return cur
+    }
+
+    fun <T> withHook(hook: TransformerBlockHook?, block: () -> T): T {
+        val prev = local.get()
+        if (prev === hook) return block()
+        if (prev == null && hook != null) activeCount.incrementAndGet()
+        else if (prev != null && hook == null) activeCount.decrementAndGet()
+        local.set(hook)
+        return try {
+            block()
+        } finally {
+            local.set(prev)
+            if (prev == null && hook != null) activeCount.decrementAndGet()
+            else if (prev != null && hook == null) activeCount.incrementAndGet()
+        }
+    }
+}
+
 /** Wraps `DiffusionModel.forward(...)` (equivalent to ComfyUI `set_model_unet_function_wrapper` / `WrappersMP.DIFFUSION_MODEL`). */
 typealias ForwardWrapper = (
     x: Tensor,
@@ -1027,6 +1371,9 @@ interface DiffusionModel : CacheableResource {
     val cfgRescaleMultiplier: Float get() = 0f
     val cfgPatch: CfgPatch? get() = null
     val postCfgPatches: List<PostCfgPatch> get() = emptyList()
+    val postStepPatches: List<PostStepPatch> get() = emptyList()
+    val blockPatches: List<BlockPatchEntry> get() = emptyList()
+    val modelOptions: Map<String, Any?> get() = emptyMap()
     val weightStore: WeightStore? get() = null
     val isClosed: Boolean get() = weightStore?.isClosed == true
     override val isCacheValid: Boolean get() = !isClosed
@@ -1052,10 +1399,26 @@ interface DiffusionModel : CacheableResource {
         PatchedDiffusionModel(this, customCfgPatch = patch)
     fun withPostCfgPatch(patch: PostCfgPatch): DiffusionModel =
         PatchedDiffusionModel(this, extraPostCfgPatch = patch)
+    fun withPostStepPatch(patch: PostStepPatch): DiffusionModel =
+        PatchedDiffusionModel(this, extraPostStepPatch = patch)
     fun withForwardWrapper(wrapper: ForwardWrapper): DiffusionModel =
         PatchedDiffusionModel(this, forwardWrapper = wrapper)
     fun withAttentionHook(hook: AttentionHook): DiffusionModel =
         PatchedDiffusionModel(this, attentionHook = hook)
+    fun withBlockPatch(
+        patchType: ModelPatchType,
+        blockIndex: Int? = null,
+        patch: BlockPatch,
+    ): DiffusionModel = PatchedDiffusionModel(
+        this,
+        extraBlockPatches = listOf(BlockPatchEntry(patchType, blockIndex, patch)),
+    )
+    fun withModelOption(key: String, value: Any?): DiffusionModel =
+        PatchedDiffusionModel(this, extraModelOptions = mapOf(key to value))
+    fun withTransformerOption(key: String, value: Any?): DiffusionModel =
+        PatchedDiffusionModel(this, extraModelOptions = mapOf("transformer_options" to mapOf(key to value)))
+    fun withWeightPatches(extraAdapters: Map<String, List<LoraAdapter>>, suffix: String = "+patch"): DiffusionModel? =
+        weightStore?.withLoraAdapters(extraAdapters, suffix)?.let { withWeightStore(it, suffix) }
     fun withWeightStore(newWeights: WeightStore, suffix: String = "+LoRA"): DiffusionModel? = null
 
     /** Returns the innermost concrete model beneath any sampling/CFG/wrapper decorators. */
@@ -1070,9 +1433,21 @@ class PatchedDiffusionModel(
     val delegate: DiffusionModel,
     private val customCfgPatch: CfgPatch? = null,
     private val extraPostCfgPatch: PostCfgPatch? = null,
+    private val extraPostStepPatch: PostStepPatch? = null,
     private val forwardWrapper: ForwardWrapper? = null,
     private val attentionHook: AttentionHook? = null,
+    private val extraBlockPatches: List<BlockPatchEntry> = emptyList(),
+    private val extraModelOptions: Map<String, Any?> = emptyMap(),
 ) : DiffusionModel {
+    constructor(
+        delegate: DiffusionModel,
+        customCfgPatch: CfgPatch?,
+        extraPostCfgPatch: PostCfgPatch?,
+        extraPostStepPatch: PostStepPatch?,
+        forwardWrapper: ForwardWrapper?,
+        attentionHook: AttentionHook?,
+    ) : this(delegate, customCfgPatch, extraPostCfgPatch, extraPostStepPatch, forwardWrapper, attentionHook, emptyList(), emptyMap())
+
     override val name: String get() = delegate.name
     override val latentFormat: LatentFormat get() = delegate.latentFormat
     override val modelSampling: ModelSampling get() = delegate.modelSampling
@@ -1081,9 +1456,25 @@ class PatchedDiffusionModel(
     override val cfgPatch: CfgPatch? get() = customCfgPatch ?: delegate.cfgPatch
     override val postCfgPatches: List<PostCfgPatch>
         get() = if (extraPostCfgPatch != null) delegate.postCfgPatches + extraPostCfgPatch else delegate.postCfgPatches
+    override val postStepPatches: List<PostStepPatch>
+        get() = if (extraPostStepPatch != null) delegate.postStepPatches + extraPostStepPatch else delegate.postStepPatches
+    override val blockPatches: List<BlockPatchEntry>
+        get() = if (extraBlockPatches.isNotEmpty()) delegate.blockPatches + extraBlockPatches else delegate.blockPatches
+    override val modelOptions: Map<String, Any?>
+        get() = if (extraModelOptions.isEmpty()) delegate.modelOptions
+        else LinkedHashMap<String, Any?>(delegate.modelOptions).apply {
+            for ((k, v) in extraModelOptions) {
+                if (k == "transformer_options" && v is Map<*, *> && this[k] is Map<*, *>) {
+                    @Suppress("UNCHECKED_CAST")
+                    put(k, (this[k] as Map<String, Any?>) + (v as Map<String, Any?>))
+                } else {
+                    put(k, v)
+                }
+            }
+        }
     override val weightStore: WeightStore? get() = delegate.weightStore
     override val supportsBatchedCfg: Boolean
-        get() = forwardWrapper == null && attentionHook == null && delegate.supportsBatchedCfg
+        get() = forwardWrapper == null && attentionHook == null && extraBlockPatches.isEmpty() && delegate.supportsBatchedCfg
 
     override fun prepareForInference(device: Device) = delegate.prepareForInference(device)
 
@@ -1095,30 +1486,43 @@ class PatchedDiffusionModel(
     override fun forward(x: Tensor, sigma: Float, cond: Conditioning, device: Device): Tensor =
         forward(x, sigma, cond, device, isNegative = false)
 
-    override fun forward(x: Tensor, sigma: Float, cond: Conditioning, device: Device, isNegative: Boolean): Tensor =
-        AttentionContext.withAttentionHook(attentionHook) {
-            val w = forwardWrapper
-            if (w != null) {
-                w(x, sigma, cond, device, isNegative) { nx, ns, nc, nd, nNeg ->
-                    delegate.forward(nx, ns, nc, nd, nNeg)
+    override fun forward(x: Tensor, sigma: Float, cond: Conditioning, device: Device, isNegative: Boolean): Tensor {
+        val condControls = if (ModelOptionsContext.hasActiveControls) emptyList() else cond.flatMap { it.controls }
+        val activeOpts = extraModelOptions
+        val activeBlocks = extraBlockPatches
+        val invokeDelegate = {
+            AttentionContext.withAttentionHook(attentionHook) {
+                val w = forwardWrapper
+                if (w != null) {
+                    w(x, sigma, cond, device, isNegative) { nx, ns, nc, nd, nNeg ->
+                        delegate.forward(nx, ns, nc, nd, nNeg)
+                    }
+                } else {
+                    delegate.forward(x, sigma, cond, device, isNegative)
                 }
-            } else {
-                delegate.forward(x, sigma, cond, device, isNegative)
             }
         }
+        return if (activeOpts.isNotEmpty() || activeBlocks.isNotEmpty() || condControls.isNotEmpty()) {
+            ModelOptionsContext.withForwardState(activeOpts, activeBlocks, condControls, sigma, isNegative) {
+                invokeDelegate()
+            }
+        } else {
+            invokeDelegate()
+        }
+    }
 
     override fun withSampling(newSampling: ModelSampling): DiffusionModel =
-        PatchedDiffusionModel(delegate.withSampling(newSampling), customCfgPatch, extraPostCfgPatch, forwardWrapper, attentionHook)
+        PatchedDiffusionModel(delegate.withSampling(newSampling), customCfgPatch, extraPostCfgPatch, extraPostStepPatch, forwardWrapper, attentionHook, extraBlockPatches, extraModelOptions)
 
     override fun withAttentionBackend(backend: AttentionBackend): DiffusionModel =
-        PatchedDiffusionModel(delegate.withAttentionBackend(backend), customCfgPatch, extraPostCfgPatch, forwardWrapper, attentionHook)
+        PatchedDiffusionModel(delegate.withAttentionBackend(backend), customCfgPatch, extraPostCfgPatch, extraPostStepPatch, forwardWrapper, attentionHook, extraBlockPatches, extraModelOptions)
 
     override fun withCfgRescale(multiplier: Float): DiffusionModel =
-        PatchedDiffusionModel(delegate.withCfgRescale(multiplier), customCfgPatch, extraPostCfgPatch, forwardWrapper, attentionHook)
+        PatchedDiffusionModel(delegate.withCfgRescale(multiplier), customCfgPatch, extraPostCfgPatch, extraPostStepPatch, forwardWrapper, attentionHook, extraBlockPatches, extraModelOptions)
 
     override fun withWeightStore(newWeights: WeightStore, suffix: String): DiffusionModel? =
         delegate.withWeightStore(newWeights, suffix)?.let {
-            PatchedDiffusionModel(it, customCfgPatch, extraPostCfgPatch, forwardWrapper, attentionHook)
+            PatchedDiffusionModel(it, customCfgPatch, extraPostCfgPatch, extraPostStepPatch, forwardWrapper, attentionHook, extraBlockPatches, extraModelOptions)
         }
 
     override fun unwrapBaseModel(): DiffusionModel = delegate.unwrapBaseModel()
@@ -1134,6 +1538,9 @@ class CfgRescaleDiffusionModel(
     override val computeDtype: DType get() = delegate.computeDtype
     override val cfgPatch: CfgPatch? get() = delegate.cfgPatch
     override val postCfgPatches: List<PostCfgPatch> get() = delegate.postCfgPatches
+    override val postStepPatches: List<PostStepPatch> get() = delegate.postStepPatches
+    override val blockPatches: List<BlockPatchEntry> get() = delegate.blockPatches
+    override val modelOptions: Map<String, Any?> get() = delegate.modelOptions
     override val weightStore: WeightStore? get() = delegate.weightStore
     override val supportsBatchedCfg: Boolean get() = delegate.supportsBatchedCfg
     override fun prepareForInference(device: Device) = delegate.prepareForInference(device)
@@ -1169,6 +1576,9 @@ class AttentionBackendDiffusionModel(
     override val cfgRescaleMultiplier: Float get() = delegate.cfgRescaleMultiplier
     override val cfgPatch: CfgPatch? get() = delegate.cfgPatch
     override val postCfgPatches: List<PostCfgPatch> get() = delegate.postCfgPatches
+    override val postStepPatches: List<PostStepPatch> get() = delegate.postStepPatches
+    override val blockPatches: List<BlockPatchEntry> get() = delegate.blockPatches
+    override val modelOptions: Map<String, Any?> get() = delegate.modelOptions
     override val weightStore: WeightStore? get() = delegate.weightStore
     override val supportsBatchedCfg: Boolean get() = delegate.supportsBatchedCfg
 

@@ -263,7 +263,8 @@ class AnimaModel(
     }
 
     private fun cosmosTimesteps(timestepsBT: FloatArray, b: Int, t: Int, device: Device): Tensor = tensorScope {
-        val ts = Tensor.fromFloatArray(timestepsBT, (b * t).toLong(), 1L).to(device)
+        val ts = CudaGraphCaptureContext.scalarTimestepOnGpu(b * t)
+            ?: Tensor.fromFloatArray(timestepsBT, (b * t).toLong(), 1L).to(device)
         val fr = getTimestepFreqs(device)
         val emb = ts * fr
         Tensor.cat(listOf(emb.cos(), emb.sin()), dim = -1).reshape(b.toLong(), t.toLong(), modelChannels.toLong()).to(dtype = computeDtype)
@@ -395,6 +396,7 @@ class AnimaModel(
         }
 
         val seqLen = t * pH * pW
+        hidden = TransformerBlockContext.onBoundary(0, numBlocks, hidden, patchSize = patchSpatial)
 
         for (blockIdx in 0 until numBlocks) {
             val bp = k("blocks.$blockIdx")
@@ -423,6 +425,7 @@ class AnimaModel(
                     hidden.addcmulInplace(gMlp, mlpOut)
                 }
             }
+            hidden = TransformerBlockContext.onBoundary(blockIdx + 1, numBlocks, hidden, patchSize = patchSpatial)
         }
 
         // FinalLayer

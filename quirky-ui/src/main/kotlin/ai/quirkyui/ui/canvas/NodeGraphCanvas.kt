@@ -18,6 +18,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -40,6 +41,7 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -1191,6 +1193,21 @@ private fun LiteGraphNodeView(
                 }
                 if (isSubgraph) {
                     Text(
+                        text = "✎",
+                        color = Color(0xFF7DD3FC).copy(alpha = 0.85f),
+                        fontSize = 9.5f.wSp(),
+                        lineHeight = 11f.wSp(),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3f.wDp()))
+                            .clickable {
+                                state.selectedNodeIds.clear()
+                                state.selectedNodeIds.add(node.id)
+                                state.editingNodeTitleId = node.id
+                            }
+                            .padding(horizontal = 3f.wDp(), vertical = 1f.wDp()),
+                    )
+                    Spacer(Modifier.width(2f.wDp()))
+                    Text(
                         text = "SG",
                         color = Color(0xFF38BDF8),
                         fontSize = 9.5f.wSp(),
@@ -1262,6 +1279,10 @@ private fun LiteGraphNodeView(
                         if (slot != null && !slot.isAddPlaceholder) {
                             var nameDraft by remember(node.id, row, slot.name) { mutableStateOf(slot.name) }
                             var typeExpanded by remember(node.id, row) { mutableStateOf(false) }
+                            val boundaryFocusRequester = remember(node.id, row) { FocusRequester() }
+                            LaunchedEffect(node.id, row) {
+                                runCatching { boundaryFocusRequester.requestFocus() }
+                            }
                             val col = LiteGraphTheme.slotColor(slot.type)
 
                             fun commitRename() {
@@ -1301,6 +1322,7 @@ private fun LiteGraphNodeView(
                                         cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .focusRequester(boundaryFocusRequester)
                                             .onFocusChanged { state.isTextInputFocused = it.isFocused }
                                             .onPreviewKeyEvent { ev ->
                                                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -1419,6 +1441,7 @@ private fun LiteGraphNodeView(
                         // Input slot (left): generous full-row-height hitbox spanning node edge + dot + label
                         if (inSlot != null) {
                             val isPlaceholder = inSlot.isAddPlaceholder
+                            val isOptional = inSlot.isOptional && !isPlaceholder
                             val col = if (isPlaceholder) Color(0xFF94A3B8) else LiteGraphTheme.slotColor(inSlot.type)
                             val connected = inSlot.linkId != null
                             val isSnapped = snapTarget != null &&
@@ -1451,14 +1474,20 @@ private fun LiteGraphNodeView(
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
                                     .onPointerEvent(PointerEventType.Enter) {
                                         slotHovered = true
-                                        inSlot.tooltip?.let { tip ->
-                                            state.hoveredTooltipText = "${inSlot.name}: $tip"
+                                        val tipText = when {
+                                            inSlot.tooltip != null && isOptional -> "${inSlot.name} (optional): ${inSlot.tooltip}"
+                                            inSlot.tooltip != null -> "${inSlot.name}: ${inSlot.tooltip}"
+                                            isOptional -> "${inSlot.name} (optional)"
+                                            else -> null
+                                        }
+                                        if (tipText != null) {
+                                            state.hoveredTooltipText = tipText
                                             state.hoveredTooltipScreenPos = state.lastPointerScreenPos
                                         }
                                     }
                                     .onPointerEvent(PointerEventType.Exit) {
                                         slotHovered = false
-                                        if (inSlot.tooltip != null) state.hoveredTooltipText = null
+                                        if (inSlot.tooltip != null || isOptional) state.hoveredTooltipText = null
                                     }
                                     .onPointerEvent(PointerEventType.Press) { e ->
                                         if (e.buttons.isPrimaryPressed) {
@@ -1470,22 +1499,49 @@ private fun LiteGraphNodeView(
                                     .alpha(if (isDimmed) 0.42f else if (isPlaceholder && !slotHovered && !isSnapped) 0.72f else 1f),
                             ) {
                                 val dotSize = if (isSnapped || slotHovered) (SLOT_RADIUS * 2.35f).wDp() else slotDotDp
+                                val drawDashedOptional = isOptional && !connected && !isSnapped
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .size(dotSize)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                isSnapped -> if (isPlaceholder) LiteGraphTheme.AccentBlue else col
-                                                connected -> col
-                                                else -> LiteGraphTheme.NodeHeaderBg
+                                        .then(
+                                            if (drawDashedOptional) {
+                                                Modifier.drawBehind {
+                                                    val strokePx = 1.25f.wDp().toPx()
+                                                    val r = (size.minDimension - strokePx) * 0.5f
+                                                    drawCircle(
+                                                        color = LiteGraphTheme.NodeHeaderBg,
+                                                        radius = r,
+                                                    )
+                                                    drawCircle(
+                                                        color = col.copy(alpha = if (slotHovered) 0.92f else 0.62f),
+                                                        radius = r,
+                                                        style = Stroke(
+                                                            width = strokePx,
+                                                            pathEffect = PathEffect.dashPathEffect(
+                                                                floatArrayOf(2.4f.wDp().toPx(), 1.9f.wDp().toPx()),
+                                                                0f,
+                                                            ),
+                                                        ),
+                                                    )
+                                                }
+                                            } else {
+                                                Modifier
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        when {
+                                                            isSnapped -> if (isPlaceholder) LiteGraphTheme.AccentBlue else col
+                                                            connected -> col
+                                                            isPlaceholder -> LiteGraphTheme.NodeHeaderBg
+                                                            else -> col.copy(alpha = 0.22f)
+                                                        }
+                                                    )
+                                                    .border(
+                                                        if (isSnapped) 2f.wDp() else 1.5f.wDp(),
+                                                        if (isSnapped) Color.White else col,
+                                                        CircleShape,
+                                                    )
                                             }
-                                        )
-                                        .border(
-                                            if (isSnapped) 2f.wDp() else 1.5f.wDp(),
-                                            if (isSnapped) Color.White else col,
-                                            CircleShape,
                                         )
                                 ) {
                                     if (isPlaceholder) {
@@ -1504,10 +1560,12 @@ private fun LiteGraphNodeView(
                                     color = when {
                                         isSnapped -> Color.White
                                         isPlaceholder -> LiteGraphTheme.TextSecondary
+                                        isOptional && !connected && !slotHovered -> LiteGraphTheme.TextSecondary
                                         else -> LiteGraphTheme.TextPrimary
                                     },
                                     fontSize = slotFont,
                                     lineHeight = slotFont * 1.15f,
+                                    fontStyle = if (isOptional) FontStyle.Italic else FontStyle.Normal,
                                     fontWeight = if (isSnapped) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -1685,15 +1743,28 @@ private fun LiteGraphNodeView(
                             .fillMaxWidth()
                             .padding(horizontal = 8f.wDp(), vertical = 4f.wDp()),
                     ) {
+                        val widgetRenderCtx = NodeRenderContext(
+                            node = node,
+                            state = state,
+                            zoom = z,
+                            density = density,
+                            extraMultilineHeight = extraPerMultiline,
+                        )
                         for (widget in visibleWidgets) {
-                            LiteGraphWidgetRow(
-                                widget = widget,
-                                nodeWidth = node.width,
-                                zoom = z,
-                                density = density,
-                                state = state,
-                                extraMultilineHeight = extraPerMultiline,
-                            )
+                            val customWidget = state.frontendExtensions.customWidgetFor(node, widget)
+                            if (customWidget != null) {
+                                customWidget.RenderWidget(node, widget, widgetRenderCtx, Modifier.fillMaxWidth())
+                            } else {
+                                LiteGraphWidgetRow(
+                                    node = node,
+                                    widget = widget,
+                                    nodeWidth = node.width,
+                                    zoom = z,
+                                    density = density,
+                                    state = state,
+                                    extraMultilineHeight = extraPerMultiline,
+                                )
+                            }
                         }
                     }
                 }
@@ -1850,6 +1921,7 @@ private fun LiteGraphNodeView(
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun LiteGraphWidgetRow(
+    node: UiNode,
     widget: UiWidget,
     nodeWidth: Float,
     zoom: Float,
@@ -1904,7 +1976,9 @@ private fun LiteGraphWidgetRow(
                     selectedOption = widget.value,
                     onSelect = { chosen ->
                         if (chosen != widget.value) {
+                            val prev = widget.value
                             state.recordUndoable("Edit ${widget.name}") { widget.value = chosen }
+                            state.notifyWidgetChanged(node, widget, prev, chosen)
                         }
                     },
                     onDismiss = {
@@ -1929,13 +2003,16 @@ private fun LiteGraphWidgetRow(
                     .background(LiteGraphTheme.WidgetBg)
                     .border(borderW, LiteGraphTheme.WidgetBorder, pillShape)
                     .clickable {
-                        state.recordUndoable("Toggle ${widget.name}") { widget.value = (!checked).toString() }
+                        val prev = widget.value
+                        val next = (!checked).toString()
+                        state.recordUndoable("Toggle ${widget.name}") { widget.value = next }
+                        state.notifyWidgetChanged(node, widget, prev, next)
                     }
                     .padding(horizontal = 8f.wDp()),
             ) {
                 Text(widget.name, color = LiteGraphTheme.TextSecondary, fontSize = fontSp, lineHeight = lineH, modifier = Modifier.weight(1f))
                 Text(
-                    if (checked) "ON" else "OFF",
+                    if (checked) (widget.labelOn ?: "ON") else (widget.labelOff ?: "OFF"),
                     color = if (checked) LiteGraphTheme.AccentGreen else LiteGraphTheme.TextSecondary,
                     fontSize = fontSp,
                     lineHeight = lineH,
