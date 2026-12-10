@@ -22,11 +22,21 @@
 #include "quirky_gguf_cuda.h"
 #endif
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #if defined(__linux__) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -136,6 +146,24 @@ inline std::string toStdString(JNIEnv* env, jstring s) {
 
 // Keep mmap backing alive as long as any zero-copy CPU tensor references it
 struct MmapRegion {
+#ifdef _WIN32
+    void* addr = nullptr;
+    size_t size = 0;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap = nullptr;
+
+    ~MmapRegion() {
+        if (addr != nullptr) {
+            UnmapViewOfFile(addr);
+        }
+        if (hMap != nullptr) {
+            CloseHandle(hMap);
+        }
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+        }
+    }
+#else
     void* addr = MAP_FAILED;
     size_t size = 0;
     int fd = -1;
@@ -148,6 +176,7 @@ struct MmapRegion {
             close(fd);
         }
     }
+#endif
 };
 
 } // namespace
@@ -392,6 +421,43 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_fromLongArray(
 JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_mmapOpen(JNIEnv* env, jclass, jstring pathStr) {
     QUIRKY_TRY
     std::string path = toStdString(env, pathStr);
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("Failed to open file for mmap: " + path);
+    }
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0) {
+        CloseHandle(hFile);
+        throw std::runtime_error("GetFileSizeEx failed for: " + path);
+    }
+    size_t sz = static_cast<size_t>(fileSize.QuadPart);
+    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) {
+        CloseHandle(hFile);
+        throw std::runtime_error("CreateFileMappingA failed for: " + path);
+    }
+    void* addr = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    if (!addr) {
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        throw std::runtime_error("MapViewOfFile failed for: " + path);
+    }
+    auto* holder = new std::shared_ptr<MmapRegion>(std::make_shared<MmapRegion>());
+    (*holder)->addr = addr;
+    (*holder)->size = sz;
+    (*holder)->hFile = hFile;
+    (*holder)->hMap = hMap;
+    return reinterpret_cast<jlong>(holder);
+#else
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("Failed to open file for mmap: " + path);
@@ -413,6 +479,7 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_mmapOpen(JNIEnv* env,
     (*holder)->size = sz;
     (*holder)->fd = fd;
     return reinterpret_cast<jlong>(holder);
+#endif
     QUIRKY_CATCH(0)
 }
 
@@ -1119,6 +1186,9 @@ bool ensureComfyKitchenInt8AttnLoaded() {
     if (g_ckInt8Attn.initialized) return g_ckInt8Attn.available;
     g_ckInt8Attn.initialized = true;
 
+#ifdef _WIN32
+    return false;
+#else
     if (!at::cuda::is_available()) return false;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return false;
@@ -1198,6 +1268,7 @@ bool ensureComfyKitchenInt8AttnLoaded() {
         }
         dlclose(h);
     }
+#endif
     return false;
 }
 

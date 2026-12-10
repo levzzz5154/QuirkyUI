@@ -1,5 +1,15 @@
 #include <jni.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <ATen/ATen.h>
 #ifdef QUIRKY_HAS_CUDA
 #include <cuda_runtime_api.h>
@@ -73,7 +83,11 @@ AimdoApi g_aimdo;
 
 template <typename T>
 bool loadSym(void* lib, const char* name, T& out) {
+#ifdef _WIN32
+    out = reinterpret_cast<T>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+#else
     out = reinterpret_cast<T>(dlsym(lib, name));
+#endif
     return out != nullptr;
 }
 
@@ -90,8 +104,12 @@ JNIEXPORT jboolean JNICALL Java_ai_quirkyui_torch_NativeAimdo_loadLibrary(JNIEnv
     std::string path(cpath ? cpath : "");
     if (cpath) env->ReleaseStringUTFChars(pathStr, cpath);
 
+#ifdef _WIN32
+    void* lib = reinterpret_cast<void*>(LoadLibraryA(path.c_str()));
+#else
     // Match comfy-aimdo's Linux dlopen flags: RTLD_NOW | RTLD_GLOBAL (258)
     void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+#endif
     if (!lib) {
         return JNI_FALSE;
     }
@@ -122,7 +140,11 @@ JNIEXPORT jboolean JNICALL Java_ai_quirkyui_torch_NativeAimdo_loadLibrary(JNIEnv
         loadSym(lib, "vbars_reset_watermark_limits", g_aimdo.vbars_reset_watermark_limits);
 
     if (!ok) {
+#ifdef _WIN32
+        FreeLibrary(reinterpret_cast<HMODULE>(lib));
+#else
         dlclose(lib);
+#endif
         g_aimdo = AimdoApi{};
         return JNI_FALSE;
     }

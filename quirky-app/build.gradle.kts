@@ -72,14 +72,18 @@ compose.desktop {
     }
 }
 
+val isWindowsHost = System.getProperty("os.name").lowercase().contains("win")
+
 tasks.withType<JavaExec>().configureEach {
     if (name == "run" || name == "runRelease") {
         dependsOn(":buildNative", ":quirky-plugins:installPlugins")
         workingDir = rootProject.projectDir
         jvmArgs("-XX:+UseCompactObjectHeaders", "--enable-native-access=ALL-UNNAMED")
         val nativeDir = rootProject.layout.projectDirectory.dir("native/build").asFile.absolutePath
-        val torchLibDir = resolveRuntimeSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", "libtorch.so")
-        val aimdoDir = resolveRuntimeSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", "aimdo.so")
+        val torchMarker = if (isWindowsHost) "torch.dll" else "libtorch.so"
+        val aimdoMarker = if (isWindowsHost) "aimdo.dll" else "aimdo.so"
+        val torchLibDir = resolveRuntimeSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", torchMarker)
+        val aimdoDir = resolveRuntimeSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", aimdoMarker)
         val kitchenDir = rootProject.file("runtime/comfy_kitchen").takeIf { it.isDirectory }?.absolutePath
         systemProperty("quirky.root.dir", rootProject.projectDir.absolutePath)
         systemProperty("quirky.custom_nodes.dir", rootProject.layout.projectDirectory.dir("custom_nodes").asFile.absolutePath)
@@ -88,12 +92,21 @@ tasks.withType<JavaExec>().configureEach {
         if (aimdoDir != null) systemProperty("quirky.aimdo.dir", aimdoDir)
         environment("QUIRKY_ROOT_DIR", rootProject.projectDir.absolutePath)
         if (kitchenDir != null) environment("QUIRKY_KITCHEN_DIR", kitchenDir)
-        environment("LD_LIBRARY_PATH", listOfNotNull(
-            nativeDir,
-            torchLibDir,
-            aimdoDir,
-            System.getenv("LD_LIBRARY_PATH")
-        ).joinToString(":"))
+        if (isWindowsHost) {
+            environment("PATH", listOfNotNull(
+                nativeDir,
+                torchLibDir,
+                aimdoDir,
+                System.getenv("PATH")
+            ).joinToString(";"))
+        } else {
+            environment("LD_LIBRARY_PATH", listOfNotNull(
+                nativeDir,
+                torchLibDir,
+                aimdoDir,
+                System.getenv("LD_LIBRARY_PATH")
+            ).joinToString(":"))
+        }
     }
 }
 
@@ -272,7 +285,7 @@ val stageLinuxDist by tasks.registering(Sync::class) {
     }
 }
 
-val packageLinuxTar by tasks.registering(Tar::class) {
+val packageLinuxTar = tasks.register<Tar>("packageLinuxTar") {
     group = "distribution"
     description = "Builds release archive quirky-app/build/distributions/quirkyui-<version>-linux-x86_64-<flavor>.tar.gz"
     dependsOn(stageLinuxDist)
@@ -284,5 +297,119 @@ val packageLinuxTar by tasks.registering(Tar::class) {
     destinationDirectory.set(layout.buildDirectory.dir("distributions"))
     from(layout.buildDirectory.dir("distributions")) {
         include("$distFolderName/**")
+    }
+}
+
+val winDistFolderName = "quirkyui-${project.version}-windows-x86_64-$flavorTag"
+
+val stageWindowsDist = tasks.register<Sync>("stageWindowsDist") {
+    group = "distribution"
+    description = "Stages Windows x86_64 QuirkyUI distribution with PowerShell runtime installer & quirkyui.bat launcher"
+    dependsOn("jar", ":buildNative")
+    if (includePlugins) dependsOn(":quirky-plugins:installPlugins")
+
+    val stageDir = layout.buildDirectory.dir("distributions/$winDistFolderName")
+    into(stageDir)
+
+    from(tasks.named("jar")) { into("lib") }
+    from(configurations.runtimeClasspath) { into("lib") }
+    from(rootProject.layout.projectDirectory.file("native/build/quirky_native.dll")) { into("native") }
+    from(rootProject.layout.projectDirectory.file("native/CMakeLists.txt")) { into("native") }
+    from(rootProject.layout.projectDirectory.dir("native/src")) { into("native/src") }
+    if (includePlugins) {
+        from(rootProject.layout.projectDirectory.dir("custom_nodes")) {
+            include("*.jar", "*.quirky.kts")
+            into("custom_nodes")
+        }
+    }
+    if (rootProject.file("assets/tokenizers").isDirectory) {
+        from(rootProject.layout.projectDirectory.dir("assets/tokenizers")) {
+            into("assets/tokenizers")
+        }
+    }
+    from(rootProject.layout.projectDirectory.file("scripts/setup-runtime.ps1")) { into("bin") }
+    from(rootProject.layout.projectDirectory.file("LICENSE"))
+    from(rootProject.layout.projectDirectory.file("THIRD_PARTY_NOTICES.md"))
+    from(rootProject.layout.projectDirectory.file("README.md"))
+
+    doLast {
+        val root = stageDir.get().asFile
+        root.resolve("native/runtime_flavor.txt").writeText("$runtimeFlavor\n")
+
+        val binDir = root.resolve("bin").apply { mkdirs() }
+        val launcher = binDir.resolve("quirkyui.bat")
+        launcher.writeText(
+            """
+            @echo off
+            setlocal EnableDelayedExpansion
+            for %%I in ("%~dp0..") do set "APP_DIR=%%~fI"
+
+            set "IS_CONNECT=0"
+            set "IS_HEADLESS=0"
+            for %%A in (%*) do (
+                if "%%~A"=="--connect" set "IS_CONNECT=1"
+                if "%%~A"=="--headless" set "IS_HEADLESS=1"
+            )
+
+            set "TORCH_LIB="
+            if "!IS_CONNECT!"=="0" goto :find_torch
+            if "!IS_HEADLESS!"=="1" goto :find_torch
+            goto :after_torch
+
+            :find_torch
+            if exist "%APP_DIR%\runtime\libtorch\lib\torch.dll" set "TORCH_LIB=%APP_DIR%\runtime\libtorch\lib"
+            if not defined TORCH_LIB if defined QUIRKY_TORCH_LIB if exist "%QUIRKY_TORCH_LIB%\torch.dll" set "TORCH_LIB=%QUIRKY_TORCH_LIB%"
+            if not defined TORCH_LIB if defined QUIRKY_TORCH_DIR if exist "%QUIRKY_TORCH_DIR%\lib\torch.dll" set "TORCH_LIB=%QUIRKY_TORCH_DIR%\lib"
+            if not defined TORCH_LIB if defined LIBTORCH_HOME if exist "%LIBTORCH_HOME%\lib\torch.dll" set "TORCH_LIB=%LIBTORCH_HOME%\lib"
+            if not defined TORCH_LIB (
+                echo QuirkyUI: LibTorch ^(torch.dll^) was not found. 1>&2
+                echo. 1>&2
+                echo   To install the matching Windows LibTorch + Java 25 runtime: 1>&2
+                echo     powershell -ExecutionPolicy Bypass -File "%APP_DIR%\bin\setup-runtime.ps1" 1>&2
+                echo. 1>&2
+                echo   Or run QuirkyUI as a native frontend for an existing ComfyUI server ^(no LibTorch needed^): 1>&2
+                echo     "%APP_DIR%\bin\quirkyui.bat" --connect http://127.0.0.1:8188 1>&2
+                exit /b 1
+            )
+
+            :after_torch
+            set "PATH=%APP_DIR%\native;!TORCH_LIB!;%PATH%"
+            set "QUIRKY_ROOT_DIR=%APP_DIR%"
+            if defined TORCH_LIB set "QUIRKY_TORCH_LIB=!TORCH_LIB!"
+
+            set "JAVA_BIN="
+            if exist "%APP_DIR%\runtime\jre\bin\java.exe" set "JAVA_BIN=%APP_DIR%\runtime\jre\bin\java.exe"
+            if not defined JAVA_BIN if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+            if not defined JAVA_BIN (
+                for /f "delims=" %%J in ('where java 2^>nul') do (
+                    if not defined JAVA_BIN set "JAVA_BIN=%%J"
+                )
+            )
+            if not defined JAVA_BIN (
+                echo QuirkyUI: Java 25+ not found. Run setup-runtime.ps1 to install Eclipse Temurin 25 JRE: 1>&2
+                echo   powershell -ExecutionPolicy Bypass -File "%APP_DIR%\bin\setup-runtime.ps1" 1>&2
+                exit /b 1
+            )
+
+            set "TORCH_PROP="
+            if defined TORCH_LIB set "TORCH_PROP=-Dquirky.torch.lib=!TORCH_LIB!"
+
+            "!JAVA_BIN!" -Xmx3g -XX:+UseCompactObjectHeaders --enable-native-access=ALL-UNNAMED "-Dquirky.root.dir=%APP_DIR%" "-Dquirky.custom_nodes.dir=%APP_DIR%\custom_nodes" "-Dquirky.native.dir=%APP_DIR%\native" !TORCH_PROP! -cp "%APP_DIR%\lib\*" ai.quirkyui.app.MainKt %*
+            """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        )
+    }
+}
+
+val packageWindowsZip = tasks.register<Zip>("packageWindowsZip") {
+    group = "distribution"
+    description = "Builds release archive quirky-app/build/distributions/quirkyui-<version>-windows-x86_64-<flavor>.zip"
+    dependsOn(stageWindowsDist)
+    archiveBaseName.set("quirkyui")
+    archiveVersion.set(project.version.toString())
+    archiveClassifier.set("windows-x86_64-$flavorTag")
+    archiveExtension.set("zip")
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    from(layout.buildDirectory.dir("distributions")) {
+        include("$winDistFolderName/**")
     }
 }

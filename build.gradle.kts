@@ -8,11 +8,16 @@ plugins {
     id("org.jetbrains.compose") apply false
 }
 
+val isWindowsHost = System.getProperty("os.name").lowercase().contains("win")
+val nativeLibFilename = if (isWindowsHost) "quirky_native.dll" else "libquirky_native.so"
+val torchMarkerFilename = if (isWindowsHost) "torch.dll" else "libtorch.so"
+val aimdoMarkerFilename = if (isWindowsHost) "aimdo.dll" else "aimdo.so"
+
 val nativeBuildDir = layout.projectDirectory.dir("native/build")
 
-val buildNative by tasks.registering(Exec::class) {
+val buildNative = tasks.register<Exec>("buildNative") {
     group = "build"
-    description = "Configures and builds libquirky_native.so (LibTorch + comfy-aimdo JNI bridge)"
+    description = "Configures and builds $nativeLibFilename (LibTorch + comfy-aimdo JNI bridge)"
     val nativeDir = layout.projectDirectory.dir("native").asFile
     val outDir = nativeBuildDir.asFile
     val portableCuda = (project.findProperty("portableCuda")?.toString()?.equals("true", true) == true) ||
@@ -21,17 +26,27 @@ val buildNative by tasks.registering(Exec::class) {
     inputs.dir(nativeDir.resolve("src"))
     inputs.file(nativeDir.resolve("CMakeLists.txt"))
     inputs.property("portableCuda", portableCuda)
-    outputs.file(outDir.resolve("libquirky_native.so"))
+    outputs.file(outDir.resolve(nativeLibFilename))
     doFirst {
         outDir.mkdirs()
     }
-    commandLine(
-        "bash", "-lc",
-        """
-        cmake -S "${nativeDir.absolutePath}" -B "${outDir.absolutePath}" -DCMAKE_BUILD_TYPE=Release $portableFlag && \
-        cmake --build "${outDir.absolutePath}" -j$(nproc)
-        """.trimIndent()
-    )
+    if (isWindowsHost) {
+        val jobs = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val cmd = buildString {
+            append("cmake -S \"${nativeDir.absolutePath}\" -B \"${outDir.absolutePath}\" -DCMAKE_BUILD_TYPE=Release")
+            if (portableFlag.isNotBlank()) append(" $portableFlag")
+            append(" && cmake --build \"${outDir.absolutePath}\" --config Release --parallel $jobs")
+        }
+        commandLine("cmd", "/c", cmd)
+    } else {
+        commandLine(
+            "bash", "-lc",
+            """
+            cmake -S "${nativeDir.absolutePath}" -B "${outDir.absolutePath}" -DCMAKE_BUILD_TYPE=Release $portableFlag && \
+            cmake --build "${outDir.absolutePath}" -j$(nproc)
+            """.trimIndent()
+        )
+    }
 }
 
 fun resolveSitePackageSubdir(explicitEnvVars: List<String>, subPath: String, markerFile: String): String? {
@@ -43,8 +58,8 @@ fun resolveSitePackageSubdir(explicitEnvVars: List<String>, subPath: String, mar
     }
     // Check bundled local runtime/ directory first
     val localRuntime = when (markerFile) {
-        "libtorch.so" -> file("runtime/libtorch/lib")
-        "aimdo.so" -> file("runtime/comfy_aimdo")
+        "libtorch.so", "torch.dll" -> file("runtime/libtorch/lib")
+        "aimdo.so", "aimdo.dll" -> file("runtime/comfy_aimdo")
         else -> null
     }
     if (localRuntime != null && localRuntime.resolve(markerFile).isFile) return localRuntime.absolutePath
@@ -77,10 +92,10 @@ fun resolveSitePackageSubdir(explicitEnvVars: List<String>, subPath: String, mar
 }
 
 val detectedTorchLibDir: String? by lazy {
-    resolveSitePackageSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", "libtorch.so")
+    resolveSitePackageSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", torchMarkerFilename)
 }
 val detectedAimdoDir: String? by lazy {
-    resolveSitePackageSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", "aimdo.so")
+    resolveSitePackageSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", aimdoMarkerFilename)
 }
 
 subprojects {
@@ -115,11 +130,20 @@ subprojects {
         systemProperty("quirky.native.dir", nativeBuildDir.asFile.absolutePath)
         if (torchLibDir != null) systemProperty("quirky.torch.lib", torchLibDir)
         if (aimdoDir != null) systemProperty("quirky.aimdo.dir", aimdoDir)
-        environment("LD_LIBRARY_PATH", listOfNotNull(
-            nativeBuildDir.asFile.absolutePath,
-            torchLibDir,
-            aimdoDir,
-            System.getenv("LD_LIBRARY_PATH")
-        ).joinToString(":"))
+        if (isWindowsHost) {
+            environment("PATH", listOfNotNull(
+                nativeBuildDir.asFile.absolutePath,
+                torchLibDir,
+                aimdoDir,
+                System.getenv("PATH")
+            ).joinToString(";"))
+        } else {
+            environment("LD_LIBRARY_PATH", listOfNotNull(
+                nativeBuildDir.asFile.absolutePath,
+                torchLibDir,
+                aimdoDir,
+                System.getenv("LD_LIBRARY_PATH")
+            ).joinToString(":"))
+        }
     }
 }

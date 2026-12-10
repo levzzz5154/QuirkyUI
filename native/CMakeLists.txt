@@ -21,6 +21,12 @@ if(NOT DEFINED ENV{JAVA_HOME})
 endif()
 find_package(JNI REQUIRED)
 
+if(WIN32)
+    set(_TORCH_MARKER "lib/torch.dll")
+else()
+    set(_TORCH_MARKER "lib/libtorch.so")
+endif()
+
 # Auto-locate LibTorch:
 # 1. Explicit QUIRKY_TORCH_DIR / LIBTORCH_HOME / LIBTORCH env or CMake variable
 # 2. Active Python's `torch` installation (via python3 / python)
@@ -44,7 +50,7 @@ else()
             ERROR_QUIET
             RESULT_VARIABLE _PY_TORCH_RC
         )
-        if(_PY_TORCH_RC EQUAL 0 AND EXISTS "${_PY_TORCH_DIR}/lib/libtorch.so")
+        if(_PY_TORCH_RC EQUAL 0 AND EXISTS "${_PY_TORCH_DIR}/${_TORCH_MARKER}")
             set(TORCH_ROOT "${_PY_TORCH_DIR}")
         endif()
     endif()
@@ -53,6 +59,7 @@ else()
             "$ENV{QUIRKY_ROOT_DIR}/runtime/libtorch"
             "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/libtorch"
             "$ENV{CONDA_PREFIX}/lib/python*/site-packages/torch"
+            "$ENV{CONDA_PREFIX}/Lib/site-packages/torch"
             "$ENV{HOME}/miniconda3/envs/*/lib/python*/site-packages/torch"
             "$ENV{HOME}/miniforge3/envs/*/lib/python*/site-packages/torch"
             "$ENV{HOME}/mambaforge/envs/*/lib/python*/site-packages/torch"
@@ -66,7 +73,7 @@ else()
         foreach(_pattern IN LISTS _TORCH_GLOBS)
             file(GLOB _matches "${_pattern}")
             foreach(_cand IN LISTS _matches)
-                if(EXISTS "${_cand}/lib/libtorch.so" AND EXISTS "${_cand}/include/torch/csrc/api/include")
+                if(EXISTS "${_cand}/${_TORCH_MARKER}" AND EXISTS "${_cand}/include/torch/csrc/api/include")
                     set(TORCH_ROOT "${_cand}")
                     break()
                 endif()
@@ -78,9 +85,9 @@ else()
     endif()
 endif()
 
-if("${TORCH_ROOT}" STREQUAL "" OR NOT EXISTS "${TORCH_ROOT}/lib/libtorch.so")
+if("${TORCH_ROOT}" STREQUAL "" OR NOT EXISTS "${TORCH_ROOT}/${_TORCH_MARKER}")
     message(FATAL_ERROR
-        "Could not locate LibTorch (libtorch.so + headers).\n"
+        "Could not locate LibTorch (${_TORCH_MARKER} + headers).\n"
         "Set QUIRKY_TORCH_DIR (or LIBTORCH_HOME) to your LibTorch or PyTorch package directory, e.g.:\n"
         "  export QUIRKY_TORCH_DIR=/path/to/libtorch\n"
         "  export QUIRKY_TORCH_DIR=$(python3 -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
@@ -153,31 +160,54 @@ target_compile_definitions(quirky_native PRIVATE
     $<$<BOOL:${QUIRKY_HAS_CUDA_KERNELS}>:QUIRKY_HAS_CUDA_KERNELS=1>
 )
 
-target_compile_options(quirky_native PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wno-deprecated-declarations -Wno-ignored-attributes>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -allow-unsupported-compiler>
-)
-
-target_link_libraries(quirky_native PRIVATE
-    ${TORCH_LIB}
-    ${TORCH_CPU_LIB}
-    ${C10_LIB}
-    dl
-    pthread
-)
-
-if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
-    target_link_libraries(quirky_native PRIVATE
-        -Wl,--no-as-needed
-        ${TORCH_CUDA_LIB}
-        ${C10_CUDA_LIB}
-        -Wl,--as-needed
-        CUDA::cudart_static
+if(MSVC)
+    target_compile_options(quirky_native PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/O2 /EHsc /bigobj /wd4244 /wd4267 /wd4996>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -allow-unsupported-compiler>
     )
-    set_target_properties(quirky_native PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+    target_link_libraries(quirky_native PRIVATE
+        ${TORCH_LIB}
+        ${TORCH_CPU_LIB}
+        ${C10_LIB}
+    )
+    if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
+        target_link_libraries(quirky_native PRIVATE
+            ${TORCH_CUDA_LIB}
+            ${C10_CUDA_LIB}
+            CUDA::cudart_static
+        )
+        target_link_options(quirky_native PRIVATE "/INCLUDE:?warp_size@cuda@at@@YAHXZ")
+        set_target_properties(quirky_native PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+    endif()
+    set_target_properties(quirky_native PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    )
+else()
+    target_compile_options(quirky_native PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wno-deprecated-declarations -Wno-ignored-attributes>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -allow-unsupported-compiler>
+    )
+    target_link_libraries(quirky_native PRIVATE
+        ${TORCH_LIB}
+        ${TORCH_CPU_LIB}
+        ${C10_LIB}
+        dl
+        pthread
+    )
+    if(TORCH_CUDA_LIB AND CUDAToolkit_FOUND)
+        target_link_libraries(quirky_native PRIVATE
+            -Wl,--no-as-needed
+            ${TORCH_CUDA_LIB}
+            ${C10_CUDA_LIB}
+            -Wl,--as-needed
+            CUDA::cudart_static
+        )
+        set_target_properties(quirky_native PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+    endif()
+    set_target_properties(quirky_native PROPERTIES
+        BUILD_RPATH "${TORCH_LIB_DIR}"
+        INSTALL_RPATH "${TORCH_LIB_DIR}"
+    )
 endif()
-
-set_target_properties(quirky_native PROPERTIES
-    BUILD_RPATH "${TORCH_LIB_DIR}"
-    INSTALL_RPATH "${TORCH_LIB_DIR}"
-)

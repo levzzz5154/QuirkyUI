@@ -1,4 +1,4 @@
-name: Release Linux Archives
+name: Release Linux & Windows Archives
 
 on:
   push:
@@ -73,9 +73,68 @@ jobs:
           name: quirkyui-linux-${{ matrix.tag }}
           path: quirky-app/build/distributions/quirkyui-*.tar.gz
 
+  build-release-windows:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: "2.10.0+cu128"
+            tag: "cu128"
+            libtorch_url: "https://download.pytorch.org/libtorch/cu128/libtorch-win-shared-with-deps-2.10.0%2Bcu128.zip"
+            install_cuda: true
+            portable_cuda: true
+          - flavor: "2.10.0+cpu"
+            tag: "cpu"
+            libtorch_url: "https://download.pytorch.org/libtorch/cpu/libtorch-win-shared-with-deps-2.10.0%2Bcpu.zip"
+            install_cuda: false
+            portable_cuda: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install CUDA Toolkit 12.8 (Windows)
+        if: matrix.install_cuda
+        uses: Jimver/cuda-toolkit@v0.2.26
+        with:
+          cuda: "12.8.0"
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand_dev", "cusolver_dev", "cusparse_dev", "cufft_dev", "cccl"]'
+
+      - name: Download pinned Windows LibTorch (${{ matrix.flavor }})
+        shell: pwsh
+        run: |
+          $url = "${{ matrix.libtorch_url }}"
+          $zip = "$env:TEMP\libtorch.zip"
+          curl.exe -fSL "$url" -o "$zip"
+          Expand-Archive -Path "$zip" -DestinationPath "$env:USERPROFILE" -Force
+          Remove-Item "$zip" -Force
+          "QUIRKY_TORCH_DIR=$env:USERPROFILE\libtorch" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "QUIRKY_TORCH_LIB=$env:USERPROFILE\libtorch\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build native DLL & package Windows zip (${{ matrix.tag }})
+        shell: pwsh
+        run: |
+          .\gradlew.bat :quirky-app:packageWindowsZip `
+            -PruntimeFlavor=${{ matrix.flavor }} `
+            -PportableCuda=${{ matrix.portable_cuda }} `
+            --no-daemon
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quirkyui-windows-${{ matrix.tag }}
+          path: quirky-app/build/distributions/quirkyui-*.zip
+
   publish-github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-release
+    needs: [build-release, build-release-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -88,4 +147,6 @@ jobs:
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
-          files: dist/quirkyui-*.tar.gz
+          files: |
+            dist/quirkyui-*.tar.gz
+            dist/quirkyui-*.zip

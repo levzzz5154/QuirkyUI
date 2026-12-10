@@ -148,7 +148,7 @@ QuirkyUI never requires duplicating model files — all four sources below are m
 ---
 
 ## Known Limitations (`v0.5.0-alpha`)
-- **Platform**: Linux x86_64 only (NVIDIA CUDA + CPU fallback); Windows/macOS and ROCm/Metal are not yet supported.
+- **Platform**: Linux x86_64 and Windows x86_64 (NVIDIA CUDA + CPU fallback); macOS and ROCm/Metal are not yet supported.
 - **Native Model Coverage**: SDXL (with ControlNet, CLIP Vision & IP-Adapter), Anima, MOSS-Image, Krea 2, Flux 2 Klein, Qwen-Image 2.1, PiD 1.5, Microraptor, and RRDBNet/SRVGGNetCompact/RCAN upscalers are implemented natively. Flux.1, SD 1.5, and Video/Audio stacks are not yet implemented natively (use `--connect` against a ComfyUI backend for those workflows).
 - **Custom Nodes**: Embedded mode loads Kotlin `.quirky.kts` scripts and `.jar` plugins rather than Python `*.py` custom nodes. See [docs/COMFYUI_GAPS.md](docs/COMFYUI_GAPS.md) for the full parity audit.
 

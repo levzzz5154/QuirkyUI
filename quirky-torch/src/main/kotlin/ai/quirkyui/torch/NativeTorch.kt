@@ -6,6 +6,11 @@ import java.io.File
 object NativeLibraryLoader {
     private val logger = LoggerFactory.getLogger(NativeLibraryLoader::class.java)
 
+    private val isWindows: Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    private val torchMarker: String = if (isWindows) "torch.dll" else "libtorch.so"
+    private val aimdoMarker: String = if (isWindows) "aimdo.dll" else "aimdo.so"
+    private val nativeLibName: String = if (isWindows) "quirky_native.dll" else "libquirky_native.so"
+
     @Volatile
     private var loaded = false
 
@@ -16,14 +21,29 @@ object NativeLibraryLoader {
         val torchLibDir = findTorchLibDir()
         if (torchLibDir != null) {
             // Preload CUDA/LibTorch shared libraries in dependency order if present
-            listOf(
-                "libtorch_global_deps.so",
-                "libc10.so",
-                "libc10_cuda.so",
-                "libtorch_cpu.so",
-                "libtorch_cuda.so",
-                "libtorch.so",
-            ).forEach { name ->
+            val preloadList = if (isWindows) {
+                listOf(
+                    "libiomp5md.dll",
+                    "uv.dll",
+                    "asmjit.dll",
+                    "fbgemm.dll",
+                    "c10.dll",
+                    "c10_cuda.dll",
+                    "torch_cpu.dll",
+                    "torch_cuda.dll",
+                    "torch.dll",
+                )
+            } else {
+                listOf(
+                    "libtorch_global_deps.so",
+                    "libc10.so",
+                    "libc10_cuda.so",
+                    "libtorch_cpu.so",
+                    "libtorch_cuda.so",
+                    "libtorch.so",
+                )
+            }
+            preloadList.forEach { name ->
                 val f = File(torchLibDir, name)
                 if (f.isFile) {
                     try {
@@ -44,12 +64,13 @@ object NativeLibraryLoader {
                 System.loadLibrary("quirky_native")
             }
         } catch (e: UnsatisfiedLinkError) {
+            val setupHint = if (isWindows) "`bin\\setup-runtime.ps1`" else "`./bin/setup-runtime.sh`"
             val hint = if (torchLibDir == null) {
-                "LibTorch (libtorch.so) was not found. Run `./bin/setup-runtime.sh` to install the matching LibTorch runtime, " +
+                "LibTorch ($torchMarker) was not found. Run $setupHint to install the matching LibTorch runtime, " +
                     "or set QUIRKY_TORCH_DIR=/path/to/libtorch, or launch with `--connect http://127.0.0.1:8188` to use a remote ComfyUI server."
             } else {
-                "Failed to load libquirky_native.so against LibTorch at ${torchLibDir.absolutePath}. " +
-                    "If your LibTorch/PyTorch version differs from the prebuilt binary, run `./bin/setup-runtime.sh` or `./bin/rebuild-native.sh`."
+                "Failed to load $nativeLibName against LibTorch at ${torchLibDir.absolutePath}. " +
+                    "If your LibTorch/PyTorch version differs from the prebuilt binary, run $setupHint."
             }
             throw UnsatisfiedLinkError("${e.message}\n$hint").apply { initCause(e) }
         }
@@ -67,17 +88,17 @@ object NativeLibraryLoader {
             System.getenv("LIBTORCH_HOME")?.let { "$it/lib" },
             System.getenv("LIBTORCH")?.let { "$it/lib" },
         ).map(::File)
-        explicit.firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }?.let { return it }
+        explicit.firstOrNull { it.isDirectory && File(it, torchMarker).isFile }?.let { return it }
 
         val home = System.getProperty("user.home").orEmpty()
-        findInPythonEnvs(home, "torch/lib", "libtorch.so")?.let { return it }
+        findInPythonEnvs(home, "torch/lib", torchMarker)?.let { return it }
 
         return listOf(
             File(home, "libtorch/lib"),
             File("/opt/libtorch/lib"),
             File("/usr/local/libtorch/lib"),
             File("/usr/local/lib"),
-        ).firstOrNull { it.isDirectory && File(it, "libtorch.so").isFile }
+        ).firstOrNull { it.isDirectory && File(it, torchMarker).isFile }
     }
 
     fun findAimdoLib(): File? {
@@ -89,12 +110,12 @@ object NativeLibraryLoader {
             "runtime/comfy_aimdo",
         ).map(::File)
         for (dir in explicit) {
-            val so = File(dir, "aimdo.so")
+            val so = File(dir, aimdoMarker)
             if (so.isFile) return so
         }
         val home = System.getProperty("user.home").orEmpty()
-        findInPythonEnvs(home, "comfy_aimdo", "aimdo.so")?.let { dir ->
-            return File(dir, "aimdo.so")
+        findInPythonEnvs(home, "comfy_aimdo", aimdoMarker)?.let { dir ->
+            return File(dir, aimdoMarker)
         }
         return null
     }
@@ -128,11 +149,11 @@ object NativeLibraryLoader {
 
     private fun findNativeLib(): File? {
         val candidates = listOfNotNull(
-            System.getProperty("quirky.native.dir")?.let { File(it, "libquirky_native.so") },
-            System.getenv("QUIRKY_NATIVE_DIR")?.let { File(it, "libquirky_native.so") },
-            File("native/libquirky_native.so"),
-            File("native/build/libquirky_native.so"),
-            File("../native/build/libquirky_native.so"),
+            System.getProperty("quirky.native.dir")?.let { File(it, nativeLibName) },
+            System.getenv("QUIRKY_NATIVE_DIR")?.let { File(it, nativeLibName) },
+            File("native/$nativeLibName"),
+            File("native/build/$nativeLibName"),
+            File("../native/build/$nativeLibName"),
         )
         return candidates.firstOrNull { it.isFile }
     }
