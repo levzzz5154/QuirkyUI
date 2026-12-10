@@ -124,6 +124,13 @@ QuirkyUI never requires duplicating model files — all four sources below are m
 
 ---
 
+## JVM & Native Bridge Choice (JDK 25 LTS)
+- **Target Runtime**: **JDK/JRE 25 LTS** (bytecode major version 69), built with **Gradle 9.8.0** and **Kotlin 2.3.21**. Release launchers automatically detect any installed Java 25+ (including `/usr/lib/jvm/java-25-openjdk*`) or download **Eclipse Temurin 25 JRE** (~59 MB) into `./runtime/jre/`.
+- **Runtime Flags**: Launches with `-XX:+UseCompactObjectHeaders` (JEP 519, lower JVM heap footprint alongside VRAM/native allocations) and `--enable-native-access=ALL-UNNAMED` (JEP 472 native-access opt-in for both `libquirky_native.so` and Compose/Skiko).
+- **JNI vs. Panama FFM**: `libquirky_native.so` intentionally remains a **JNI** bridge because LibTorch (`at::Tensor`, ATen, CUDA kernels) is a C++ API that cannot be called directly over a C ABI; JDK 25's finalized **Foreign Function & Memory (FFM)** API is available for any future pure-C library integrations or >2 GB `MemorySegment` mappings.
+
+---
+
 ## Project Structure
 
 | Module | Responsibility |
@@ -131,7 +138,7 @@ QuirkyUI never requires duplicating model files — all four sources below are m
 | `native/` | C++20/CUDA JNI bridge (`libquirky_native.so`) for LibTorch, INT8 ConvRot, FP8 `_scaled_mm`, `chunkGatedDeltaRule`, POSIX `mmap`, and `comfy-aimdo` VBAR |
 | `quirky-torch/` | Kotlin `Tensor`, RAII `tensorScope`, `SafetensorsFile`, `GgufFile`, `AimdoManager`, `VramCoordinator` |
 | `quirky-core/` | Execution Engine v2, `NodeRegistry`, `FolderPaths`, `QuirkyRuntimeSettings`, LiteGraph JSON & PNG metadata codecs |
-| `quirky-models/` | Tokenizers, 37 samplers / 13 schedulers, `LycorisCodec`, `TextualInversion`, `TaesdPreviewDecoder`, SDXL, Anima, MOSS-Image, Krea 2 |
+| `quirky-models/` | Tokenizers, 37 samplers / 13 schedulers, `LycorisCodec`, `TextualInversion`, `TaesdPreviewDecoder`, NVFP4/FP8/INT8/GGUF, SDXL, Anima, MOSS-Image, Krea 2, Flux 2 Klein, Qwen-Image 2.1, PiD 1.5, RRDBNet/SRVGGNetCompact/RCAN upscalers |
 | `quirky-nodes/` | 130+ built-in ComfyUI nodes + `.quirky.kts` / `.jar` SPI `CustomNodeManager` |
 | `quirky-plugins/` | 18 modular `QuirkyPlugin` / `QuirkyUiExtension` packs compiled to `custom_nodes/*.jar` |
 | `quirky-server/` | Ktor HTTP + WebSocket server with `/` and `/api/*` ComfyUI API parity |
