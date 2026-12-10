@@ -100,7 +100,7 @@ val detectedAimdoDir: String? by lazy {
 
 subprojects {
     group = "ai.quirkyui"
-    version = "0.5.1-alpha"
+    version = "0.5.2-alpha"
 
     apply(plugin = "org.jetbrains.kotlin.jvm")
     apply(plugin = "org.jetbrains.kotlin.plugin.serialization")
