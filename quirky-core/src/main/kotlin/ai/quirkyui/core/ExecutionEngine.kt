@@ -472,7 +472,7 @@ class ExecutionEngine(
                             NodeResult(outputs = List(def.outputs.size) { ListOutputPayload(emptyList()) })
                         } else {
                             val perSlotCollected = List(def.outputs.size) { mutableListOf<Any?>() }
-                            var lastUi: JsonObject? = null
+                            var mergedUi: JsonObject? = null
                             for (idx in 0 until maxLen) {
                                 val sliceInputs = LinkedHashMap<String, Any?>()
                                 for ((k, v) in resolvedInputs) {
@@ -482,7 +482,32 @@ class ExecutionEngine(
                                     } else v
                                 }
                                 val r = executeNodeSingle(nodeId, def, sliceInputs)
-                                if (r.ui != null) lastUi = r.ui
+                                val rUi = r.ui
+                                if (rUi != null) {
+                                    val prevUi = mergedUi
+                                    mergedUi = if (prevUi == null) {
+                                        rUi
+                                    } else {
+                                        buildJsonObject {
+                                            for ((uk, uv) in prevUi) {
+                                                val nextV = rUi[uk]
+                                                if (uv is JsonArray && nextV is JsonArray) {
+                                                    put(uk, buildJsonArray {
+                                                        for (el in uv) add(el)
+                                                        for (el in nextV) add(el)
+                                                    })
+                                                } else if (nextV != null) {
+                                                    put(uk, nextV)
+                                                } else {
+                                                    put(uk, uv)
+                                                }
+                                            }
+                                            for ((uk, uv) in rUi) {
+                                                if (uk !in prevUi) put(uk, uv)
+                                            }
+                                        }
+                                    }
+                                }
                                 for (s in perSlotCollected.indices) {
                                     val outVal = r.outputs.getOrNull(s)
                                     if (outVal is ListOutputPayload) {
@@ -496,7 +521,7 @@ class ExecutionEngine(
                             }
                             NodeResult(
                                 outputs = perSlotCollected.map { ListOutputPayload(it) },
-                                ui = lastUi,
+                                ui = mergedUi,
                             )
                         }
                     }

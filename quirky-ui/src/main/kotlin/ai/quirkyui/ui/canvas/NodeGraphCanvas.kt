@@ -1821,10 +1821,12 @@ private fun LiteGraphNodeView(
                     )
                 }
 
-                // ---- Live Latent Preview OR Generated Output Image Thumbnail ----
+                // ---- Live Latent Preview OR Generated Output Image Thumbnail(s) ----
                 val suppressDefaultPreview = customRenderer?.suppressesDefaultPreview(node) == true
-                val displayBmp = if (suppressDefaultPreview) null else (node.livePreview ?: node.previewImages.lastOrNull())
-                if (displayBmp != null) {
+                val liveBmp = if (suppressDefaultPreview) null else node.livePreview
+                val galleryBmps = if (suppressDefaultPreview || liveBmp != null) emptyList() else node.previewImages
+                if (liveBmp != null || galleryBmps.size == 1) {
+                    val displayBmp = liveBmp ?: galleryBmps[0]
                     val hasMask = state.hasMaskApplied(node)
                     Box(
                         modifier = Modifier
@@ -1877,6 +1879,51 @@ private fun LiteGraphNodeView(
                                     lineHeight = 10f.wSp(),
                                     fontWeight = FontWeight.Bold,
                                 )
+                            }
+                        }
+                    }
+                } else if (galleryBmps.size > 1) {
+                    val cols = ceil(kotlin.math.sqrt(galleryBmps.size.toDouble())).toInt().coerceAtLeast(2)
+                    val rows = (galleryBmps.size + cols - 1) / cols
+                    val gap = 2f.wDp()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = true)
+                            .padding(6f.wDp())
+                            .clip(RoundedCornerShape(4f.wDp()))
+                            .background(Color(0xFF17191E))
+                            .padding(gap),
+                        verticalArrangement = Arrangement.spacedBy(gap),
+                    ) {
+                        for (r in 0 until rows) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(gap),
+                            ) {
+                                for (c in 0 until cols) {
+                                    val idx = r * cols + c
+                                    if (idx < galleryBmps.size) {
+                                        val tileBmp = galleryBmps[idx]
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(2f.wDp()))
+                                                .background(Color(0xFF111318))
+                                                .clickable { state.lightboxBitmap = tileBmp },
+                                        ) {
+                                            Image(
+                                                bitmap = tileBmp,
+                                                contentDescription = "Preview ${idx + 1}/${galleryBmps.size}",
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
                             }
                         }
                     }
