@@ -122,8 +122,8 @@ jobs:
         shell: pwsh
         run: |
           .\gradlew.bat :quirky-app:packageWindowsZip `
-            -PruntimeFlavor=${{ matrix.flavor }} `
-            -PportableCuda=${{ matrix.portable_cuda }} `
+            "-PruntimeFlavor=${{ matrix.flavor }}" `
+            "-PportableCuda=${{ matrix.portable_cuda }}" `
             --no-daemon
 
       - name: Upload Windows release artifact
