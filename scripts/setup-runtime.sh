@@ -65,7 +65,13 @@ java_major_version() {
 
 find_java25() {
     local cand
-    for cand in "$RUNTIME_DIR/jre/bin/java" "${JAVA_HOME:+$JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
+    for cand in \
+        "$RUNTIME_DIR/jre/bin/java" \
+        "${JAVA_HOME:+$JAVA_HOME/bin/java}" \
+        "$(command -v java 2>/dev/null || true)" \
+        "/usr/lib/jvm/java-25-openjdk/bin/java" \
+        "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+    do
         [[ -n "$cand" && -x "$cand" ]] || continue
         local maj
         maj="$(java_major_version "$cand" || true)"

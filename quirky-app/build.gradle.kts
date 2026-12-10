@@ -241,7 +241,7 @@ val stageLinuxDist by tasks.registering(Sync::class) {
 
             # Locate Java 25+ (or auto-download Eclipse Temurin 25 JRE into runtime/jre/)
             JAVA_BIN=""
-            for cand in "${'$'}APP_DIR/runtime/jre/bin/java" "${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
+            for cand in "${'$'}APP_DIR/runtime/jre/bin/java" "${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)" "/usr/lib/jvm/java-25-openjdk/bin/java" "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"; do
                 [[ -n "${'$'}cand" && -x "${'$'}cand" ]] || continue
                 JAVA_MAJ="$("${'$'}cand" -version 2>&1 | sed -nE 's/.*version "([0-9]+)(\.[0-9]+)?.*".*/\1/p' | head -n 1)"
                 if [[ -n "${'$'}JAVA_MAJ" && "${'$'}JAVA_MAJ" -ge 25 ]]; then
