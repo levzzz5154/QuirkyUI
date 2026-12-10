@@ -366,6 +366,10 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
                 Text("TEMPLATES", color = LiteGraphTheme.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
             }
             val templates = listOf(
+                "Flux 2 Klein (FP8/NVFP4 + Qwen3-8B)" to { state.loadFlux2KleinTemplate() },
+                "Qwen-Image 2.1 (INT8-ConvRot + Qwen3-VL-8B)" to { state.loadQwenImage21Template() },
+                "PiD 1.5 (4-Step Pixel Diffusion Upscale)" to { state.loadPidUpscaleTemplate() },
+                "Tiled Upscale (RCAN + Steudio DaC)" to { state.loadSteudioTiledUpscaleTemplate() },
                 "Krea 2 (INT8-ConvRot + Qwen3-VL-4B)" to { state.loadKrea2Template() },
                 "MOSS-Image + Bounding Box Editor" to { state.loadMossBboxTemplate() },
                 "MOSS-Image INT8-ConvRot + aimdo" to { state.loadMossImageTemplate() },

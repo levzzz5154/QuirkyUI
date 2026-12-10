@@ -4450,4 +4450,242 @@ class GraphEditorState(
         markActiveTabDirty(false)
         statusMessage = "Loaded Krea 2 (SingleStreamDiT INT8-ConvRot + Qwen3-VL-4B + Wan 2.1 VAE) template"
     }
+
+    fun loadFlux2KleinTemplate() = withoutUndoRecording {
+        subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
+        nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
+        nextNodeId = 1; nextLinkId = 1
+        currentWorkflowName = "flux2_klein.json"
+
+        val unets = schemas["UNETLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val clips = schemas["CLIPLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val vaes = schemas["VAELoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+
+        val kleinUnet = unets.firstOrNull { it.contains("klein", true) }
+            ?: "flux-2-klein-9b-fp8mixed.safetensors"
+        val qwen3 = clips.firstOrNull { it.contains("qwen_3_8b", true) || it.contains("qwen3_8b", true) }
+            ?: clips.firstOrNull { it.contains("qwen_3_4b", true) }
+            ?: "qwen_3_8b_fp8mixed.safetensors"
+        val flux2Vae = vaes.firstOrNull { it.contains("flux2", true) }
+            ?: "flux2-vae.safetensors"
+
+        val unet = addNode("UNETLoader", 30f, 50f, mapOf("unet_name" to kleinUnet, "weight_dtype" to "default"))
+        val clip = addNode("CLIPLoader", 30f, 200f, mapOf("clip_name" to qwen3, "type" to "flux2", "device" to "default"))
+        val vae = addNode("VAELoader", 30f, 380f, mapOf("vae_name" to flux2Vae))
+
+        val pos = addNode(
+            "CLIPTextEncode", 410f, 120f,
+            mapOf("text" to "A cinematic photograph of a luminous fox standing on a misty alpine ridge at golden hour, crisp fur detail, natural bokeh, 35mm lens."),
+        )
+        pos.title = "CLIP Text Encode (Prompt)"
+        pos.color = "#233B28"
+        val neg = addNode("CLIPTextEncode", 410f, 320f, mapOf("text" to ""))
+        neg.title = "CLIP Text Encode (Negative)"
+        neg.color = "#3B2323"
+
+        val latent = addNode("EmptyFlux2LatentImage", 410f, 510f, mapOf("width" to "1024", "height" to "1024", "batch_size" to "1"))
+        val sampler = addNode(
+            "KSampler", 820f, 120f,
+            mapOf("seed" to "42", "steps" to "4", "cfg" to "1.0", "sampler_name" to "euler", "scheduler" to "simple", "denoise" to "1.0"),
+        )
+        val decode = addNode("VAEDecode", 1180f, 200f)
+        val save = addNode("SaveImage", 1460f, 170f, mapOf("filename_prefix" to "QuirkyUI_Flux2Klein"))
+
+        connect(unet.id, 0, sampler.id, 0)
+        connect(clip.id, 0, pos.id, 0)
+        connect(clip.id, 0, neg.id, 0)
+        connect(pos.id, 0, sampler.id, 1)
+        connect(neg.id, 0, sampler.id, 2)
+        connect(latent.id, 0, sampler.id, 3)
+        connect(sampler.id, 0, decode.id, 0)
+        connect(vae.id, 0, decode.id, 1)
+        connect(decode.id, 0, save.id, 0)
+
+        clearUndoHistory()
+        markActiveTabDirty(false)
+        statusMessage = "Loaded Flux 2 Klein template"
+    }
+
+    fun loadQwenImage21Template() = withoutUndoRecording {
+        subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
+        nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
+        nextNodeId = 1; nextLinkId = 1
+        currentWorkflowName = "qwen_image_2.1.json"
+
+        val unets = schemas["UNETLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val clips = schemas["CLIPLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val vaes = schemas["VAELoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+
+        val qwUnet = unets.firstOrNull { it.contains("qwen_image_2.1", true) || it.contains("qwen_image21", true) }
+            ?: "qwen_image_2.1_int8_convrot.safetensors"
+        val qwClip = clips.firstOrNull { it.contains("qwen3vl_8b", true) }
+            ?: "qwen3vl_8b_int8_convrot.safetensors"
+        val qwVae = vaes.firstOrNull { it.contains("qwen_image_2.1", true) }
+            ?: "qwen_image_2.1_vae_bf16.safetensors"
+
+        val unet = addNode("UNETLoader", 30f, 50f, mapOf("unet_name" to qwUnet, "weight_dtype" to "default"))
+        val clip = addNode("CLIPLoader", 30f, 200f, mapOf("clip_name" to qwClip, "type" to "qwen_image21", "device" to "default"))
+        val vae = addNode("VAELoader", 30f, 380f, mapOf("vae_name" to qwVae))
+
+        val pos = addNode(
+            "CLIPTextEncode", 410f, 120f,
+            mapOf("text" to "A serene Japanese maple garden in autumn beside a quiet koi pond with wooden bridge, morning sunlight filtering through crimson leaves, ultra-detailed photography."),
+        )
+        pos.title = "CLIP Text Encode (Prompt)"
+        pos.color = "#233B28"
+        val neg = addNode("CLIPTextEncode", 410f, 320f, mapOf("text" to ""))
+        neg.title = "CLIP Text Encode (Negative)"
+        neg.color = "#3B2323"
+
+        val latent = addNode("EmptyQwenImage21LatentImage", 410f, 510f, mapOf("width" to "1024", "height" to "1024", "batch_size" to "1"))
+        val sampler = addNode(
+            "KSampler", 820f, 120f,
+            mapOf("seed" to "42", "steps" to "20", "cfg" to "4.0", "sampler_name" to "euler", "scheduler" to "simple", "denoise" to "1.0"),
+        )
+        val decode = addNode("VAEDecode", 1180f, 200f)
+        val save = addNode("SaveImage", 1460f, 170f, mapOf("filename_prefix" to "QuirkyUI_QwenImage21"))
+
+        connect(unet.id, 0, sampler.id, 0)
+        connect(clip.id, 0, pos.id, 0)
+        connect(clip.id, 0, neg.id, 0)
+        connect(pos.id, 0, sampler.id, 1)
+        connect(neg.id, 0, sampler.id, 2)
+        connect(latent.id, 0, sampler.id, 3)
+        connect(sampler.id, 0, decode.id, 0)
+        connect(vae.id, 0, decode.id, 1)
+        connect(decode.id, 0, save.id, 0)
+
+        clearUndoHistory()
+        markActiveTabDirty(false)
+        statusMessage = "Loaded Qwen-Image 2.1 template"
+    }
+
+    fun loadPidUpscaleTemplate() = withoutUndoRecording {
+        subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
+        nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
+        nextNodeId = 1; nextLinkId = 1
+        currentWorkflowName = "pid_upscale.json"
+
+        val unets = schemas["UNETLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val clips = schemas["CLIPLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val vaes = schemas["VAELoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+
+        val pidUnet = unets.firstOrNull { it.contains("pid", true) }
+            ?: "pid_1.5_qwenimage_1024_to_4096_4step_int8_convrot.safetensors"
+        val anyClip = clips.firstOrNull() ?: "qwen_3_06b_base.safetensors"
+        val qwVae = vaes.firstOrNull { it.contains("qwen_image_vae", true) || it.contains("wan_2.1_vae", true) }
+            ?: "qwen_image_vae.safetensors"
+
+        val unet = addNode("UNETLoader", 30f, 50f, mapOf("unet_name" to pidUnet, "weight_dtype" to "default"))
+        val clip = addNode("CLIPLoader", 30f, 200f, mapOf("clip_name" to anyClip, "type" to "anima", "device" to "default"))
+        val vae = addNode("VAELoader", 30f, 380f, mapOf("vae_name" to qwVae))
+        val loadImg = addNode("LoadImage", 30f, 530f)
+
+        val emptyPrompt = addNode("CLIPTextEncode", 390f, 180f, mapOf("text" to ""))
+        val vaeEnc = addNode("VAEEncode", 390f, 430f)
+        val pidCond = addNode(
+            "PiDConditioning", 730f, 220f,
+            mapOf("latent_format" to "qwenimage", "degrade_sigma" to "0.0"),
+        )
+        val pixLatent = addNode("EmptyPixelSpaceLatentImage", 730f, 430f, mapOf("width" to "2048", "height" to "2048", "batch_size" to "1"))
+        val sampler = addNode(
+            "KSampler", 1090f, 140f,
+            mapOf("seed" to "42", "steps" to "4", "cfg" to "1.0", "sampler_name" to "euler", "scheduler" to "simple", "denoise" to "1.0"),
+        )
+        val decode = addNode("VAEDecode", 1450f, 200f)
+        val save = addNode("SaveImage", 1730f, 170f, mapOf("filename_prefix" to "QuirkyUI_PiD"))
+
+        connect(clip.id, 0, emptyPrompt.id, 0)
+        connect(loadImg.id, 0, vaeEnc.id, 0)
+        connect(vae.id, 0, vaeEnc.id, 1)
+        connect(emptyPrompt.id, 0, pidCond.id, 0)
+        connect(vaeEnc.id, 0, pidCond.id, 1)
+
+        connect(unet.id, 0, sampler.id, 0)
+        connect(pidCond.id, 0, sampler.id, 1)
+        connect(pidCond.id, 0, sampler.id, 2)
+        connect(pixLatent.id, 0, sampler.id, 3)
+
+        connect(sampler.id, 0, decode.id, 0)
+        connect(vae.id, 0, decode.id, 1)
+        connect(decode.id, 0, save.id, 0)
+
+        clearUndoHistory()
+        markActiveTabDirty(false)
+        statusMessage = "Loaded PiD 1.5 (4-step Pixel Diffusion Upscale) template"
+    }
+
+    fun loadSteudioTiledUpscaleTemplate() = withoutUndoRecording {
+        subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
+        nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
+        nextNodeId = 1; nextLinkId = 1
+        currentWorkflowName = "steudio_tiled_upscale.json"
+
+        val unets = schemas["UNETLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val clips = schemas["CLIPLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val vaes = schemas["VAELoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val upscalers = schemas["UpscaleModelLoader"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+
+        val animaUnet = unets.firstOrNull { it.contains("anima", true) } ?: unets.firstOrNull().orEmpty()
+        val animaClip = clips.firstOrNull { it.contains("qwen_3_06b", true) } ?: clips.firstOrNull().orEmpty()
+        val animaVae = vaes.firstOrNull { it.contains("qwen_image_vae", true) || it.contains("wan_2.1_vae", true) } ?: vaes.firstOrNull().orEmpty()
+        val upModel = upscalers.firstOrNull { it.contains("RCAN", true) || it.contains("AnimeSharp", true) }
+            ?: upscalers.firstOrNull().orEmpty()
+
+        val unet = addNode("UNETLoader", 30f, 40f, mapOf("unet_name" to animaUnet, "weight_dtype" to "default"))
+        val clip = addNode("CLIPLoader", 30f, 190f, mapOf("clip_name" to animaClip, "type" to "anima", "device" to "default"))
+        val vae = addNode("VAELoader", 30f, 360f, mapOf("vae_name" to animaVae))
+        val loadImg = addNode("LoadImage", 30f, 510f)
+        val upLoader = addNode("UpscaleModelLoader", 30f, 720f, mapOf("model_name" to upModel))
+
+        val pos = addNode("CLIPTextEncode", 390f, 80f, mapOf("text" to "masterpiece, best quality, sharp crisp details"))
+        pos.color = "#233B28"
+        val neg = addNode("CLIPTextEncode", 390f, 250f, mapOf("text" to "blurry, low quality, artifacts"))
+        neg.color = "#3B2323"
+        val upImg = addNode("ImageUpscaleWithModel", 390f, 530f)
+
+        val dac = addNode(
+            "Divide and Conquer Algorithm", 710f, 470f,
+            mapOf("tile_width" to "1024", "tile_height" to "1024", "min_scale_factor" to "2.0", "tile_order" to "spiral"),
+        )
+        val selTile = addNode("Divide Image and Select Tile", 1070f, 520f, mapOf("tile_index" to "0"))
+        val vaeEnc = addNode("VAEEncode", 1070f, 340f)
+        val sampler = addNode(
+            "KSampler", 1410f, 180f,
+            mapOf("seed" to "42", "steps" to "10", "cfg" to "4.0", "sampler_name" to "er_sde", "scheduler" to "simple", "denoise" to "0.4"),
+        )
+        val decode = addNode("VAEDecode", 1770f, 180f)
+        val combine = addNode("Combine Tiles", 1770f, 430f, mapOf("feather" to "32"))
+        val save = addNode("SaveImage", 2090f, 390f, mapOf("filename_prefix" to "QuirkyUI_TiledUpscale"))
+
+        connect(clip.id, 0, pos.id, 0)
+        connect(clip.id, 0, neg.id, 0)
+        connect(upLoader.id, 0, upImg.id, 0)
+        connect(loadImg.id, 0, upImg.id, 1)
+        connect(upImg.id, 0, dac.id, 0)
+
+        connect(dac.id, 0, selTile.id, 0)
+        connect(dac.id, 1, selTile.id, 1)
+        connect(selTile.id, 0, vaeEnc.id, 0)
+        connect(vae.id, 0, vaeEnc.id, 1)
+
+        connect(unet.id, 0, sampler.id, 0)
+        connect(pos.id, 0, sampler.id, 1)
+        connect(neg.id, 0, sampler.id, 2)
+        connect(vaeEnc.id, 0, sampler.id, 3)
+
+        connect(sampler.id, 0, decode.id, 0)
+        connect(vae.id, 0, decode.id, 1)
+        connect(decode.id, 0, combine.id, 0)
+        connect(dac.id, 1, combine.id, 1)
+        connect(combine.id, 0, save.id, 0)
+
+        clearUndoHistory()
+        markActiveTabDirty(false)
+        statusMessage = "Loaded Steudio Divide & Conquer Tiled Upscale template"
+    }
 }
