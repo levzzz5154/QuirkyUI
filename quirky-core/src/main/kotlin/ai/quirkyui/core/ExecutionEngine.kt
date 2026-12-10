@@ -426,8 +426,8 @@ class ExecutionEngine(
                 }
                 signatures[nodeId] = sig
 
-                // Check cache hit
-                val cachedEntry = if (!forceUncached && !def.isOutputNode && QuirkyRuntimeSettings.cacheMode != ExecutionCacheMode.NONE) {
+                // Check cache hit (matches ComfyUI: output nodes like SaveImage are also cached when all inputs are unchanged)
+                val cachedEntry = if (!forceUncached && QuirkyRuntimeSettings.cacheMode != ExecutionCacheMode.NONE) {
                     getCached(nodeId)
                 } else null
 
@@ -568,7 +568,7 @@ class ExecutionEngine(
                     runCatching { ai.quirkyui.torch.TorchRuntime.emptyCache() }
                 }
                 results[nodeId] = finalResult
-                if (!def.isOutputNode && !forceUncached && finalResult.outputs.none { it is ExecutionBlocker }) {
+                if (!forceUncached && finalResult.outputs.none { it is ExecutionBlocker }) {
                     putCached(nodeId, CachedEntry(sig, finalResult))
                 }
                 if (finalResult.ui != null) {
