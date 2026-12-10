@@ -37,6 +37,9 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y cmake g++ unzip curl
 
@@ -100,6 +103,9 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install CUDA Toolkit 12.8 (Windows)
         if: matrix.install_cuda
         shell: pwsh
@@ -114,6 +120,7 @@ jobs:
             throw "CUDA 12.8 nvcc.exe not found at $cudaPath\bin\nvcc.exe (exit=$($p.ExitCode))"
           }
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_PATH_V12_8=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CUDA_HOME=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
