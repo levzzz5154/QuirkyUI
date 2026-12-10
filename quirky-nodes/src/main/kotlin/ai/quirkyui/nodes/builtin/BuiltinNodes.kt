@@ -193,7 +193,7 @@ object BuiltinNodes {
             displayName = "Load CLIP"
             category = "advanced/loaders"
             comboInput("clip_name") { FolderPaths.listFiles("text_encoders").ifEmpty { listOf("none") } }
-            comboInput("type", listOf("anima", "moss_image", "krea2", "stable_diffusion", "sdxl", "lumina2", "qwen_image", "wan", "flux2"), default = "anima")
+            comboInput("type", listOf("anima", "moss_image", "krea2", "flux2", "klein", "qwen_image21", "qwen_image", "stable_diffusion", "sdxl", "lumina2", "wan"), default = "anima")
             comboInput("device", listOf("default", "cpu"), default = "default", required = false)
             output("CLIP", "CLIP")
             execute { inp ->
@@ -392,6 +392,69 @@ object BuiltinNodes {
             }
         },
 
+        quirkyNode("EmptyQwenImage21LatentImage") {
+            displayName = "Empty Qwen-Image 2.1 Latent"
+            category = "latent"
+            intInput("width", default = 1024, min = 64, max = 8192, step = 16)
+            intInput("height", default = 1024, min = 64, max = 8192, step = 16)
+            intInput("batch_size", default = 1, min = 1, max = 64)
+            output("LATENT", "LATENT")
+            execute { inp ->
+                val w = max(1, inp.int("width", 1024) / 16)
+                val h = max(1, inp.int("height", 1024) / 16)
+                val b = max(1, inp.int("batch_size", 1))
+                val t = untrackedScope { Tensor.zeros(b.toLong(), 64, h.toLong(), w.toLong(), dtype = DType.FLOAT32, device = Device.CPU) }
+                NodeResult(listOf(Latent(t)))
+            }
+        },
+
+        quirkyNode("EmptyPixelSpaceLatentImage") {
+            displayName = "Empty Pixel Space Latent (PiD)"
+            category = "latent"
+            intInput("width", default = 1024, min = 64, max = 8192, step = 16)
+            intInput("height", default = 1024, min = 64, max = 8192, step = 16)
+            intInput("batch_size", default = 1, min = 1, max = 64)
+            output("LATENT", "LATENT")
+            execute { inp ->
+                val w = max(16, inp.int("width", 1024))
+                val h = max(16, inp.int("height", 1024))
+                val b = max(1, inp.int("batch_size", 1))
+                val t = untrackedScope { Tensor.zeros(b.toLong(), 3, h.toLong(), w.toLong(), dtype = DType.FLOAT32, device = Device.CPU) }
+                NodeResult(listOf(Latent(t)))
+            }
+        },
+
+        quirkyNode("PiDConditioning") {
+            displayName = "PiD Conditioning"
+            category = "model/conditioning"
+            input("positive", "CONDITIONING")
+            input("latent", "LATENT")
+            comboInput("latent_format", listOf("flux", "sd3", "sdxl", "qwenimage"), default = "flux")
+            floatInput("degrade_sigma", default = 0.0, min = 0.0, max = 1.0, step = 0.01)
+            output("CONDITIONING", "CONDITIONING")
+            execute { inp ->
+                val pos = inp.require<Conditioning>("positive")
+                val lat = inp.require<Latent>("latent").samples
+                val fmtName = inp.string("latent_format", "flux").lowercase()
+                val degradeSigma = inp.float("degrade_sigma", 0.0f)
+                val fmt = when (fmtName) {
+                    "flux" -> if (lat.size(1) == 128L) LatentFormat.Flux2 else LatentFormat.Flux
+                    "sd3" -> LatentFormat.SD3
+                    "sdxl" -> LatentFormat.SDXL
+                    "qwenimage" -> LatentFormat.Wan21
+                    else -> error("Unknown PiD latent_format: $fmtName")
+                }
+                val lqLatent = untrackedScope {
+                    val processed = fmt.processIn(lat)
+                    if (processed.ndim == 5) processed.select(2, 0).contiguous() else processed
+                }
+                val updated = pos.map { entry ->
+                    entry.copy(metadata = entry.metadata + mapOf("lq_latent" to lqLatent, "degrade_sigma" to degradeSigma))
+                }
+                NodeResult(listOf(updated))
+            }
+        },
+
         quirkyNode("LatentUpscale") {
             displayName = "Upscale Latent"
             category = "latent"
@@ -521,8 +584,16 @@ object BuiltinNodes {
             output("IMAGE", "IMAGE")
             execute { inp ->
                 val samples = inp.require<Latent>("samples")
-                val vae = inp.require<VaeModel>("vae")
-                NodeResult(listOf(vae.decode(samples.samples)))
+                if (samples.samples.ndim == 4 && samples.samples.size(1) == 3L) {
+                    val img = untrackedScope {
+                        ((samples.samples.float32().cpu() + 1.0) * 0.5).clamp(0.0, 1.0)
+                            .permute(0, 2, 3, 1).contiguous()
+                    }
+                    NodeResult(listOf(ImageBatch(img)))
+                } else {
+                    val vae = inp.require<VaeModel>("vae")
+                    NodeResult(listOf(vae.decode(samples.samples)))
+                }
             }
         },
 

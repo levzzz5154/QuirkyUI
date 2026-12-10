@@ -103,9 +103,18 @@ class WeightStore(
             !it.isClosed && (it.dtype == DType.INT8 || it.dtype == DType.FLOAT8_E4M3FN || it.dtype == DType.FLOAT8_E5M2)
         }
 
-    /** Returns the logical tensor shape (even for compressed GGUF `UINT8` quantized tensors). */
-    fun logicalShape(key: String): LongArray? =
-        ggufQuantSpecs[key]?.logicalShape ?: opt(key)?.shape
+    /** Returns the logical tensor shape (even for compressed GGUF `UINT8` or NVFP4 `UINT8` quantized tensors). */
+    fun logicalShape(key: String): LongArray? {
+        ggufQuantSpecs[key]?.logicalShape?.let { return it }
+        val t = opt(key) ?: return null
+        if (t.dtype == DType.UINT8 && t.ndim == 2 && key.endsWith(".weight")) {
+            val prefix = key.removeSuffix(".weight")
+            if (quantConfigs[prefix]?.format == "nvfp4" || opt("$prefix.weight_scale_2") != null) {
+                return longArrayOf(t.size(0), t.size(1) * 2L)
+            }
+        }
+        return t.shape
+    }
 
     operator fun get(key: String): Tensor =
         stagedLayer.get()?.get(key)
@@ -147,6 +156,47 @@ class WeightStore(
         }
         dispatchListener?.onCustomLinear(this, layerPrefix, xEff, result, device, inputAct)
         return result
+    }
+
+    private fun dequantizeNvfp4(
+        wPacked: Tensor,
+        scaleBlk: Tensor,
+        scale2: Tensor?,
+        device: Device,
+        outDtype: DType,
+    ): Tensor = untrackedScope {
+        tensorScope {
+            val m = wPacked.size(0)
+            val kHalf = wPacked.size(1)
+            val k = kHalf * 2L
+            val kBlocks = k / 16L
+
+            // 256-entry byte -> (high-nibble E2M1, low-nibble E2M1) LUT for single-kernel GPU unpack
+            val lut = Tensor.fromFloatArray(NVFP4_BYTE_LUT, 256L, 2L).to(device = device, dtype = DType.FLOAT32)
+            val wIdx = wPacked.to(device = device, dtype = DType.INT64)
+            val unpacked = Tensor.embedding(lut, wIdx).reshape(m, kBlocks, 16L)
+
+            // Unblock cuBLASLt [paddedM, paddedKBlocks] FP8 block scales
+            val nRowBlocks = (m + 127L) / 128L
+            val nColBlocks = (kBlocks + 3L) / 4L
+            val sFlat = scaleBlk.to(device = device, dtype = DType.FLOAT32)
+            val sUnblocked = if (sFlat.numel == nRowBlocks * 128L * nColBlocks * 4L) {
+                sFlat.reshape(nRowBlocks, nColBlocks, 32L, 4L, 4L)
+                    .transpose(2, 3).contiguous()
+                    .reshape(nRowBlocks, nColBlocks, 128L, 4L)
+                    .permute(0, 2, 1, 3).contiguous()
+                    .reshape(nRowBlocks * 128L, nColBlocks * 4L)
+                    .slice(0, 0L, m)
+                    .slice(1, 0L, kBlocks)
+            } else {
+                sFlat.reshape(m, kBlocks)
+            }
+            val totalScale = if (scale2 != null) {
+                sUnblocked * scale2.to(device = device, dtype = DType.FLOAT32)
+            } else sUnblocked
+
+            keep((unpacked * totalScale.unsqueeze(2)).reshape(m, k).to(dtype = outDtype))
+        }
     }
 
     private fun linearImpl(layerPrefix: String, xEff: Tensor, device: Device, outDtype: DType, inputAct: Int): Tensor {
@@ -204,6 +254,25 @@ class WeightStore(
                     outDtype = outDtype,
                     inputAct = inputAct,
                 )
+            }
+            DType.UINT8 -> {
+                val scaleBlk = opt("$layerPrefix.weight_scale")
+                    ?: error("Missing '$layerPrefix.weight_scale' for NVFP4 weight '$wKey'")
+                val scale2 = opt("$layerPrefix.weight_scale_2")
+                val wDequant = dequantizeNvfp4(w, scaleBlk, scale2, device, outDtype)
+                val xAct = when (inputAct) {
+                    1 -> xEff.gelu(approximate = false)
+                    2 -> xEff.silu()
+                    3 -> {
+                        val halves = xEff.chunk(2, dim = -1)
+                        Tensor.situ(halves[0], halves[1])
+                    }
+                    else -> xEff
+                }
+                val bReady = bias?.let { if (it.device == device && it.dtype == outDtype) it else it.to(device = device, dtype = outDtype) }
+                val out = xAct.linear(wDequant, bReady)
+                wDequant.close()
+                out
             }
             else -> {
                 val xAct = when (inputAct) {
@@ -569,6 +638,15 @@ class WeightStore(
     }
 
     companion object {
+        private val E2M1_TABLE = floatArrayOf(
+            0f, 0.5f, 1f, 1.5f, 2f, 3f, 4f, 6f,
+            -0f, -0.5f, -1f, -1.5f, -2f, -3f, -4f, -6f,
+        )
+        private val NVFP4_BYTE_LUT = FloatArray(512) { idx ->
+            val byteVal = idx ushr 1
+            val nibble = if ((idx and 1) == 0) (byteVal ushr 4) and 0xF else byteVal and 0xF
+            E2M1_TABLE[nibble]
+        }
         private val logger = LoggerFactory.getLogger(WeightStore::class.java)
 
         @PublishedApi
@@ -976,6 +1054,148 @@ abstract class LatentFormat {
                     .reshape(32, 2, 2, h, w).permute(0, 3, 1, 4, 2).contiguous()
                     .reshape(32, h * 2, w * 2)
                 renderRgbPreview(unpatched, rgbFactors, rgbBias)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Flux 1 (16-channel, 8x spatial downscale) latent format. */
+    data object Flux : LatentFormat() {
+        override val latentChannels = 16
+        override val latentDimensions = 2
+        override val spatialDownscaleRatio = 8
+        private const val SCALE = 0.3611
+        private const val SHIFT = 0.1159
+
+        override fun processIn(latent: Tensor): Tensor = tensorScope {
+            (latent - SHIFT) * SCALE
+        }
+
+        override fun processOut(latent: Tensor): Tensor = tensorScope {
+            (latent / SCALE) + SHIFT
+        }
+    }
+
+    /** SD3 (16-channel, 8x spatial downscale) latent format. */
+    data object SD3 : LatentFormat() {
+        override val latentChannels = 16
+        override val latentDimensions = 2
+        override val spatialDownscaleRatio = 8
+        private const val SCALE = 1.5305
+        private const val SHIFT = 0.0609
+
+        override fun processIn(latent: Tensor): Tensor = tensorScope {
+            (latent - SHIFT) * SCALE
+        }
+
+        override fun processOut(latent: Tensor): Tensor = tensorScope {
+            (latent / SCALE) + SHIFT
+        }
+    }
+
+    /** Qwen-Image 2.1 (64-channel, 16x spatial downscale) latent format. */
+    data object QwenImage21 : LatentFormat() {
+        override val latentChannels = 64
+        override val latentDimensions = 2
+        override val spatialDownscaleRatio = 16
+
+        private val meanArr = floatArrayOf(
+            0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f,
+            1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f,
+            2.0210f, 0.0472f, 0.9320f, 2.0087f, 2.4954f, -0.1391f, -1.4249f, 1.8464f,
+            -0.5236f, 1.2826f, 3.7046f, -1.3035f, 2.7286f, -1.4518f, -1.9036f, -1.9955f,
+            -0.0342f, -1.0265f, -0.7636f, 3.0555f, 0.0746f, -3.0751f, -0.1076f, 1.7376f,
+            -1.0914f, -1.9435f, -0.2784f, -1.3680f, 0.4809f, -0.4433f, 0.3764f, 0.5729f,
+            -2.0595f, 1.0960f, -1.3260f, -2.0211f, -5.0179f, 0.5275f, 4.0162f, 1.8505f,
+            0.3026f, 1.9373f, 1.4937f, 0.2632f, 0.5547f, -1.7121f, -0.1562f, 0.0304f,
+        )
+        private val stdArr = floatArrayOf(
+            3.2001f, 3.2936f, 3.4321f, 3.0091f, 3.1061f, 4.0379f, 4.0705f, 3.7910f,
+            3.0785f, 3.6500f, 3.9308f, 3.0904f, 2.8778f, 3.7675f, 3.7320f, 5.0756f,
+            3.2864f, 4.0397f, 3.1317f, 4.0443f, 2.9249f, 3.9454f, 3.0988f, 4.2489f,
+            3.4896f, 3.8513f, 3.9323f, 3.4719f, 3.7498f, 4.2830f, 3.5694f, 4.2467f,
+            3.9037f, 3.2947f, 5.0770f, 3.5075f, 3.2700f, 3.4767f, 2.8063f, 5.1125f,
+            3.5327f, 4.7833f, 3.1286f, 4.1819f, 3.8527f, 3.8312f, 3.5605f, 4.3875f,
+            3.9624f, 4.0168f, 3.5643f, 4.0550f, 5.5614f, 4.2963f, 4.4080f, 3.4959f,
+            3.8747f, 3.7608f, 3.5735f, 3.1490f, 3.7662f, 3.6746f, 3.4563f, 3.8161f,
+        )
+
+        override val rgbFactors = arrayOf(
+            floatArrayOf(-0.0158f, -0.0115f, -0.0174f), floatArrayOf(0.0030f, 0.0120f, 0.0027f),
+            floatArrayOf(0.0637f, 0.0470f, -0.0127f), floatArrayOf(0.0360f, 0.0661f, -0.0030f),
+            floatArrayOf(0.0159f, 0.0181f, 0.0082f), floatArrayOf(0.0132f, 0.0326f, 0.0169f),
+            floatArrayOf(0.0191f, 0.0261f, 0.0136f), floatArrayOf(-0.0146f, -0.0276f, -0.0361f),
+            floatArrayOf(0.0187f, -0.0024f, -0.0072f), floatArrayOf(-0.1059f, -0.0090f, 0.0350f),
+            floatArrayOf(-0.0195f, -0.0226f, -0.0138f), floatArrayOf(-0.0295f, 0.0024f, -0.0215f),
+            floatArrayOf(0.0191f, -0.0393f, -0.0001f), floatArrayOf(-0.0144f, -0.0166f, -0.0272f),
+            floatArrayOf(0.0389f, 0.0430f, 0.0445f), floatArrayOf(-0.0153f, -0.0336f, 0.0031f),
+            floatArrayOf(0.0339f, 0.0122f, 0.0220f), floatArrayOf(-0.0136f, -0.0078f, -0.0120f),
+            floatArrayOf(-0.0340f, -0.0282f, -0.0245f), floatArrayOf(-0.0133f, -0.0176f, -0.0133f),
+            floatArrayOf(0.0109f, -0.0087f, 0.0096f), floatArrayOf(-0.0010f, 0.0044f, 0.0016f),
+            floatArrayOf(0.0301f, 0.0053f, 0.0361f), floatArrayOf(-0.0281f, -0.0205f, -0.0032f),
+            floatArrayOf(-0.0725f, 0.0002f, 0.0160f), floatArrayOf(-0.0036f, 0.0158f, 0.0807f),
+            floatArrayOf(0.0087f, 0.0040f, -0.0053f), floatArrayOf(-0.0260f, 0.0183f, -0.0077f),
+            floatArrayOf(-0.0039f, -0.0035f, -0.0107f), floatArrayOf(-0.0026f, 0.0172f, 0.0237f),
+            floatArrayOf(0.0088f, 0.0078f, 0.0078f), floatArrayOf(-0.0087f, -0.0310f, -0.0122f),
+            floatArrayOf(-0.0027f, 0.0018f, 0.0094f), floatArrayOf(-0.0064f, 0.0292f, -0.0256f),
+            floatArrayOf(0.0594f, 0.1049f, 0.1180f), floatArrayOf(0.0103f, -0.0103f, -0.0026f),
+            floatArrayOf(-0.0091f, 0.0025f, -0.0015f), floatArrayOf(0.0178f, 0.0243f, 0.0292f),
+            floatArrayOf(-0.0063f, -0.0012f, 0.0202f), floatArrayOf(0.0452f, 0.0246f, 0.0143f),
+            floatArrayOf(0.0149f, 0.0270f, 0.0052f), floatArrayOf(0.1484f, 0.0801f, 0.0804f),
+            floatArrayOf(-0.0120f, 0.0040f, 0.0010f), floatArrayOf(0.0181f, 0.0051f, -0.0021f),
+            floatArrayOf(0.0132f, 0.0050f, 0.0019f), floatArrayOf(0.0291f, 0.0020f, 0.0092f),
+            floatArrayOf(0.0066f, -0.0410f, -0.1314f), floatArrayOf(-0.1153f, -0.0629f, -0.0802f),
+            floatArrayOf(0.0258f, 0.0378f, 0.0298f), floatArrayOf(0.0375f, 0.1139f, 0.0468f),
+            floatArrayOf(-0.0142f, -0.0126f, -0.0276f), floatArrayOf(0.0339f, 0.0153f, 0.0138f),
+            floatArrayOf(0.0346f, 0.0211f, 0.0267f), floatArrayOf(0.0369f, -0.0431f, -0.0993f),
+            floatArrayOf(-0.0052f, -0.0092f, 0.0056f), floatArrayOf(-0.0279f, 0.0410f, -0.0357f),
+            floatArrayOf(0.0036f, 0.0017f, -0.0083f), floatArrayOf(-0.0441f, -0.0367f, -0.0454f),
+            floatArrayOf(-0.0001f, -0.0092f, -0.0001f), floatArrayOf(-0.0222f, -0.0183f, -0.0051f),
+            floatArrayOf(0.0039f, 0.0053f, -0.0184f), floatArrayOf(-0.0094f, -0.0075f, -0.0143f),
+            floatArrayOf(-0.0066f, -0.0088f, -0.0063f), floatArrayOf(0.0220f, 0.0074f, 0.0100f),
+        )
+        override val rgbBias = floatArrayOf(-0.1228f, -0.1869f, -0.3083f)
+
+        override fun processIn(latent: Tensor): Tensor = tensorScope {
+            val mean = Tensor.fromFloatArray(meanArr, 1L, 64L, 1L, 1L).to(device = latent.device, dtype = latent.dtype)
+            val std = Tensor.fromFloatArray(stdArr, 1L, 64L, 1L, 1L).to(device = latent.device, dtype = latent.dtype)
+            (latent - mean) / std
+        }
+
+        override fun processOut(latent: Tensor): Tensor = tensorScope {
+            val mean = Tensor.fromFloatArray(meanArr, 1L, 64L, 1L, 1L).to(device = latent.device, dtype = latent.dtype)
+            val std = Tensor.fromFloatArray(stdArr, 1L, 64L, 1L, 1L).to(device = latent.device, dtype = latent.dtype)
+            latent * std + mean
+        }
+    }
+
+    /** Pixel-space diffusion format (PiD / PixelDiT: 3 RGB channels in [-1, 1], 1x spatial ratio). */
+    data object PixelSpace : LatentFormat() {
+        override val latentChannels = 3
+        override val latentDimensions = 2
+        override val spatialDownscaleRatio = 1
+
+        override fun processIn(latent: Tensor): Tensor = latent.clone()
+        override fun processOut(latent: Tensor): Tensor = latent.clone()
+
+        override fun toPreviewImage(latent: Tensor): BufferedImage? = try {
+            tensorScope {
+                val img = latent.select(0, 0).float32().cpu() // [3, H, W] in [-1, 1]
+                val h = img.size(1).toInt()
+                val w = img.size(2).toInt()
+                val hw = h * w
+                val data = ((img + 1.0) * 127.5).clamp(0.0, 255.0).contiguous().toFloatArray()
+                val bi = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+                val pixels = IntArray(hw)
+                for (i in 0 until hw) {
+                    val r = data[i].toInt().coerceIn(0, 255)
+                    val g = data[hw + i].toInt().coerceIn(0, 255)
+                    val b = data[2 * hw + i].toInt().coerceIn(0, 255)
+                    pixels[i] = (r shl 16) or (g shl 8) or b
+                }
+                bi.setRGB(0, 0, w, h, pixels, 0, w)
+                bi
             }
         } catch (_: Throwable) {
             null

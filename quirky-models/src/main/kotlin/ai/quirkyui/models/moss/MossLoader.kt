@@ -2,9 +2,12 @@ package ai.quirkyui.models.moss
 
 import ai.quirkyui.models.anima.AnimaLoader
 import ai.quirkyui.models.anima.AnimaModel
+import ai.quirkyui.models.flux2.Flux2Loader
 import ai.quirkyui.models.krea2.Krea2Loader
 import ai.quirkyui.models.krea2.Krea2Model
 import ai.quirkyui.models.krea2.Qwen3VLKrea2TextEncoder
+import ai.quirkyui.models.pid.PidLoader
+import ai.quirkyui.models.qwenimage21.QwenImage21Loader
 import ai.quirkyui.models.samplers.*
 import ai.quirkyui.models.sdxl.SdxlLoader
 import ai.quirkyui.models.sdxl.SdxlUnet
@@ -25,6 +28,9 @@ object MossLoader {
         } else {
             val (_, entries) = SafetensorsFile.inspectKeys(file)
             ModelLoaderRegistry.tryLoadDiffusion(file, entries, weightDtype) ?: when {
+                Flux2Loader.isFlux2Diffusion(entries) -> Flux2Loader.loadFlux2Model(file)
+                QwenImage21Loader.isQwenImage21Diffusion(entries) -> QwenImage21Loader.loadQwenImage21Model(file)
+                PidLoader.isPidDiffusion(entries) -> PidLoader.loadPidModel(file)
                 Krea2Loader.isKrea2Diffusion(entries) -> Krea2Loader.loadKrea2Model(file)
                 "shared_block_modulation.weight" in entries && "layers.0.proj.ffn_up_gate.weight" in entries -> loadMossImage(file)
                 else -> AnimaLoader.loadDiffusionModel(file, weightDtype)
@@ -154,6 +160,8 @@ object MossLoader {
             entries.keys.any { it.contains("linear_attn.A_log") }
         return when {
             isQwen35 -> loadQwen35TextEncoder(file)
+            QwenImage21Loader.isQwen3VL8BTextEncoder(entries, clipType) -> QwenImage21Loader.loadQwen3VL8BTextEncoder(file)
+            Flux2Loader.isQwen3KleinTextEncoder(entries, clipType) -> Flux2Loader.loadQwen3KleinTextEncoder(file)
             Krea2Loader.isQwen3VL4B(entries, clipType) -> Krea2Loader.loadQwen3VL4BTextEncoder(file)
             else -> AnimaLoader.loadQwen3TextEncoder(file)
         }
@@ -237,6 +245,7 @@ object MossLoader {
                     Flux2Vae(weights, DType.BFLOAT16, file.name)
                 }
             }
+            QwenImage21Loader.isQwenImage21Vae(entries) -> QwenImage21Loader.loadQwenImage21Vae(file)
             "decoder.middle.0.residual.0.gamma" in entries -> AnimaLoader.loadVaeAuto(file)
             else -> SdxlLoader.loadStandaloneVae(file)
         }
