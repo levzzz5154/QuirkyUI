@@ -102,10 +102,21 @@ jobs:
 
       - name: Install CUDA Toolkit 12.8 (Windows)
         if: matrix.install_cuda
-        uses: Jimver/cuda-toolkit@v0.2.26
-        with:
-          cuda: "12.8.0"
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand_dev", "cusolver_dev", "cusparse_dev", "cufft_dev", "cccl"]'
+        shell: pwsh
+        run: |
+          $installer = "$env:TEMP\cuda_12.8.0_windows_network.exe"
+          curl.exe -fSL "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe" -o "$installer"
+          $p = Start-Process -Wait -PassThru -FilePath $installer -ArgumentList "-s", "nvcc_12.8", "cudart_12.8", "cublas_12.8", "cublas_dev_12.8", "curand_dev_12.8", "cusolver_dev_12.8", "cusparse_dev_12.8", "cufft_dev_12.8", "thrust_12.8", "visual_studio_integration_12.8"
+          Remove-Item $installer -Force -ErrorAction SilentlyContinue
+          Write-Host "CUDA installer exited with code $($p.ExitCode)"
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) {
+            throw "CUDA 12.8 nvcc.exe not found at $cudaPath\bin\nvcc.exe (exit=$($p.ExitCode))"
+          }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDA_HOME=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CUDAToolkit_ROOT=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Download pinned Windows LibTorch (${{ matrix.flavor }})
         shell: pwsh
