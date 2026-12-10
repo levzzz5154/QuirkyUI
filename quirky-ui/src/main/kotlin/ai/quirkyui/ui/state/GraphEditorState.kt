@@ -214,7 +214,11 @@ data class GraphNavFrame(
 class GraphEditorState(
     val client: QuirkyApiClient,
     val scope: CoroutineScope,
+    private val sessionFile: File? = null,
 ) {
+    companion object {
+        fun defaultSessionFile(): File = File(FolderPaths.quirkyRootDir, "user/default/quirky_session.json")
+    }
     // Camera transform (screen = world * zoom + pan)
     var panX by mutableStateOf(80f)
     var panY by mutableStateOf(60f)
@@ -332,6 +336,8 @@ class GraphEditorState(
     )
     var activeTabIndex by mutableStateOf(0)
     private var nextTabSeq = 2
+    private var sessionSaveDebounceJob: Job? = null
+    private var sessionReady: Boolean = (sessionFile == null)
 
     // External OS drag-and-drop state (images & workflow JSON files)
     var externalDragScreenPos by mutableStateOf<Offset?>(null)
@@ -778,30 +784,37 @@ class GraphEditorState(
             runCatching { client.fetchModelPathsStatus()?.let { modelPathsStatus = it } }
             statusMessage = "Connected (${fetched.size} nodes)"
             if (loadTemplateIfEmpty && nodes.isEmpty()) {
-                val savedAnima = savedWorkflows.firstOrNull {
-                    it.name.equals("anima.json", ignoreCase = true) && it.source == "quirkyui"
-                } ?: savedWorkflows.firstOrNull {
-                    it.name.equals("anima.json", ignoreCase = true)
+                val restoredSession = restoreSessionFromDisk()
+                if (!restoredSession && nodes.isEmpty()) {
+                    val savedAnima = savedWorkflows.firstOrNull {
+                        it.name.equals("anima.json", ignoreCase = true) && it.source == "quirkyui"
+                    } ?: savedWorkflows.firstOrNull {
+                        it.name.equals("anima.json", ignoreCase = true)
+                    }
+                    val loadedSaved = if (savedAnima != null) {
+                        runCatching {
+                            val text = client.loadWorkflowJson(savedAnima.name)
+                            if (!text.isNullOrBlank()) {
+                                val parsed = WorkflowJson.parseWorkflow(text)
+                                if (parsed.nodes.isNotEmpty() && nodes.isEmpty()) {
+                                    loadLiteGraphWorkflow(parsed)
+                                    currentWorkflowName = savedAnima.name
+                                    syncActiveTabMeta()
+                                    markActiveTabDirty(false)
+                                    statusMessage = "Loaded '${savedAnima.name}' (${fetched.size} nodes)"
+                                    true
+                                } else !nodes.isEmpty()
+                            } else false
+                        }.getOrDefault(false)
+                    } else false
+                    if (!loadedSaved && nodes.isEmpty()) {
+                        loadAnimaTemplate()
+                    }
+                    sessionReady = true
+                    scheduleSessionSave()
                 }
-                val loadedSaved = if (savedAnima != null) {
-                    runCatching {
-                        val text = client.loadWorkflowJson(savedAnima.name)
-                        if (!text.isNullOrBlank()) {
-                            val parsed = WorkflowJson.parseWorkflow(text)
-                            if (parsed.nodes.isNotEmpty() && nodes.isEmpty()) {
-                                loadLiteGraphWorkflow(parsed)
-                                currentWorkflowName = savedAnima.name
-                                syncActiveTabMeta()
-                                markActiveTabDirty(false)
-                                statusMessage = "Loaded '${savedAnima.name}' (${fetched.size} nodes)"
-                                true
-                            } else !nodes.isEmpty()
-                        } else false
-                    }.getOrDefault(false)
-                } else false
-                if (!loadedSaved && nodes.isEmpty()) {
-                    loadAnimaTemplate()
-                }
+            } else if (!sessionReady) {
+                sessionReady = true
             }
         }.onFailure { err ->
             System.err.println("[QuirkyUI] refreshFromServer(${client.baseUrl}) failed: ${err.javaClass.simpleName}: ${err.message}")
@@ -1753,6 +1766,7 @@ class GraphEditorState(
                 workflowTabs[idx] = cur.copy(name = currentWorkflowName)
             }
         }
+        scheduleSessionSave()
     }
 
     private fun markActiveTabDirty(dirty: Boolean = true) {
@@ -1763,6 +1777,7 @@ class GraphEditorState(
                 workflowTabs[idx] = cur.copy(name = currentWorkflowName, dirty = dirty)
             }
         }
+        scheduleSessionSave()
     }
 
     private fun snapshotActiveTab() {
@@ -1779,6 +1794,108 @@ class GraphEditorState(
         }
     }
 
+    private fun scheduleSessionSave() {
+        if (sessionFile == null || !sessionReady) return
+        sessionSaveDebounceJob?.cancel()
+        sessionSaveDebounceJob = scope.launch {
+            delay(600)
+            saveSessionNow()
+        }
+    }
+
+    fun saveSessionNow() {
+        val file = sessionFile ?: return
+        if (!sessionReady) return
+        sessionSaveDebounceJob?.cancel()
+        runCatching {
+            val activeIdx = activeTabIndex.coerceIn(0, (workflowTabs.size - 1).coerceAtLeast(0))
+            val tabsSnapshot = workflowTabs.mapIndexed { idx, tab ->
+                if (idx == activeIdx) {
+                    tab.copy(
+                        name = currentWorkflowName,
+                        workflow = exportLiteGraphWorkflow(),
+                        panX = panX,
+                        panY = panY,
+                        zoom = zoom,
+                    )
+                } else {
+                    tab
+                }
+            }
+            val payload = buildJsonObject {
+                put("version", 1)
+                put("activeTabIndex", activeIdx)
+                putJsonArray("tabs") {
+                    for (tab in tabsSnapshot) {
+                        add(
+                            buildJsonObject {
+                                put("id", tab.id)
+                                put("name", tab.name)
+                                put("panX", tab.panX.toDouble())
+                                put("panY", tab.panY.toDouble())
+                                put("zoom", tab.zoom.toDouble())
+                                put("dirty", tab.dirty)
+                                put("workflow", WorkflowJson.json.encodeToJsonElement(LiteGraphWorkflow.serializer(), tab.workflow))
+                            }
+                        )
+                    }
+                }
+            }
+            file.parentFile?.mkdirs()
+            val encoded = WorkflowJson.json.encodeToString(JsonObject.serializer(), payload)
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(encoded)
+            if (!tmp.renameTo(file)) {
+                file.writeText(encoded)
+                tmp.delete()
+            }
+        }
+    }
+
+    fun restoreSessionFromDisk(): Boolean {
+        val file = sessionFile ?: return false
+        if (!file.isFile) return false
+        return runCatching {
+            val root = WorkflowJson.json.parseToJsonElement(file.readText()).jsonObject
+            val rawTabs = root["tabs"] as? JsonArray ?: return false
+            if (rawTabs.isEmpty()) return false
+            val restoredTabs = rawTabs.mapIndexedNotNull { idx, el ->
+                val obj = el as? JsonObject ?: return@mapIndexedNotNull null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "tab-${idx + 1}"
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "untitled.json"
+                val wfEl = obj["workflow"] ?: return@mapIndexedNotNull null
+                val wf = WorkflowJson.json.decodeFromJsonElement(LiteGraphWorkflow.serializer(), wfEl)
+                val px = obj["panX"]?.jsonPrimitive?.floatOrNull ?: 80f
+                val py = obj["panY"]?.jsonPrimitive?.floatOrNull ?: 60f
+                val zm = obj["zoom"]?.jsonPrimitive?.floatOrNull ?: 0.88f
+                val dirty = obj["dirty"]?.jsonPrimitive?.booleanOrNull ?: false
+                WorkflowTabSession(id = id, name = name, workflow = wf, panX = px, panY = py, zoom = zm, dirty = dirty)
+            }
+            if (restoredTabs.isEmpty()) return false
+
+            val savedActive = (root["activeTabIndex"]?.jsonPrimitive?.intOrNull ?: 0)
+                .coerceIn(0, restoredTabs.lastIndex)
+            val maxSeq = restoredTabs.mapNotNull { it.id.removePrefix("tab-").toIntOrNull() }.maxOrNull() ?: restoredTabs.size
+            nextTabSeq = max(nextTabSeq, maxSeq + 1)
+
+            workflowTabs.clear()
+            workflowTabs.addAll(restoredTabs)
+            activeTabIndex = savedActive
+            val target = workflowTabs[savedActive]
+            withoutUndoRecording {
+                loadLiteGraphWorkflow(target.workflow)
+                currentWorkflowName = target.name
+                panX = target.panX
+                panY = target.panY
+                zoom = target.zoom
+            }
+            workflowTabs[savedActive] = workflowTabs[savedActive].copy(name = target.name, dirty = target.dirty)
+            sessionReady = true
+            statusMessage = "Restored session (${restoredTabs.size} tab${if (restoredTabs.size == 1) "" else "s"})"
+            true
+        }.getOrElse { false }
+    }
+
     fun newWorkflowTab(): Int {
         snapshotActiveTab()
         val tabId = "tab-${nextTabSeq++}"
@@ -1786,6 +1903,7 @@ class GraphEditorState(
         workflowTabs.add(tab)
         activeTabIndex = workflowTabs.lastIndex
         newBlankWorkflow()
+        scheduleSessionSave()
         return activeTabIndex
     }
 
@@ -1802,6 +1920,7 @@ class GraphEditorState(
             zoom = target.zoom
         }
         statusMessage = "Switched to tab '${target.name}'"
+        scheduleSessionSave()
     }
 
     fun closeWorkflowTab(index: Int) {
@@ -1810,6 +1929,7 @@ class GraphEditorState(
             if (workflowTabs.isNotEmpty()) {
                 workflowTabs[0] = workflowTabs[0].copy(name = "untitled.json", workflow = LiteGraphWorkflow(), dirty = false)
             }
+            scheduleSessionSave()
             return
         }
         if (index == activeTabIndex) {
@@ -1828,6 +1948,7 @@ class GraphEditorState(
             workflowTabs.removeAt(index)
             if (index < activeTabIndex) activeTabIndex--
         }
+        scheduleSessionSave()
     }
 
     private fun scheduleAutoQueueIfEnabled() {

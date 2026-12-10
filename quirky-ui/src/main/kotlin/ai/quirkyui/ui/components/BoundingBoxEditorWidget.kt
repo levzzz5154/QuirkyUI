@@ -284,6 +284,136 @@ fun computeBboxEditorWorldHeight(nodeWidth: Float, boxCount: Int): Float {
 }
 
 /**
+ * Follows an input slot upstream through passthrough (`Reroute` / bypassed) nodes to its producing `(node, outputSlot)`.
+ */
+internal fun resolveUpstreamLinkOrigin(
+    node: UiNode,
+    inputName: String,
+    state: GraphEditorState,
+): Pair<UiNode, Int>? {
+    var curLinkId = node.inputs.firstOrNull { it.name == inputName }?.linkId ?: return null
+    val visited = mutableSetOf<Int>()
+    while (visited.add(curLinkId)) {
+        val link = state.links.firstOrNull { it.id == curLinkId } ?: return null
+        val origin = state.nodes.firstOrNull { it.id == link.originId } ?: return null
+        if (origin.mode == 2) return null // Muted
+        if (origin.type == "Reroute" || origin.mode == 4) {
+            val outType = origin.outputs.getOrNull(link.originSlot)?.type
+            val passIn = origin.inputs.firstOrNull { inp ->
+                inp.linkId != null && (outType == null || outType == "*" || inp.type == outType)
+            } ?: origin.inputs.firstOrNull { it.linkId != null }
+            curLinkId = passIn?.linkId ?: return null
+            continue
+        }
+        return origin to link.originSlot
+    }
+    return null
+}
+
+/**
+ * Resolves an upstream `ImageBitmap` connected to [inputName] (following `Reroute` / bypassed nodes).
+ */
+internal fun resolveUpstreamImageBitmap(
+    node: UiNode,
+    inputName: String,
+    state: GraphEditorState,
+): ImageBitmap? {
+    val (origin, _) = resolveUpstreamLinkOrigin(node, inputName, state) ?: return null
+    return origin.livePreview ?: origin.previewImages.lastOrNull()
+}
+
+/**
+ * Best-effort static/live resolution of a linked integer input (`width` / `height`) before backend execution.
+ * Supports `GetImageSize`, `GetImageSizeAndCount`, `Image or Latent Size (rgthree)`, and primitive int nodes.
+ */
+internal fun resolveLinkedIntInput(
+    node: UiNode,
+    inputName: String,
+    state: GraphEditorState,
+): Int? {
+    val (origin, outSlot) = resolveUpstreamLinkOrigin(node, inputName, state) ?: return null
+    val outName = origin.outputs.getOrNull(outSlot)?.name?.lowercase()
+    return when (origin.type) {
+        "GetImageSize", "GetImageSizeAndCount", "Image or Latent Size (rgthree)" -> {
+            val imgInputName = when {
+                origin.inputs.any { it.name == "image" } -> "image"
+                origin.inputs.any { it.name == "input" } -> "input"
+                else -> origin.inputs.firstOrNull()?.name ?: return null
+            }
+            val bmp = resolveUpstreamImageBitmap(origin, imgInputName, state) ?: return null
+            when {
+                outName == "width" || (origin.type == "GetImageSize" && outSlot == 0) ||
+                    (origin.type == "GetImageSizeAndCount" && outSlot == 1) -> bmp.width
+                outName == "height" || (origin.type == "GetImageSize" && outSlot == 1) ||
+                    (origin.type == "GetImageSizeAndCount" && outSlot == 2) -> bmp.height
+                else -> null
+            }
+        }
+        "PrimitiveInt", "INTConstant", "PrimitiveNode", "Int", "INT" -> {
+            origin.widgets.firstOrNull { it.name == "value" }?.value?.toIntOrNull()
+                ?: origin.widgets.firstOrNull { it.type == "INT" }?.value?.toIntOrNull()
+        }
+        else -> null
+    }
+}
+
+/**
+ * Resolves the effective `(width, height)` canvas dimensions for a Bounding Box Editor node.
+ *
+ * When `width` or `height` is linked as an input slot, the stale hidden widget value is ignored in favor of:
+ * 1. Live upstream linked int resolution (e.g., `GetImageSize` -> `LoadImage`, `PrimitiveInt`),
+ * 2. Last backend-executed `node.bboxDims`,
+ * 3. Connected/server `bgBitmap` dimensions,
+ * 4. Default `1024`.
+ *
+ * When unlinked, an explicit positive widget value takes priority (matching backend `if (rawW > 0) rawW else bgW`).
+ */
+internal fun resolveBboxCanvasDims(
+    node: UiNode,
+    state: GraphEditorState,
+    bgBitmap: ImageBitmap? = resolveUpstreamImageBitmap(node, "background", state) ?: node.bboxBackgroundBitmap,
+): Pair<Int, Int> {
+    val widthWidget = node.widgets.firstOrNull { it.name == "width" }
+    val heightWidget = node.widgets.firstOrNull { it.name == "height" }
+    val widthLinked = node.inputs.firstOrNull { it.name == "width" }?.linkId != null
+    val heightLinked = node.inputs.firstOrNull { it.name == "height" }?.linkId != null
+
+    val dimsW = if (widthLinked) {
+        val linkedW = resolveLinkedIntInput(node, "width", state)?.takeIf { it > 0 }
+        linkedW
+            ?: node.bboxDims?.first?.takeIf { it > 0 }
+            ?: bgBitmap?.width?.takeIf { it > 0 }
+            ?: 1024
+    } else {
+        val wWidgetVal = widthWidget?.value?.toIntOrNull() ?: 0
+        when {
+            wWidgetVal > 0 -> wWidgetVal
+            bgBitmap != null && bgBitmap.width > 0 -> bgBitmap.width
+            node.bboxDims != null && node.bboxDims!!.first > 0 -> node.bboxDims!!.first
+            else -> 1024
+        }
+    }.coerceAtLeast(64)
+
+    val dimsH = if (heightLinked) {
+        val linkedH = resolveLinkedIntInput(node, "height", state)?.takeIf { it > 0 }
+        linkedH
+            ?: node.bboxDims?.second?.takeIf { it > 0 }
+            ?: bgBitmap?.height?.takeIf { it > 0 }
+            ?: 1024
+    } else {
+        val hWidgetVal = heightWidget?.value?.toIntOrNull() ?: 0
+        when {
+            hWidgetVal > 0 -> hWidgetVal
+            bgBitmap != null && bgBitmap.height > 0 -> bgBitmap.height
+            node.bboxDims != null && node.bboxDims!!.second > 0 -> node.bboxDims!!.second
+            else -> 1024
+        }
+    }.coerceAtLeast(64)
+
+    return dimsW to dimsH
+}
+
+/**
  * Interactive Compose/Skia port of Silveroxides' `ComfyUI-UtilsCollection` Nodes 1.0 Bounding Box Editor.
  * Embedded directly inside `UC_CreateBoundingBoxes` / `CreateBoundingBoxesNodes1` / `CreateBoundingBoxes` nodes!
  */
@@ -299,17 +429,17 @@ fun BoundingBoxEditorWidget(
     fun Float.wSp(): TextUnit = with(density) { this@wSp.toSp() }
 
     val boxDataWidget = node.widgets.firstOrNull { it.name == "box_data" } ?: return
-    val widthWidget = node.widgets.firstOrNull { it.name == "width" }
-    val heightWidget = node.widgets.firstOrNull { it.name == "height" }
-    val parseCanvasW = widthWidget?.value?.toIntOrNull() ?: 1024
-    val parseCanvasH = heightWidget?.value?.toIntOrNull() ?: 1024
+
+    // Resolve background image from upstream connected node OR server-provided background
+    val bgBitmap: ImageBitmap? = resolveUpstreamImageBitmap(node, "background", state) ?: node.bboxBackgroundBitmap
+    val (dimsW, dimsH) = resolveBboxCanvasDims(node, state, bgBitmap)
 
     // Parse & sync with widget value (supports external updates from loaded workflow / upstream bboxes!)
-    var editorData by remember(node.id) { mutableStateOf(BboxDataCodec.parse(boxDataWidget.value, parseCanvasW, parseCanvasH)) }
+    var editorData by remember(node.id) { mutableStateOf(BboxDataCodec.parse(boxDataWidget.value, dimsW, dimsH)) }
     var lastSyncedJson by remember(node.id) { mutableStateOf(boxDataWidget.value) }
     if (boxDataWidget.value != lastSyncedJson) {
         lastSyncedJson = boxDataWidget.value
-        editorData = BboxDataCodec.parse(boxDataWidget.value, parseCanvasW, parseCanvasH)
+        editorData = BboxDataCodec.parse(boxDataWidget.value, dimsW, dimsH)
     }
 
     var selectedIndex by remember(node.id) { mutableStateOf(if (editorData.boxes.isNotEmpty()) 0 else -1) }
@@ -332,30 +462,6 @@ fun BoundingBoxEditorWidget(
         }
         node.height = max(node.height, state.computeNodeMinHeight(node))
     }
-
-    // Resolve background image from upstream connected node OR server-provided background
-    val bgInputSlot = node.inputs.firstOrNull { it.name == "background" }
-    val upstreamBg: ImageBitmap? = bgInputSlot?.linkId?.let { lid ->
-        val link = state.links.firstOrNull { it.id == lid }
-        val origin = link?.let { l -> state.nodes.firstOrNull { it.id == l.originId } }
-        origin?.livePreview ?: origin?.previewImages?.lastOrNull()
-    }
-    val bgBitmap: ImageBitmap? = upstreamBg ?: node.bboxBackgroundBitmap
-
-    val wWidgetVal = widthWidget?.value?.toIntOrNull() ?: 0
-    val hWidgetVal = heightWidget?.value?.toIntOrNull() ?: 0
-    val dimsW = when {
-        wWidgetVal > 0 -> wWidgetVal
-        bgBitmap != null -> bgBitmap.width
-        node.bboxDims != null -> node.bboxDims!!.first
-        else -> 1024
-    }.coerceAtLeast(64)
-    val dimsH = when {
-        hWidgetVal > 0 -> hWidgetVal
-        bgBitmap != null -> bgBitmap.height
-        node.bboxDims != null -> node.bboxDims!!.second
-        else -> 1024
-    }.coerceAtLeast(64)
 
     val latestData by rememberUpdatedState(editorData)
     val latestSelected by rememberUpdatedState(selectedIndex)

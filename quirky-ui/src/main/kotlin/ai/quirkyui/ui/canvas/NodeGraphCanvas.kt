@@ -1474,10 +1474,17 @@ private fun LiteGraphNodeView(
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
                                     .onPointerEvent(PointerEventType.Enter) {
                                         slotHovered = true
-                                        val tipText = when {
+                                        val convertHint = if (inSlot.fromWidget) "Alt+click to convert to widget" else null
+                                        val baseTip = when {
                                             inSlot.tooltip != null && isOptional -> "${inSlot.name} (optional): ${inSlot.tooltip}"
                                             inSlot.tooltip != null -> "${inSlot.name}: ${inSlot.tooltip}"
                                             isOptional -> "${inSlot.name} (optional)"
+                                            else -> null
+                                        }
+                                        val tipText = when {
+                                            baseTip != null && convertHint != null -> "$baseTip • $convertHint"
+                                            baseTip != null -> baseTip
+                                            convertHint != null -> "${inSlot.name} ($convertHint)"
                                             else -> null
                                         }
                                         if (tipText != null) {
@@ -1487,10 +1494,16 @@ private fun LiteGraphNodeView(
                                     }
                                     .onPointerEvent(PointerEventType.Exit) {
                                         slotHovered = false
-                                        if (inSlot.tooltip != null || isOptional) state.hoveredTooltipText = null
+                                        if (inSlot.tooltip != null || isOptional || inSlot.fromWidget) state.hoveredTooltipText = null
                                     }
                                     .onPointerEvent(PointerEventType.Press) { e ->
-                                        if (e.buttons.isPrimaryPressed) {
+                                        if (inSlot.fromWidget &&
+                                            ((e.buttons.isPrimaryPressed && e.keyboardModifiers.isAltPressed) || e.buttons.isTertiaryPressed)
+                                        ) {
+                                            e.changes.forEach { it.consume() }
+                                            state.hoveredTooltipText = null
+                                            state.convertInputToWidget(node.id, inSlot.name)
+                                        } else if (e.buttons.isPrimaryPressed) {
                                             e.changes.forEach { it.consume() }
                                             startDraggingFromSlot(state, node, row, isInput = true)
                                         }
@@ -1751,19 +1764,44 @@ private fun LiteGraphNodeView(
                             extraMultilineHeight = extraPerMultiline,
                         )
                         for (widget in visibleWidgets) {
+                            val isWidgetSnapped = snapTarget != null &&
+                                snapTarget.nodeId == node.id &&
+                                snapTarget.widgetName == widget.name
+                            val widgetSnapColor = LiteGraphTheme.slotColor(widget.type)
                             val customWidget = state.frontendExtensions.customWidgetFor(node, widget)
-                            if (customWidget != null) {
-                                customWidget.RenderWidget(node, widget, widgetRenderCtx, Modifier.fillMaxWidth())
-                            } else {
-                                LiteGraphWidgetRow(
-                                    node = node,
-                                    widget = widget,
-                                    nodeWidth = node.width,
-                                    zoom = z,
-                                    density = density,
-                                    state = state,
-                                    extraMultilineHeight = extraPerMultiline,
-                                )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (isWidgetSnapped) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(4f.wDp()))
+                                                .background(widgetSnapColor.copy(alpha = 0.22f))
+                                                .border(1.5f.wDp(), widgetSnapColor, RoundedCornerShape(4f.wDp()))
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .onPointerEvent(PointerEventType.Press) { e ->
+                                        if ((e.buttons.isPrimaryPressed && e.keyboardModifiers.isAltPressed) || e.buttons.isTertiaryPressed) {
+                                            e.changes.forEach { it.consume() }
+                                            state.convertWidgetToInput(node.id, widget.name)
+                                        }
+                                    },
+                            ) {
+                                if (customWidget != null) {
+                                    customWidget.RenderWidget(node, widget, widgetRenderCtx, Modifier.fillMaxWidth())
+                                } else {
+                                    LiteGraphWidgetRow(
+                                        node = node,
+                                        widget = widget,
+                                        nodeWidth = node.width,
+                                        zoom = z,
+                                        density = density,
+                                        state = state,
+                                        extraMultilineHeight = extraPerMultiline,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2297,7 +2335,38 @@ internal data class LinkSnapTarget(
     val slotIndex: Int,
     val isInput: Boolean,
     val worldPos: Offset,
+    val widgetName: String? = null,
 )
+
+/**
+ * Computes world-space `(widget, topY, bottomY)` bounds for each visible, convertible widget on [node].
+ */
+internal fun computeVisibleWidgetBounds(
+    node: UiNode,
+    state: GraphEditorState,
+): List<Triple<UiWidget, Float, Float>> {
+    if (node.collapsed) return emptyList()
+    val renderer = state.frontendExtensions.rendererFor(node.type)
+    val hiddenWidgets = renderer?.hiddenWidgetNames(node).orEmpty()
+    val visibleWidgets = node.widgets.filter { w -> !w.isConvertedToInput && w.name !in hiddenWidgets }
+    if (visibleWidgets.isEmpty()) return emptyList()
+
+    val slotRows = max(node.inputs.size, node.outputs.size)
+    val extraNodeHeight = (node.height - state.computeNodeMinHeight(node)).coerceAtLeast(0f)
+    val multilineCount = node.widgets.count { it.type == "STRING" && it.multiline }
+    val extraPerMultiline = if (multilineCount > 0 && node.livePreview == null && node.previewImages.isEmpty()) {
+        extraNodeHeight / multilineCount
+    } else 0f
+
+    var curY = node.y + HEADER_H + 3f + slotRows * SLOT_ROW_H + 4f
+    val out = ArrayList<Triple<UiWidget, Float, Float>>(visibleWidgets.size)
+    visibleWidgets.forEachIndexed { idx, w ->
+        val rowH = if (w.type == "STRING" && w.multiline) 90f + extraPerMultiline else 23f
+        out.add(Triple(w, curY, curY + rowH))
+        curY += rowH + if (idx < visibleWidgets.lastIndex) 4f else 0f
+    }
+    return out
+}
 
 private fun startDraggingFromSlot(
     state: GraphEditorState,
@@ -2418,6 +2487,25 @@ internal fun findLinkSnapTarget(
                     }
                 }
             }
+            // Also allow dragging an output wire directly onto any compatible visible widget to auto-convert & connect!
+            if (!n.collapsed) {
+                for ((w, topY, bottomY) in computeVisibleWidgetBounds(n, state)) {
+                    if (!state.isCompatibleSlotType(drag.type, w.type)) continue
+                    val pos = Offset(n.x, (topY + bottomY) * 0.5f)
+                    val inWidgetBox = world.x in (n.x - outerMarginX)..(n.x + n.width) &&
+                        world.y in (topY - 2f)..(bottomY + 2f)
+                    val dist = (pos - world).getDistance()
+                    if (inWidgetBox || dist < snapRadius * 0.85f) {
+                        val exactPenalty = if (isWildcardSlotType(w.type) && !isWildcardSlotType(drag.type)) 12f else 0f
+                        val boxBonus = if (inWidgetBox) -36f else 0f
+                        val score = dist + exactPenalty + boxBonus
+                        if (score < bestDirectScore) {
+                            bestDirectScore = score
+                            bestDirect = LinkSnapTarget(n.id, slotIndex = -1, isInput = true, worldPos = pos, widgetName = w.name)
+                        }
+                    }
+                }
+            }
         } else {
             val labelReach = min(n.width * 0.58f, 120f)
             n.outputs.forEachIndexed { idx, slot ->
@@ -2460,6 +2548,19 @@ internal fun findLinkSnapTarget(
                 bestNodeSlot = LinkSnapTarget(hoverNode.id, idx, isInput = true, worldPos = pos)
             }
         }
+        // If no existing input slot matched on this node, auto-snap to the nearest compatible convertible widget!
+        if (bestNodeSlot == null && !hoverNode.collapsed) {
+            for ((w, topY, bottomY) in computeVisibleWidgetBounds(hoverNode, state)) {
+                if (!state.isCompatibleSlotType(drag.type, w.type)) continue
+                val pos = Offset(hoverNode.x, (topY + bottomY) * 0.5f)
+                val exactPenalty = if (isWildcardSlotType(w.type) && !isWildcardSlotType(drag.type)) 1000f else 0f
+                val score = exactPenalty + (pos - world).getDistance()
+                if (score < bestNodeScore) {
+                    bestNodeScore = score
+                    bestNodeSlot = LinkSnapTarget(hoverNode.id, slotIndex = -1, isInput = true, worldPos = pos, widgetName = w.name)
+                }
+            }
+        }
     } else {
         hoverNode.outputs.forEachIndexed { idx, slot ->
             if (!state.isCompatibleSlotType(slot.type, drag.type)) return@forEachIndexed
@@ -2478,7 +2579,12 @@ internal fun findLinkSnapTarget(
 internal fun completeLinkDrop(state: GraphEditorState, drag: DraggingLink, world: Offset): Boolean {
     val target = findLinkSnapTarget(state, drag, world) ?: return false
     return if (drag.isFromOutput) {
-        state.connect(drag.fromNodeId, drag.fromSlotIndex, target.nodeId, target.slotIndex)
+        val targetSlotIdx = if (target.widgetName != null) {
+            state.convertWidgetToInput(target.nodeId, target.widgetName) ?: return false
+        } else {
+            target.slotIndex
+        }
+        state.connect(drag.fromNodeId, drag.fromSlotIndex, target.nodeId, targetSlotIdx)
     } else {
         state.connect(target.nodeId, target.slotIndex, drag.fromNodeId, drag.fromSlotIndex)
     }

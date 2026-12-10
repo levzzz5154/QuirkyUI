@@ -121,7 +121,9 @@ private fun extractDroppedRawImagePng(transferable: Transferable): ByteArray? {
 fun QuirkyMainScreen(serverUrl: String) {
     val scope = rememberCoroutineScope()
     val client = remember(serverUrl) { QuirkyApiClient(serverUrl) }
-    val state = remember(client) { GraphEditorState(client, scope) }
+    val state = remember(client) {
+        GraphEditorState(client, scope, sessionFile = GraphEditorState.defaultSessionFile())
+    }
     var viewportSize by remember { mutableStateOf(IntSize(1440, 900)) }
     val rootFocus = remember { FocusRequester() }
     val latestViewport by rememberUpdatedState(viewportSize)
@@ -171,8 +173,12 @@ fun QuirkyMainScreen(serverUrl: String) {
 
     DisposableEffect(client) {
         state.requestCanvasFocus = { runCatching { rootFocus.requestFocus() } }
+        val shutdownHook = Thread { runCatching { state.saveSessionNow() } }
+        runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
         state.start()
         onDispose {
+            state.saveSessionNow()
+            runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
             state.extensionManager.close()
             client.close()
         }

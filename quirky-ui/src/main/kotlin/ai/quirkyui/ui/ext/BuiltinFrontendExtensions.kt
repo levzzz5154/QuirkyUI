@@ -5,6 +5,7 @@ import ai.quirkyui.ui.components.BBOX_NODE_TYPES
 import ai.quirkyui.ui.components.BboxDataCodec
 import ai.quirkyui.ui.components.BoundingBoxEditorWidget
 import ai.quirkyui.ui.components.computeBboxEditorWorldHeight
+import ai.quirkyui.ui.components.resolveBboxCanvasDims
 import ai.quirkyui.ui.state.GraphEditorState
 import ai.quirkyui.ui.state.UiNode
 import ai.quirkyui.ui.theme.LiteGraphTheme
@@ -163,8 +164,7 @@ class BoundingBoxUiExtension : QuirkyUiExtension {
             override fun suppressesDefaultPreview(node: UiNode): Boolean = true
 
             override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float {
-                val cw = node.widgets.firstOrNull { it.name == "width" }?.value?.toIntOrNull() ?: 1024
-                val ch = node.widgets.firstOrNull { it.name == "height" }?.value?.toIntOrNull() ?: 1024
+                val (cw, ch) = resolveBboxCanvasDims(node, state)
                 val boxCount = BboxDataCodec.parse(node.widgets.firstOrNull { it.name == "box_data" }?.value, cw, ch).boxes.size
                 return computeBboxEditorWorldHeight(node.width, boxCount)
             }
@@ -243,9 +243,10 @@ class BoundingBoxUiExtension : QuirkyUiExtension {
                 val upstreamChanged = bboxPayload["upstream_changed"]?.jsonPrimitive?.booleanOrNull == true
                 val boxWidget = node.widgets.firstOrNull { it.name == "box_data" }
                 if (inRegions != null && boxWidget != null) {
-                    val cur = BboxDataCodec.parse(boxWidget.value)
+                    val (cw, ch) = resolveBboxCanvasDims(node, state)
+                    val cur = BboxDataCodec.parse(boxWidget.value, cw, ch)
                     if (upstreamChanged || cur.boxes.isEmpty()) {
-                        val parsedIn = BboxDataCodec.parse(Json.encodeToString(JsonArray.serializer(), inRegions))
+                        val parsedIn = BboxDataCodec.parse(Json.encodeToString(JsonArray.serializer(), inRegions), cw, ch)
                         boxWidget.value = BboxDataCodec.serialize(
                             cur.copy(boxes = parsedIn.boxes, lastIncoming = inRegions)
                         )

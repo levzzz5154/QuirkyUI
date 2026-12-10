@@ -825,7 +825,7 @@ fun CanvasContextMenuOverlay(state: GraphEditorState, viewportSize: IntSize) {
                 val convertibleInputs = targetNode.inputs.filter { it.fromWidget }
                 if (convertibleWidgets.isNotEmpty() || convertibleInputs.isNotEmpty()) {
                     HorizontalDivider(color = LiteGraphTheme.PanelBorder, modifier = Modifier.padding(vertical = 2.dp))
-                    for (w in convertibleWidgets.take(4)) {
+                    for (w in convertibleWidgets) {
                         ContextMenuItem("Convert '${w.name}' to Input") {
                             state.convertWidgetToInput(targetNode.id, w.name)
                             state.contextMenu = null
