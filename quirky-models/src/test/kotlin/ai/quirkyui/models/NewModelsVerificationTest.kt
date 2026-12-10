@@ -9,6 +9,7 @@ import ai.quirkyui.models.pid.PidModel
 import ai.quirkyui.models.qwenimage21.QwenImage21Model
 import ai.quirkyui.models.qwenimage21.QwenImage21TextEncoder
 import ai.quirkyui.models.qwenimage21.QwenImage21Vae
+import ai.quirkyui.models.upscale.UpscaleModel
 import ai.quirkyui.torch.*
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -125,6 +126,24 @@ class NewModelsVerificationTest {
             assertFinite(out, "PiD 1.5 forward")
         }
         model.releaseWeights()
+        TorchRuntime.emptyCache()
+    }
+
+    @Test
+    fun `RCAN upscaler 2x-AnimeSharpV4_RCAN loads and upscales 2x`() {
+        val rcanFile = File(comfyModels, "upscale_models/2x-AnimeSharpV4_RCAN.safetensors")
+        assumeTrue(rcanFile.isFile, "2x-AnimeSharpV4_RCAN.safetensors not found locally")
+
+        UpscaleModel.load(rcanFile).use { up ->
+            assertEquals("RCAN", up.architecture)
+            assertEquals(2, up.scale)
+            tensorScope {
+                val img = Tensor.full(longArrayOf(1, 512, 512, 3), 0.5, DType.FLOAT32, Device.CPU)
+                val out = up.upscaleImage(img)
+                assertArrayEquals(longArrayOf(1, 1024, 1024, 3), out.shape)
+                assertFinite(out, "RCAN 2x upscale")
+            }
+        }
         TorchRuntime.emptyCache()
     }
 }

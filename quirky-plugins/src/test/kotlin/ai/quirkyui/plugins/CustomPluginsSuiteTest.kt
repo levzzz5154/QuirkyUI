@@ -221,14 +221,16 @@ class CustomPluginsSuiteTest {
         )
         val dacImg = dacRes.outputs[0] as ImageBatch
         val dacData = dacRes.outputs[1]!!
-        val selTile = registry["Divide Image and Select Tile"]!!.execute(
+        @Suppress("UNCHECKED_CAST")
+        val selTiles = registry["Divide Image and Select Tile"]!!.execute(
             dummyCtx(), NodeInputs(mapOf("image" to dacImg, "dac_data" to dacData, "tile_index" to 0))
-        ).outputs[0] as ImageBatch
+        ).outputs[0] as List<ImageBatch>
+        assertTrue(selTiles.isNotEmpty(), "tile_index=0 should return all tiles")
         val combined = registry["Combine Tiles"]!!.execute(
-            dummyCtx(), NodeInputs(mapOf("tiles" to selTile, "dac_data" to dacData, "feather" to 8))
+            dummyCtx(), NodeInputs(mapOf("tiles" to selTiles, "dac_data" to dacData, "feather" to 8))
         ).outputs[0] as ImageBatch
         assertEquals(dacImg.width, combined.width)
-        dacImg.tensor.close(); selTile.tensor.close(); combined.tensor.close()
+        dacImg.tensor.close(); selTiles.forEach { it.tensor.close() }; combined.tensor.close()
 
         // 12. rgthree Context + Merge + Crop + Resize
         val ctx1 = registry["Context (rgthree)"]!!.execute(

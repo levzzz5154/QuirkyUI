@@ -9,10 +9,11 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Native LibTorch super-resolution upscaler supporting the two dominant Spandrel/ComfyUI
+ * Native LibTorch super-resolution upscaler supporting the dominant Spandrel/ComfyUI
  * upscaler architectures:
  * - **RRDBNet** (ESRGAN, Real-ESRGAN x2/x4, BSRGAN, 4x-UltraSharp, Remacri, NMKD-Siax)
  * - **SRVGGNetCompact** (Real-ESRGAN Compact / realesr-animevideov3)
+ * - **RCAN** (Residual Channel Attention Network, e.g. 2x-AnimeSharpV4_RCAN)
  *
  * Loads weights directly from `.safetensors` or PyTorch `.pth` / `.pt` zip archives via [PyTorchZipFile].
  */
@@ -50,6 +51,16 @@ class UpscaleModel(
         val outW = width * scale
         val outData = FloatArray(batch * outH * outW * channels)
         val inData = imageBhwc.to(Device.CPU, DType.FLOAT32).also { track(it) }.toFloatArray()
+
+        // Ensure VRAM headroom on CUDA (evict cached diffusion/VAE models if needed)
+        if (device.isCuda) {
+            val neededBytes = 600_000_000L
+            val freeBytes = TorchRuntime.cudaMemoryInfo(device.index).freeBytes
+            if (freeBytes < neededBytes) {
+                VramCoordinator.evictOthers(except = null, targetDevice = device, neededFreeBytes = neededBytes)
+                TorchRuntime.emptyCache()
+            }
+        }
 
         // Fast path when entire image fits in a single tile
         if (height <= tileSize && width <= tileSize) {
@@ -216,9 +227,14 @@ class UpscaleModel(
                 return buildSrvggCompact(modelName, sd, device, dtype)
             }
 
+            // 4. RCAN (Residual Channel Attention Network: head.0.weight, body.0.body.0.body.3.conv_du.0.weight, tail.1.weight)
+            if ("head.0.weight" in sd && "body.0.body.0.body.3.conv_du.0.weight" in sd && "tail.1.weight" in sd) {
+                return buildRcan(modelName, sd, device, dtype)
+            }
+
             error(
                 "Unrecognized upscaler architecture in '$modelName' (sample keys: ${sd.keys.take(8)}). " +
-                    "Supported native architectures: RRDBNet (ESRGAN / Real-ESRGAN) and SRVGGNetCompact."
+                    "Supported native architectures: RRDBNet (ESRGAN / Real-ESRGAN), SRVGGNetCompact, and RCAN."
             )
         }
 
@@ -295,7 +311,9 @@ class UpscaleModel(
                     var x = bodyStart
 
                     for (b in 0 until numBlocks) {
-                        x = track(runRrdb(x, sd, "body.$b"))
+                        val next = runRrdb(x, sd, "body.$b")
+                        if (x !== bodyStart) release(x)
+                        x = track(next)
                     }
 
                     val bodyOut = track(conv3x3(x, sd, "conv_body"))
@@ -359,6 +377,90 @@ class UpscaleModel(
 
             logger.info("Loaded SRVGGNetCompact upscaler '{}' (scale={}x, layers={})", modelName, scale, layerIndices.size)
             return UpscaleModel(modelName, "SRVGGNetCompact", scale, sd, runner, device, dtype)
+        }
+
+        private fun buildRcan(
+            modelName: String,
+            sd: Map<String, Tensor>,
+            device: Device,
+            dtype: DType,
+        ): UpscaleModel {
+            val groupIndices = sd.keys.mapNotNull {
+                Regex("""^body\.(\d+)\.body\.0\.body\.0\.weight$""").find(it)?.groupValues?.get(1)?.toIntOrNull()
+            }.distinct().sorted()
+            val numGroups = groupIndices.size
+            val blockIndices = sd.keys.mapNotNull {
+                Regex("""^body\.0\.body\.(\d+)\.body\.0\.weight$""").find(it)?.groupValues?.get(1)?.toIntOrNull()
+            }.distinct().sorted()
+            val numBlocks = blockIndices.size
+
+            // Upsampler convs under tail.0.<idx>.weight (e.g. tail.0.0 for 2x/3x, tail.0.0 + tail.0.2 for 4x)
+            val tailUpStages = sd.keys.mapNotNull {
+                Regex("""^tail\.0\.(\d+)\.weight$""").find(it)?.groupValues?.get(1)?.toIntOrNull()
+            }.distinct().sorted().map { idx ->
+                val w = sd["tail.0.$idx.weight"]!!
+                val ratio = (w.shape[0] / w.shape[1]).toInt()
+                val factor = sqrt(ratio.toDouble()).toInt().coerceAtLeast(1)
+                idx to factor
+            }
+            val scale = tailUpStages.fold(1) { acc, (_, f) -> acc * f }
+            val hasSubMean = "sub_mean.weight" in sd
+            val hasAddMean = "add_mean.weight" in sd
+
+            val runner = object : UpscaleRunner {
+                override fun forward(nchw: Tensor): Tensor = tensorScope {
+                    var x = if (hasSubMean) track(conv1x1(nchw, sd, "sub_mean")) else nchw
+                    val headOut = track(conv3x3(x, sd, "head.0"))
+                    var res = headOut
+
+                    for (g in 0 until numGroups) {
+                        val groupIn = res
+                        var gx = groupIn
+                        for (b in 0 until numBlocks) {
+                            val nextGx = tensorScope {
+                                val bp = "body.$g.body.$b.body"
+                                val c1 = conv3x3(gx, sd, "$bp.0").relu()
+                                val c2 = conv3x3(c1, sd, "$bp.2")
+                                // Channel Attention (CALayer): global avg pool -> 1x1 -> ReLU -> 1x1 -> Sigmoid
+                                val gap = c2.mean(longArrayOf(2L, 3L), keepDim = true)
+                                val ca1 = conv1x1(gap, sd, "$bp.3.conv_du.0").relu()
+                                val ca2 = conv1x1(ca1, sd, "$bp.3.conv_du.2").sigmoid()
+                                val weighted = c2 * ca2
+                                keep(gx + weighted)
+                            }
+                            if (gx !== groupIn) release(gx)
+                            gx = track(nextGx)
+                        }
+                        val groupTail = track(conv3x3(gx, sd, "body.$g.body.$numBlocks"))
+                        if (gx !== groupIn) release(gx)
+                        val nextRes = track(groupIn + groupTail)
+                        release(groupTail)
+                        if (groupIn !== headOut) release(groupIn)
+                        res = nextRes
+                    }
+
+                    val bodyTail = track(conv3x3(res, sd, "body.$numGroups"))
+                    var up = track(headOut + bodyTail)
+                    for ((idx, factor) in tailUpStages) {
+                        val conv = track(conv3x3(up, sd, "tail.0.$idx"))
+                        up = if (factor > 1) track(pixelShuffle(conv, factor)) else conv
+                    }
+                    val out = track(conv3x3(up, sd, "tail.1"))
+                    keep(if (hasAddMean) conv1x1(out, sd, "add_mean") else out)
+                }
+            }
+
+            logger.info(
+                "Loaded RCAN upscaler '{}' (scale={}x, groups={}, blocks={}, meanShift={})",
+                modelName, scale, numGroups, numBlocks, hasSubMean,
+            )
+            return UpscaleModel(modelName, "RCAN", scale, sd, runner, device, dtype)
+        }
+
+        private fun conv1x1(x: Tensor, sd: Map<String, Tensor>, prefix: String): Tensor {
+            val w = sd["$prefix.weight"] ?: error("Missing weight '$prefix.weight'")
+            val b = sd["$prefix.bias"]
+            return x.conv2d(w, b, stride = 1 to 1, padding = 0 to 0)
         }
 
         private fun conv3x3(x: Tensor, sd: Map<String, Tensor>, prefix: String): Tensor {

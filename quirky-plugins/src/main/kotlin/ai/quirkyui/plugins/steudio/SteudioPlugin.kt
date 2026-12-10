@@ -144,61 +144,91 @@ class SteudioPlugin : QuirkyPlugin {
         quirkyNode("Divide Image and Select Tile") {
             displayName = "Divide Image and Select Tile"
             category = "Steudio/Divide and Conquer"
+            description = "tile_index 0 = All tiles (emitted as list for per-tile KSampler fan-out); 1..N = single tile #."
             input("image", "IMAGE")
             input("dac_data", "DAC_DATA")
             intInput("tile_index", default = 0, min = 0, max = 10000)
-            output("tile", "IMAGE")
+            output("tile", "IMAGE", isList = true)
             output("total_tiles", "INT")
             execute { inp ->
                 val img = inp.require<ImageBatch>("image")
                 val data = inp.require<DacData>("dac_data")
-                val idx = inp.int("tile_index", 0).coerceIn(0, (data.tiles.size - 1).coerceAtLeast(0))
-                val (tx, ty) = data.tiles[idx]
-                val xEnd = (tx + data.tileWidth).coerceAtMost(img.width).toLong()
-                val yEnd = (ty + data.tileHeight).coerceAtMost(img.height).toLong()
-                val crop = untrackedScope {
-                    img.tensor.slice(1, ty.toLong(), yEnd).slice(2, tx.toLong(), xEnd).contiguous()
+                val sel = inp.int("tile_index", 0)
+                val selectedIndices = if (sel <= 0) {
+                    data.tiles.indices.toList()
+                } else {
+                    listOf((sel - 1).coerceIn(0, (data.tiles.size - 1).coerceAtLeast(0)))
                 }
-                NodeResult(listOf(ImageBatch(crop), data.tiles.size))
+                val tileList = selectedIndices.map { idx ->
+                    val (tx, ty) = data.tiles[idx]
+                    val xEnd = (tx + data.tileWidth).coerceAtMost(img.width).toLong()
+                    val yEnd = (ty + data.tileHeight).coerceAtMost(img.height).toLong()
+                    val crop = untrackedScope {
+                        img.tensor.slice(1, ty.toLong(), yEnd).slice(2, tx.toLong(), xEnd).contiguous()
+                    }
+                    ImageBatch(crop)
+                }
+                NodeResult(listOf(tileList, data.tiles.size))
             }
         },
 
         quirkyNode("Combine Tiles") {
             displayName = "Combine Tiles"
             category = "Steudio/Divide and Conquer"
+            inputIsList = true
             input("tiles", "IMAGE")
             input("dac_data", "DAC_DATA")
             intInput("feather", default = 32, min = 0, max = 512)
             output("IMAGE", "IMAGE")
             execute { inp ->
-                val tilesBatch = inp.require<ImageBatch>("tiles")
-                val data = inp.require<DacData>("dac_data")
-                val feather = inp.int("feather", 32).coerceAtLeast(1)
+                val rawTiles = inp["tiles"]
+                val tileBatches: List<ImageBatch> = when (rawTiles) {
+                    is List<*> -> rawTiles.filterIsInstance<ImageBatch>()
+                    is ImageBatch -> listOf(rawTiles)
+                    else -> error("Combine Tiles expected IMAGE or List<IMAGE> for 'tiles'")
+                }
+                val rawData = inp["dac_data"]
+                val data: DacData = when (rawData) {
+                    is List<*> -> rawData.filterIsInstance<DacData>().firstOrNull()
+                    is DacData -> rawData
+                    else -> null
+                } ?: error("Combine Tiles missing 'dac_data'")
+                val rawFeather = inp["feather"]
+                val featherVal = when (rawFeather) {
+                    is List<*> -> (rawFeather.firstOrNull() as? Number)?.toInt() ?: 32
+                    is Number -> rawFeather.toInt()
+                    else -> 32
+                }
+                val feather = featherVal.coerceAtLeast(1)
+
                 val w = data.imageWidth; val h = data.imageHeight
                 val acc = FloatArray(w * h * 3)
                 val wgt = FloatArray(w * h)
-                val srcArr = tilesBatch.tensor.float32().cpu().contiguous().toFloatArray()
-                val tH = tilesBatch.height; val tW = tilesBatch.width; val c = tilesBatch.channels
-                val nTiles = min(tilesBatch.batchSize, data.tiles.size)
-                for (ti in 0 until nTiles) {
-                    val (tx, ty) = data.tiles[ti]
-                    val tileBase = ti * tH * tW * c
-                    for (y in 0 until tH) {
-                        val dy = ty + y
-                        if (dy !in 0 until h) continue
-                        val wy = min(1f, min((y + 1).toFloat(), (tH - y).toFloat()) / feather)
-                        for (x in 0 until tW) {
-                            val dx = tx + x
-                            if (dx !in 0 until w) continue
-                            val wx = min(1f, min((x + 1).toFloat(), (tW - x).toFloat()) / feather)
-                            val alpha = (wx * wy).coerceAtLeast(1e-4f)
-                            val dstPix = dy * w + dx
-                            wgt[dstPix] += alpha
-                            val s = tileBase + (y * tW + x) * c
-                            val d = dstPix * 3
-                            acc[d] += srcArr[s] * alpha
-                            acc[d + 1] += srcArr[s + if (c > 1) 1 else 0] * alpha
-                            acc[d + 2] += srcArr[s + if (c > 2) 2 else 0] * alpha
+                var ti = 0
+                for (batch in tileBatches) {
+                    val srcArr = batch.tensor.float32().cpu().contiguous().toFloatArray()
+                    val tH = batch.height; val tW = batch.width; val c = batch.channels
+                    for (bi in 0 until batch.batchSize) {
+                        if (ti >= data.tiles.size) break
+                        val (tx, ty) = data.tiles[ti++]
+                        val tileBase = bi * tH * tW * c
+                        for (y in 0 until tH) {
+                            val dy = ty + y
+                            if (dy !in 0 until h) continue
+                            val wy = min(1f, min((y + 1).toFloat(), (tH - y).toFloat()) / feather)
+                            for (x in 0 until tW) {
+                                val dx = tx + x
+                                if (dx !in 0 until w) continue
+                                val wx = min(1f, min((x + 1).toFloat(), (tW - x).toFloat()) / feather)
+                                val alpha = (wx * wy).coerceAtLeast(1e-4f)
+                                val dstPix = dy * w + dx
+                                wgt[dstPix] += alpha
+                                val s = tileBase + (y * tW + x) * c
+                                val d = dstPix * 3
+                                acc[d] += srcArr[s] * alpha
+                                acc[d + 1] += srcArr[s + if (c > 1) 1 else 0] * alpha
+                                acc[d + 2] += srcArr[s + if (c > 2) 2 else 0] * alpha
+                            }
                         }
                     }
                 }
