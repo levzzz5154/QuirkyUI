@@ -112,7 +112,9 @@ __device__ __forceinline__ float blockSumReduce(float val, float* warpSums) {
         }
     }
     __syncthreads();
-    return warpSums[0];
+    float result = warpSums[0];
+    __syncthreads();
+    return result;
 }
 
 // 4-point Regular Hadamard H_4 butterfly across 4 warp lanes separated by `stride` (1 or 4)
@@ -147,7 +149,9 @@ __device__ __forceinline__ float blockMaxReduce(float val, float* warpMaxes) {
         }
     }
     __syncthreads();
-    return warpMaxes[0];
+    float result = warpMaxes[0];
+    __syncthreads();
+    return result;
 }
 
 // One block of 256 threads (= 4 sub-groups of 64 threads) per row m.
