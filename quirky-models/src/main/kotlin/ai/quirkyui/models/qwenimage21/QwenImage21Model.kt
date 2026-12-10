@@ -241,51 +241,74 @@ class QwenImage21Model(
             // 32 Transformer blocks
             for (i in 0 until numLayers) {
                 val bp = "transformer_blocks.$i"
-                hidden = weights.withLayerOnDevice("$bp.", device) {
+                val prevHidden = hidden
+                val nextHidden = weights.withLayerOnDevice("$bp.", device) {
                     tensorScope {
-                        // 1. Attention
-                        val hNorm1 = modulatedNorm(hidden, scale1, prefixLen, zeroShift)
-                        val q = weights.linear("$bp.attn.to_q", hNorm1, device, computeDtype)
-                            .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
-                            .rmsNorm(weights.weight("$bp.attn.norm_q.weight", device, computeDtype), eps)
-                            .transpose(1, 2)
-                        val k = weights.linear("$bp.attn.to_k", hNorm1, device, computeDtype)
-                            .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
-                            .rmsNorm(weights.weight("$bp.attn.norm_k.weight", device, computeDtype), eps)
-                            .transpose(1, 2)
-                        val v = weights.linear("$bp.attn.to_v", hNorm1, device, computeDtype)
-                            .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
-                            .transpose(1, 2)
+                        // 1. Attention (compute Q/K/V and release intermediates eagerly to keep 12 GB VRAM headroom)
+                        val attnOut = tensorScope {
+                            val hNorm1 = modulatedNorm(prevHidden, scale1, prefixLen, zeroShift)
+                            val qRot = tensorScope {
+                                val q = weights.linear("$bp.attn.to_q", hNorm1, device, computeDtype)
+                                    .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
+                                    .rmsNorm(weights.weight("$bp.attn.norm_q.weight", device, computeDtype), eps)
+                                    .transpose(1, 2)
+                                FluxRope.applyInterleavedRope(q, ropeCos, ropeSin)
+                            }
+                            val kRot = tensorScope {
+                                val k = weights.linear("$bp.attn.to_k", hNorm1, device, computeDtype)
+                                    .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
+                                    .rmsNorm(weights.weight("$bp.attn.norm_k.weight", device, computeDtype), eps)
+                                    .transpose(1, 2)
+                                FluxRope.applyInterleavedRope(k, ropeCos, ropeSin)
+                            }
+                            val v = weights.linear("$bp.attn.to_v", hNorm1, device, computeDtype)
+                                .reshape(bs, curLen.toLong(), numAttentionHeads.toLong(), attentionHeadDim.toLong())
+                                .transpose(1, 2)
+                            hNorm1.close()
 
-                        val qRot = FluxRope.applyInterleavedRope(q, ropeCos, ropeSin)
-                        val kRot = FluxRope.applyInterleavedRope(k, ropeCos, ropeSin)
-
-                        // Block-causal attention over segments
-                        val attnParts = segments.mapIndexed { sIdx, seg ->
-                            val qSeg = qRot.slice(2, seg.start.toLong(), seg.end.toLong())
-                            val kSeg = kRot.slice(2, 0L, seg.end.toLong())
-                            val vSeg = v.slice(2, 0L, seg.end.toLong())
-                            Tensor.sdpa(qSeg, kSeg, vSeg, attnMask = segMasks[sIdx], isCausal = false)
-                                .transpose(1, 2).contiguous()
-                                .reshape(bs, (seg.end - seg.start).toLong(), innerDim.toLong())
+                            // Block-causal attention over segments
+                            val attnParts = segments.mapIndexed { sIdx, seg ->
+                                val qSeg = qRot.slice(2, seg.start.toLong(), seg.end.toLong())
+                                val kSeg = kRot.slice(2, 0L, seg.end.toLong())
+                                val vSeg = v.slice(2, 0L, seg.end.toLong())
+                                Tensor.sdpa(qSeg, kSeg, vSeg, attnMask = segMasks[sIdx], isCausal = false)
+                                    .transpose(1, 2).contiguous()
+                                    .reshape(bs, (seg.end - seg.start).toLong(), innerDim.toLong())
+                            }
+                            val attnCat = if (attnParts.size == 1) attnParts[0] else Tensor.cat(attnParts, dim = 1)
+                            qRot.close(); kRot.close(); v.close()
+                            weights.linear("$bp.attn.to_out.0", attnCat, device, computeDtype)
                         }
-                        val attnCat = if (attnParts.size == 1) attnParts[0] else Tensor.cat(attnParts, dim = 1)
-                        val attnOut = weights.linear("$bp.attn.to_out.0", attnCat, device, computeDtype)
-                        val h1 = gatedResidual(hidden, attnOut, gate1, prefixLen)
+                        val h1 = gatedResidual(prevHidden, attnOut, gate1, prefixLen)
+                        attnOut.close()
+                        if (i > 0) prevHidden.close()
 
-                        // 2. SwiGLU MLP
-                        val hNorm2 = modulatedNorm(h1, scale2, prefixLen, zeroShift)
-                        val mlpOut = if (fusedMlp) {
-                            val gu = weights.linear("$bp.img_mlp.gate_up", hNorm2, device, computeDtype).chunk(2, dim = -1)
-                            weights.linear("$bp.img_mlp.out", gu[0].silu() * gu[1], device, computeDtype)
-                        } else {
-                            val g = weights.linear("$bp.img_mlp.gate_layer", hNorm2, device, computeDtype).silu()
-                            val u = weights.linear("$bp.img_mlp.proj", hNorm2, device, computeDtype)
-                            weights.linear("$bp.img_mlp.out", g * u, device, computeDtype)
+                        // 2. SwiGLU MLP (inner tensorScope frees 1.6 GB of gate_up/silu intermediates at 2048x2048 before gatedResidual!)
+                        val mlpOut = tensorScope {
+                            val hNorm2 = modulatedNorm(h1, scale2, prefixLen, zeroShift)
+                            if (fusedMlp) {
+                                val rawGu = weights.linear("$bp.img_mlp.gate_up", hNorm2, device, computeDtype)
+                                hNorm2.close()
+                                val act = tensorScope {
+                                    val gu = rawGu.chunk(2, dim = -1)
+                                    val g = gu[0].silu()
+                                    g * gu[1]
+                                }
+                                rawGu.close()
+                                weights.linear("$bp.img_mlp.out", act, device, computeDtype)
+                            } else {
+                                val g = weights.linear("$bp.img_mlp.gate_layer", hNorm2, device, computeDtype).silu()
+                                val u = weights.linear("$bp.img_mlp.proj", hNorm2, device, computeDtype)
+                                hNorm2.close()
+                                val act = g * u
+                                g.close(); u.close()
+                                weights.linear("$bp.img_mlp.out", act, device, computeDtype)
+                            }
                         }
                         keep(gatedResidual(h1, mlpOut, gate2, prefixLen))
                     }
                 }
+                hidden = nextHidden
             }
 
             // Target tokens only -> norm_out (scale-only adaLN) -> proj_out

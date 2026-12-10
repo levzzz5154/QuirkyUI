@@ -427,6 +427,10 @@ class PidModel(
                         Pair(keep(s2), keep(y2))
                     }
                 }
+                if (i > 0) {
+                    s.close()
+                    yEmb.close()
+                }
                 s = nextS
                 yEmb = nextY
             }
@@ -449,7 +453,8 @@ class PidModel(
             val (pitCos, pitSin) = computeNtk2dRopeCosSin(pixelAttnHeadDim, hs, ws, device)
             for (i in 0 until pixelDepth) {
                 val bp = "pixel_blocks.$i"
-                xPixels = weights.withLayerOnDevice("$bp.", device) {
+                val prevPixels = xPixels
+                val nextPixels = weights.withLayerOnDevice("$bp.", device) {
                     tensorScope {
                         val hasFusedAdaLn = weights.contains("$bp.adaLN_modulation.0.weight")
                         val modList = if (hasFusedAdaLn) {
@@ -467,7 +472,7 @@ class PidModel(
                         val shiftMlp = modList[3]; val scaleMlp = modList[4]; val gateMlp = modList[5]
 
                         // Compress P^2 pixel tokens -> 1 attention token per patch
-                        val xNorm1 = xPixels.rmsNorm(weights.weight("$bp.norm1.weight", device, computeDtype), eps) * (scaleMsa + 1.0) + shiftMsa
+                        val xNorm1 = prevPixels.rmsNorm(weights.weight("$bp.norm1.weight", device, computeDtype), eps) * (scaleMsa + 1.0) + shiftMsa
                         val xComp = weights.linear("$bp.compress_to_attn", xNorm1.reshape(bl, p2 * pixelHiddenSize.toLong()), device, computeDtype)
                             .reshape(b, numPatches, pixelAttnHiddenSize.toLong())
 
@@ -491,7 +496,7 @@ class PidModel(
                         val attnExp = weights.linear("$bp.expand_from_attn", attnProj, device, computeDtype)
                             .reshape(bl, p2, pixelHiddenSize.toLong())
 
-                        val x1 = xPixels + gateMsa * attnExp
+                        val x1 = prevPixels + gateMsa * attnExp
 
                         // Pixel MLP (GELU)
                         val xNorm2 = x1.rmsNorm(weights.weight("$bp.norm2.weight", device, computeDtype), eps) * (scaleMlp + 1.0) + shiftMlp
@@ -500,6 +505,8 @@ class PidModel(
                         keep(x1 + gateMlp * mlpOut)
                     }
                 }
+                if (i > 0) prevPixels.close()
+                xPixels = nextPixels
             }
 
             // 9. FinalLayer (RMSNorm -> Linear(16, 3)) & fold back to [B, 3, H_orig, W_orig]

@@ -297,6 +297,10 @@ class Flux2KleinModel(
                         Pair(keep(img2), keep(txt2))
                     }
                 }
+                if (i > 0) {
+                    img.close()
+                    txt.close()
+                }
                 img = nextImg
                 txt = nextTxt
             }
@@ -308,10 +312,11 @@ class Flux2KleinModel(
 
             for (i in 0 until depthSingleBlocks) {
                 val bp = "single_blocks.$i"
-                xJoint = weights.withLayerOnDevice("$bp.", device) {
+                val prevJoint = xJoint
+                val nextJoint = weights.withLayerOnDevice("$bp.", device) {
                     tensorScope {
                         val mod = globalSingleMod ?: modulation("$bp.modulation", vec, double = false, device).first
-                        val xNorm = xJoint.adaLayerNorm(mod.scale, mod.shift, normEps)
+                        val xNorm = prevJoint.adaLayerNorm(mod.scale, mod.shift, normEps)
                         val lin1 = weights.linear("$bp.linear1", xNorm, device, computeDtype)
                         val qkvPart = lin1.slice(-1, 0L, (3 * hiddenSize).toLong())
                         val mlpPart = lin1.slice(-1, (3 * hiddenSize).toLong(), (3 * hiddenSize + mlpHiddenDimFirst).toLong())
@@ -333,9 +338,11 @@ class Flux2KleinModel(
                             .reshape(bs, totalSeq, hiddenSize.toLong())
                         val mlpOut = mlpAct(mlpPart)
                         val proj = weights.linear("$bp.linear2", Tensor.cat(listOf(attn, mlpOut), dim = -1), device, computeDtype)
-                        keep(xJoint + proj * mod.gate)
+                        keep(prevJoint + proj * mod.gate)
                     }
                 }
+                if (i > 0) prevJoint.close()
+                xJoint = nextJoint
             }
 
             // Slice back only main image tokens (drop text & reference tokens)

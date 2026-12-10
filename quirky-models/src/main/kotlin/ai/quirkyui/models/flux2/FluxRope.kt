@@ -106,8 +106,20 @@ object FluxRope {
         val xf = x.float32().reshape(b, h, n, half, 2)
         val x0 = xf.select(-1, 0) // [B, H, N, half]
         val x1 = xf.select(-1, 1) // [B, H, N, half]
-        val y0 = x0 * cos - x1 * sin
-        val y1 = x0 * sin + x1 * cos
-        Tensor.stack(listOf(y0, y1), dim = -1).reshape(b, h, n, d).to(dtype = x.dtype)
+        val y0 = tensorScope {
+            val a = x0 * cos
+            val c = x1 * sin
+            a - c
+        }
+        val y1 = tensorScope {
+            val a = x0 * sin
+            val c = x1 * cos
+            a + c
+        }
+        // Release FP32 input view before allocating stacked output (saves ~258 MiB peak at 1024x1024)
+        x0.close(); x1.close(); xf.close()
+        val stacked = Tensor.stack(listOf(y0, y1), dim = -1)
+        y0.close(); y1.close()
+        stacked.reshape(b, h, n, d).to(dtype = x.dtype)
     }
 }
