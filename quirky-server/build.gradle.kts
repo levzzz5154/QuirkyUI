@@ -21,3 +21,7 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
     testRuntimeOnly("ch.qos.logback:logback-classic:1.5.18")
 }
+
+tasks.named<Test>("test") {
+    systemProperty("java.awt.headless", "true")
+}

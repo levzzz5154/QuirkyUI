@@ -61,7 +61,7 @@ fun resolveRuntimeSubdir(explicitEnvVars: List<String>, subPath: String, markerF
 compose.desktop {
     application {
         mainClass = "ai.quirkyui.app.MainKt"
-        jvmArgs("-Xmx3g")
+        jvmArgs("-Xmx3g", "-XX:+UseCompactObjectHeaders", "--enable-native-access=ALL-UNNAMED")
         nativeDistributions {
             targetFormats(TargetFormat.Deb, TargetFormat.AppImage)
             packageName = "QuirkyUI"
@@ -76,6 +76,7 @@ tasks.withType<JavaExec>().configureEach {
     if (name == "run" || name == "runRelease") {
         dependsOn(":buildNative", ":quirky-plugins:installPlugins")
         workingDir = rootProject.projectDir
+        jvmArgs("-XX:+UseCompactObjectHeaders", "--enable-native-access=ALL-UNNAMED")
         val nativeDir = rootProject.layout.projectDirectory.dir("native/build").asFile.absolutePath
         val torchLibDir = resolveRuntimeSubdir(listOf("QUIRKY_TORCH_LIB", "QUIRKY_TORCH_DIR", "LIBTORCH_HOME", "LIBTORCH"), "torch/lib", "libtorch.so")
         val aimdoDir = resolveRuntimeSubdir(listOf("QUIRKY_AIMDO_DIR"), "comfy_aimdo", "aimdo.so")
@@ -234,34 +235,34 @@ val stageLinuxDist by tasks.registering(Sync::class) {
             [[ -n "${'$'}AIMDO_DIR" ]] && export QUIRKY_AIMDO_DIR="${'$'}AIMDO_DIR"
             [[ -n "${'$'}KITCHEN_DIR" ]] && export QUIRKY_KITCHEN_DIR="${'$'}KITCHEN_DIR"
 
-            JVM_OPTS=("-Xmx3g" "-Dquirky.root.dir=${'$'}APP_DIR" "-Dquirky.custom_nodes.dir=${'$'}APP_DIR/custom_nodes" "-Dquirky.native.dir=${'$'}APP_DIR/native")
+            JVM_OPTS=("-Xmx3g" "-XX:+UseCompactObjectHeaders" "--enable-native-access=ALL-UNNAMED" "-Dquirky.root.dir=${'$'}APP_DIR" "-Dquirky.custom_nodes.dir=${'$'}APP_DIR/custom_nodes" "-Dquirky.native.dir=${'$'}APP_DIR/native")
             [[ -n "${'$'}TORCH_LIB" ]] && JVM_OPTS+=("-Dquirky.torch.lib=${'$'}TORCH_LIB")
             [[ -n "${'$'}AIMDO_DIR" ]] && JVM_OPTS+=("-Dquirky.aimdo.dir=${'$'}AIMDO_DIR")
 
-            # Locate Java 21+ (or auto-download Eclipse Temurin 21 JRE into runtime/jre/)
+            # Locate Java 25+ (or auto-download Eclipse Temurin 25 JRE into runtime/jre/)
             JAVA_BIN=""
             for cand in "${'$'}APP_DIR/runtime/jre/bin/java" "${'$'}{JAVA_HOME:+${'$'}JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
                 [[ -n "${'$'}cand" && -x "${'$'}cand" ]] || continue
                 JAVA_MAJ="$("${'$'}cand" -version 2>&1 | sed -nE 's/.*version "([0-9]+)(\.[0-9]+)?.*".*/\1/p' | head -n 1)"
-                if [[ -n "${'$'}JAVA_MAJ" && "${'$'}JAVA_MAJ" -ge 21 ]]; then
+                if [[ -n "${'$'}JAVA_MAJ" && "${'$'}JAVA_MAJ" -ge 25 ]]; then
                     JAVA_BIN="${'$'}cand"
                     break
                 fi
             done
             if [[ -z "${'$'}JAVA_BIN" ]]; then
                 if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
-                    echo "QuirkyUI: Java 21+ is required (install openjdk-21-jre or install curl + tar for auto-download)." >&2
+                    echo "QuirkyUI: Java 25+ is required (install openjdk-25-jre or install curl + tar for auto-download)." >&2
                     exit 1
                 fi
-                echo "QuirkyUI: Java 21+ not found. Downloading Eclipse Temurin 21 JRE (~50 MB)..." >&2
+                echo "QuirkyUI: Java 25+ not found. Downloading Eclipse Temurin 25 JRE (~50 MB)..." >&2
                 TMP_JRE="$(mktemp -d)"
-                curl -fL --progress-bar "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse" -o "${'$'}TMP_JRE/jre21.tar.gz"
+                curl -fL --progress-bar "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jre/hotspot/normal/eclipse" -o "${'$'}TMP_JRE/jre25.tar.gz"
                 rm -rf "${'$'}APP_DIR/runtime/jre"
                 mkdir -p "${'$'}APP_DIR/runtime/jre"
-                tar -xzf "${'$'}TMP_JRE/jre21.tar.gz" --strip-components=1 -C "${'$'}APP_DIR/runtime/jre"
+                tar -xzf "${'$'}TMP_JRE/jre25.tar.gz" --strip-components=1 -C "${'$'}APP_DIR/runtime/jre"
                 rm -rf "${'$'}TMP_JRE"
                 JAVA_BIN="${'$'}APP_DIR/runtime/jre/bin/java"
-                echo "QuirkyUI: Installed Java 21 JRE -> ${'$'}APP_DIR/runtime/jre" >&2
+                echo "QuirkyUI: Installed Java 25 JRE -> ${'$'}APP_DIR/runtime/jre" >&2
             fi
 
             exec "${'$'}JAVA_BIN" "${'$'}{JVM_OPTS[@]}" -cp "${'$'}APP_DIR/lib/*" ai.quirkyui.app.MainKt "${'$'}@"

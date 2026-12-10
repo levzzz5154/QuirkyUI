@@ -92,7 +92,7 @@ subprojects {
 
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_21)
+            jvmTarget.set(JvmTarget.JVM_25)
             freeCompilerArgs.addAll(
                 "-opt-in=kotlin.RequiresOptIn",
                 "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi",
@@ -102,14 +102,14 @@ subprojects {
     }
 
     tasks.withType<JavaCompile>().configureEach {
-        sourceCompatibility = "21"
-        targetCompatibility = "21"
+        options.release.set(25)
     }
 
     tasks.withType<Test>().configureEach {
         dependsOn(rootProject.tasks.named("buildNative"))
         useJUnitPlatform()
         maxHeapSize = "6g"
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
         val torchLibDir = detectedTorchLibDir
         val aimdoDir = detectedAimdoDir
         systemProperty("quirky.native.dir", nativeBuildDir.asFile.absolutePath)

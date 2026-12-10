@@ -100,7 +100,7 @@ object QuirkyNodeScriptConfig : ScriptCompilationConfiguration({
         "ai.quirkyui.nodes.builtin.*",
         "kotlinx.serialization.json.*",
     )
-    compilerOptions("-jvm-target", "21")
+    compilerOptions("-jvm-target", "25")
     jvm {
         dependenciesFromCurrentContext(wholeClasspath = true)
     }

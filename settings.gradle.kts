@@ -5,9 +5,9 @@ pluginManagement {
         google()
     }
     plugins {
-        kotlin("jvm") version "2.1.21"
-        kotlin("plugin.serialization") version "2.1.21"
-        kotlin("plugin.compose") version "2.1.21"
+        kotlin("jvm") version "2.3.21"
+        kotlin("plugin.serialization") version "2.3.21"
+        kotlin("plugin.compose") version "2.3.21"
         id("org.jetbrains.compose") version "1.8.2"
     }
 }

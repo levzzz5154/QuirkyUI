@@ -140,7 +140,7 @@ Compile against QuirkyUI's release `lib/*.jar` (using `compileOnly` so your plug
 
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.1.21"
+    kotlin("jvm") version "2.3.21"
 }
 
 repositories { mavenCentral() }
@@ -154,7 +154,7 @@ dependencies {
     compileOnly("org.slf4j:slf4j-api:2.0.17")
 }
 
-kotlin { jvmToolchain(21) }
+kotlin { jvmToolchain(25) }
 ```
 
 ---

@@ -19,7 +19,7 @@ usage() {
 Usage: setup-runtime.sh [options]
 
 Downloads and extracts QuirkyUI's native runtime into ./runtime/:
-  - Java 21 JRE  (auto-downloaded only if Java 21+ is not already installed)
+  - Java 25 JRE  (auto-downloaded only if Java 25+ is not already installed)
   - LibTorch     (matched to this build's ABI)
   - comfy-aimdo  (aimdo.so — virtual VRAM streaming on NVIDIA GPUs)
   - comfy-kitchen (_C.abi3.so — optional INT8 attention CUDA kernel)
@@ -63,13 +63,13 @@ java_major_version() {
     [[ -n "$ver" ]] && echo "$ver" || return 1
 }
 
-find_java21() {
+find_java25() {
     local cand
     for cand in "$RUNTIME_DIR/jre/bin/java" "${JAVA_HOME:+$JAVA_HOME/bin/java}" "$(command -v java 2>/dev/null || true)"; do
         [[ -n "$cand" && -x "$cand" ]] || continue
         local maj
         maj="$(java_major_version "$cand" || true)"
-        if [[ -n "$maj" && "$maj" -ge 21 ]]; then
+        if [[ -n "$maj" && "$maj" -ge 25 ]]; then
             echo "$cand"
             return 0
         fi
@@ -140,19 +140,19 @@ mkdir -p "$RUNTIME_DIR"
 TMP_DL="$(mktemp -d)"
 trap 'rm -rf "$TMP_DL"' EXIT
 
-# 1. Ensure Java 21+ JRE (auto-download Eclipse Temurin 21 JRE if not already installed)
-JAVA_BIN="$(find_java21 || true)"
+# 1. Ensure Java 25+ JRE (auto-download Eclipse Temurin 25 JRE if not already installed)
+JAVA_BIN="$(find_java25 || true)"
 if [[ -n "$JAVA_BIN" && "$FORCE" -eq 0 ]]; then
-    echo "[1/4] Java 21+ already available: $JAVA_BIN"
+    echo "[1/4] Java 25+ already available: $JAVA_BIN"
 else
-    JRE_URL="https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse"
-    echo "[1/4] Downloading Eclipse Temurin 21 JRE (~50 MB)..."
-    curl -fL --progress-bar "$JRE_URL" -o "$TMP_DL/jre21.tar.gz"
+    JRE_URL="https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jre/hotspot/normal/eclipse"
+    echo "[1/4] Downloading Eclipse Temurin 25 JRE (~50 MB)..."
+    curl -fL --progress-bar "$JRE_URL" -o "$TMP_DL/jre25.tar.gz"
     rm -rf "$RUNTIME_DIR/jre"
     mkdir -p "$RUNTIME_DIR/jre"
-    tar -xzf "$TMP_DL/jre21.tar.gz" --strip-components=1 -C "$RUNTIME_DIR/jre"
+    tar -xzf "$TMP_DL/jre25.tar.gz" --strip-components=1 -C "$RUNTIME_DIR/jre"
     JAVA_BIN="$RUNTIME_DIR/jre/bin/java"
-    echo "      Installed Java 21 JRE -> $RUNTIME_DIR/jre"
+    echo "      Installed Java 25 JRE -> $RUNTIME_DIR/jre"
 fi
 
 # 2. Install LibTorch
@@ -221,7 +221,7 @@ fi
 
 echo ""
 echo "QuirkyUI runtime setup complete!"
-echo "  Java 21+:      READY (${JAVA_BIN:-unknown})"
+echo "  Java 25+:      READY (${JAVA_BIN:-unknown})"
 echo "  LibTorch:      $( [[ -f "$RUNTIME_DIR/libtorch/lib/libtorch.so" ]] && echo "READY ($RUNTIME_DIR/libtorch)" || echo "not installed (will auto-detect system/Python torch)" )"
 echo "  comfy-aimdo:   $( [[ -f "$RUNTIME_DIR/comfy_aimdo/aimdo.so" ]] && echo "READY ($RUNTIME_DIR/comfy_aimdo/aimdo.so)" || echo "not installed (optional)" )"
 echo "  comfy-kitchen: $( [[ -f "$RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so" ]] && echo "READY ($RUNTIME_DIR/comfy_kitchen/backends/cuda/_C.abi3.so)" || echo "not installed (optional)" )"

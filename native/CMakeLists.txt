@@ -5,11 +5,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Locate JNI headers from JDK 21+ (or JAVA_HOME)
+# Locate JNI headers from JDK 25+ (or JAVA_HOME)
 if(NOT DEFINED ENV{JAVA_HOME})
     foreach(_jdk IN ITEMS
-        "/usr/lib/jvm/java-21-openjdk"
-        "/usr/lib/jvm/java-21-openjdk-amd64"
+        "/usr/lib/jvm/java-25-openjdk"
+        "/usr/lib/jvm/java-25-openjdk-amd64"
         "/usr/lib/jvm/default-java"
         "/usr/lib/jvm/default"
     )

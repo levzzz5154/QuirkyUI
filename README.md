@@ -56,11 +56,11 @@ QuirkyUI works in **two modes**:
 ## Requirements (Linux x86_64)
 
 - **From a Release Tarball (zero manual prerequisites)**:
-  - **Java 21+** is auto-downloaded (Eclipse Temurin 21 JRE, ~50 MB) into `./runtime/jre/` on first launch if not already installed.
+  - **Java 25+** is auto-downloaded (Eclipse Temurin 25 JRE, ~50 MB) into `./runtime/jre/` on first launch if not already installed.
   - **Standalone GPU mode**: NVIDIA GPU (RTX 20xx–50xx) with a recent NVIDIA display driver (`libcuda.so.1`) — **no system CUDA Toolkit or Python required** (`setup-runtime.sh` installs official LibTorch + `comfy-aimdo` + `comfy-kitchen`).
   - **Remote ComfyUI frontend mode (`--connect`)**: no LibTorch or GPU driver needed.
 - **When Building From Source**:
-  - **JDK 21+**, **CMake 3.22+**, **C++20 compiler** (`g++` / `clang++`), and **LibTorch (C++11 ABI)** or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`).
+  - **JDK 25+**, **CMake 3.22+**, **C++20 compiler** (`g++` / `clang++`), and **LibTorch (C++11 ABI)** or any local PyTorch install (auto-detected from `QUIRKY_TORCH_DIR`, `LIBTORCH_HOME`, active `python3`, Conda, or `~/ComfyUI/venv`).
   - **Optional**: NVIDIA CUDA Toolkit (`nvcc`) for compiling fused INT8 CUDA kernels.
 
 ---
