@@ -1,5 +1,6 @@
 package ai.quirkyui.ui.ext
 
+import ai.quirkyui.core.FolderPaths
 import ai.quirkyui.ui.client.ImageRef
 import ai.quirkyui.ui.components.BBOX_NODE_TYPES
 import ai.quirkyui.ui.components.BboxDataCodec
@@ -9,21 +10,42 @@ import ai.quirkyui.ui.components.resolveBboxCanvasDims
 import ai.quirkyui.ui.state.GraphEditorState
 import ai.quirkyui.ui.state.UiNode
 import ai.quirkyui.ui.theme.LiteGraphTheme
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
+import java.io.File
+import java.net.URI
 
 /**
  * Built-in core frontend extensions registered automatically via the public [QuirkyUiExtension] API:
@@ -104,6 +126,116 @@ class CoreFrontendNodesExtension : QuirkyUiExtension {
             }
         },
         object : NodeUiRenderer {
+            override val nodeTypes: Set<String> = setOf("MarkdownNote")
+            override fun defaultWidth(classType: String): Float = 380f
+            override fun minWidth(node: UiNode): Float = 200f
+            override fun hiddenWidgetNames(node: UiNode): Set<String> = setOf("text")
+            override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float = 140f
+
+            @OptIn(ExperimentalComposeUiApi::class)
+            @Composable
+            override fun RenderBody(ctx: NodeRenderContext, modifier: Modifier) {
+                val widget = ctx.node.widgets.firstOrNull { it.name == "text" } ?: return
+                var isEditing by remember(ctx.node.id) { mutableStateOf(false) }
+                var textBeforeSnap by remember(ctx.node.id) { mutableStateOf<GraphEditorState.GraphHistorySnapshot?>(null) }
+                val scroll = rememberScrollState()
+                val showScrollbar = scroll.maxValue > 0
+                val bodyHeightDp = with(ctx.density) { (ctx.node.height - 34f).coerceAtLeast(110f).toDp() }
+
+                Box(
+                    modifier = modifier
+                        .height(bodyHeightDp)
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color(0xFF14181F))
+                        .border(1.dp, Color(0xFF2B3544), RoundedCornerShape(5.dp))
+                        .onPointerEvent(PointerEventType.Scroll) { e ->
+                            if (scroll.maxValue > 0) e.changes.forEach { it.consume() }
+                        }
+                ) {
+                    if (isEditing) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scroll)
+                                .padding(start = 8.dp, top = 24.dp, bottom = 8.dp, end = if (showScrollbar) 14.dp else 8.dp)
+                        ) {
+                            BasicTextField(
+                                value = widget.value,
+                                onValueChange = { widget.value = it },
+                                textStyle = TextStyle(
+                                    color = LiteGraphTheme.TextPrimary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                ),
+                                cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = (bodyHeightDp - 36.dp).coerceAtLeast(60.dp))
+                                    .onFocusChanged { fs ->
+                                        ctx.state.isTextInputFocused = fs.isFocused
+                                        if (fs.isFocused) {
+                                            if (textBeforeSnap == null) textBeforeSnap = ctx.state.captureHistorySnapshot()
+                                        } else {
+                                            ctx.state.commitCapturedSnapshotIfChanged(textBeforeSnap, "Edit MarkdownNote")
+                                            textBeforeSnap = null
+                                        }
+                                    },
+                            )
+                        }
+                    } else {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(scroll)
+                                .padding(start = 10.dp, top = 8.dp, bottom = 8.dp, end = if (showScrollbar) 14.dp else 10.dp)
+                        ) {
+                            MarkdownDocumentView(markdown = widget.value)
+                        }
+                    }
+
+                    if (showScrollbar) {
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(scroll),
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .fillMaxHeight()
+                                .padding(vertical = 2.dp, horizontal = 2.dp),
+                            style = LiteGraphTheme.ScrollbarStyleDark,
+                        )
+                    }
+
+                    // Subtle top-right Edit / Done toggle button
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = if (showScrollbar) 12.dp else 5.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isEditing) LiteGraphTheme.AccentBlue else Color(0xCC242C38))
+                            .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(4.dp))
+                            .clickable {
+                                if (isEditing) {
+                                    ctx.state.commitCapturedSnapshotIfChanged(textBeforeSnap, "Edit MarkdownNote")
+                                    textBeforeSnap = null
+                                    ctx.state.isTextInputFocused = false
+                                }
+                                isEditing = !isEditing
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (isEditing) "Done" else "Edit",
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        },
+        object : NodeUiRenderer {
             override val nodeTypes: Set<String> = setOf("PreviewAny", "ShowText|pysssss")
             override fun defaultWidth(classType: String): Float = 280f
             override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float = 76f
@@ -137,7 +269,239 @@ class CoreFrontendNodesExtension : QuirkyUiExtension {
                 }
             }
         },
+        object : NodeUiRenderer {
+            override val nodeTypes: Set<String> = setOf(
+                "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced", "PreviewAudio",
+            )
+            override fun defaultWidth(classType: String): Float = 320f
+            override fun extraBodyHeight(node: UiNode, state: GraphEditorState): Float = 56f
+
+            override fun onExecuted(node: UiNode, uiPayload: JsonObject, state: GraphEditorState) {
+                val arr = uiPayload["audio"] as? JsonArray ?: return
+                val first = arr.lastOrNull() as? JsonObject ?: return
+                val filename = first["filename"]?.jsonPrimitive?.contentOrNull ?: return
+                val subfolder = first["subfolder"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val type = first["type"]?.jsonPrimitive?.contentOrNull ?: "output"
+                val baseDir = when (type) {
+                    "temp" -> FolderPaths.tempDir
+                    "input" -> FolderPaths.inputDir
+                    else -> FolderPaths.outputDir
+                }
+                val file = if (subfolder.isNotBlank()) File(File(baseDir, subfolder), filename) else File(baseDir, filename)
+                node.extState["audio.filename"] = if (subfolder.isNotBlank()) "$subfolder/$filename" else filename
+                node.extState["audio.path"] = file.absolutePath
+                node.height = maxOf(node.height, state.computeNodeMinHeight(node))
+            }
+
+            @Composable
+            override fun RenderBody(ctx: NodeRenderContext, modifier: Modifier) {
+                val label = ctx.node.extState["audio.filename"] as? String
+                val path = ctx.node.extState["audio.path"] as? String
+                var activeProc by remember(ctx.node.id) { mutableStateOf<Process?>(null) }
+                val isPlaying = activeProc?.isAlive == true
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = modifier
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(LiteGraphTheme.WidgetBg)
+                        .border(1.dp, LiteGraphTheme.WidgetBorder, RoundedCornerShape(5.dp))
+                        .padding(horizontal = 8.dp),
+                ) {
+                    if (path != null && File(path).isFile) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (isPlaying) LiteGraphTheme.AccentRed else Color(0xFF2B6B65))
+                                .clickable {
+                                    if (activeProc?.isAlive == true) {
+                                        runCatching { activeProc?.destroyForcibly() }
+                                        activeProc = null
+                                    } else {
+                                        activeProc = runCatching {
+                                            ProcessBuilder("ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path)
+                                                .redirectErrorStream(true)
+                                                .start()
+                                        }.getOrElse {
+                                            runCatching { java.awt.Desktop.getDesktop().open(File(path)) }
+                                            null
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (isPlaying) "Stop" else "Play",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Text(
+                        text = label ?: "(run workflow to generate audio)",
+                        color = if (label != null) LiteGraphTheme.TextPrimary else LiteGraphTheme.TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        },
     )
+}
+
+/**
+ * Pure Compose Markdown renderer for `MarkdownNote` nodes supporting headings (`#`/`##`/`###`),
+ * fenced code blocks, bullet lists, dividers, bold, italic, inline code, and clickable links.
+ */
+@Composable
+private fun MarkdownDocumentView(markdown: String) {
+    val lines = remember(markdown) { markdown.lines() }
+    var i = 0
+    while (i < lines.size) {
+        val raw = lines[i]
+        val trimmed = raw.trim()
+        when {
+            trimmed.startsWith("```") -> {
+                val codeLines = mutableListOf<String>()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    codeLines.add(lines[i])
+                    i++
+                }
+                i++ // consume closing fence
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xFF0D1015))
+                        .border(1.dp, Color(0xFF252D3A), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = codeLines.joinToString("\n"),
+                        color = Color(0xFFD0DAE8),
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            trimmed.isEmpty() -> {
+                Spacer(Modifier.height(2.dp))
+                i++
+            }
+            trimmed == "---" || trimmed == "***" -> {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF2F3A4B)))
+                i++
+            }
+            trimmed.startsWith("### ") -> {
+                MarkdownInlineLine(trimmed.removePrefix("### "), fontSize = 11.5f, bold = true, color = Color(0xFF93C5FD))
+                i++
+            }
+            trimmed.startsWith("## ") -> {
+                MarkdownInlineLine(trimmed.removePrefix("## "), fontSize = 12.5f, bold = true, color = Color(0xFFBAE6FD))
+                i++
+            }
+            trimmed.startsWith("# ") -> {
+                MarkdownInlineLine(trimmed.removePrefix("# "), fontSize = 13.5f, bold = true, color = Color(0xFFF1F5F9))
+                i++
+            }
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
+                val body = trimmed.substring(2)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text("•", color = Color(0xFF60A5FA), fontSize = 11.sp, lineHeight = 15.sp)
+                    Box(Modifier.weight(1f)) {
+                        MarkdownInlineLine(body, fontSize = 11f, bold = false, color = Color(0xFFD8DEE9))
+                    }
+                }
+                i++
+            }
+            else -> {
+                MarkdownInlineLine(raw, fontSize = 11f, bold = false, color = Color(0xFFD8DEE9))
+                i++
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownInlineLine(text: String, fontSize: Float, bold: Boolean, color: Color) {
+    val (annotated, firstUrl) = remember(text, bold, color) { parseInlineMarkdown(text) }
+    val baseMod = if (firstUrl != null) {
+        Modifier.clickable {
+            runCatching { java.awt.Desktop.getDesktop().browse(URI(firstUrl)) }
+        }
+    } else Modifier
+    Text(
+        text = annotated,
+        color = color,
+        fontSize = fontSize.sp,
+        lineHeight = (fontSize * 1.38f).sp,
+        fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal,
+        modifier = baseMod,
+    )
+}
+
+private val INLINE_MD_RE = Regex(
+    """\[([^\]]+)]\((https?://[^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*"""
+)
+
+private fun parseInlineMarkdown(src: String): Pair<AnnotatedString, String?> {
+    var firstUrl: String? = null
+    val out = buildAnnotatedString {
+        var cursor = 0
+        for (m in INLINE_MD_RE.findAll(src)) {
+            if (m.range.first > cursor) {
+                append(src.substring(cursor, m.range.first))
+            }
+            val linkText = m.groups[1]?.value
+            val linkUrl = m.groups[2]?.value
+            val boldText = m.groups[3]?.value
+            val codeText = m.groups[4]?.value
+            val italicText = m.groups[5]?.value
+            when {
+                linkText != null && linkUrl != null -> {
+                    if (firstUrl == null) firstUrl = linkUrl
+                    pushStyle(SpanStyle(color = Color(0xFF60A5FA), textDecoration = TextDecoration.Underline))
+                    append(linkText)
+                    pop()
+                }
+                boldText != null -> {
+                    pushStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color(0xFFF8FAFC)))
+                    append(boldText)
+                    pop()
+                }
+                codeText != null -> {
+                    pushStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            background = Color(0xFF252D3B),
+                            color = Color(0xFF7DD3FC),
+                        )
+                    )
+                    append(" $codeText ")
+                    pop()
+                }
+                italicText != null -> {
+                    pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                    append(italicText)
+                    pop()
+                }
+            }
+            cursor = m.range.last + 1
+        }
+        if (cursor < src.length) {
+            append(src.substring(cursor))
+        }
+    }
+    return out to firstUrl
 }
 
 /**

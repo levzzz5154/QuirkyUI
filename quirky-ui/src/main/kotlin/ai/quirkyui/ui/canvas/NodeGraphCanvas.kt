@@ -122,9 +122,10 @@ fun NodeGraphCanvas(
             .background(LiteGraphTheme.CanvasBg)
             .pointerHoverIcon(canvasPointerCursor)
             .onSizeChanged { onViewportChanged(it) }
-            // Scroll wheel zoom centered on pointer
+            // Scroll wheel zoom centered on pointer (skip if a scrollable widget consumed the event)
             .onPointerEvent(PointerEventType.Scroll) { event ->
                 val change = event.changes.firstOrNull() ?: return@onPointerEvent
+                if (change.isConsumed) return@onPointerEvent
                 val dy = change.scrollDelta.y
                 if (dy != 0f) {
                     val sens = state.settings.zoomSensitivity.coerceIn(1.03f, 1.40f)
@@ -879,15 +880,62 @@ private fun DrawScope.drawLinks(state: GraphEditorState, style: ai.quirkyui.core
     val cutHitIds = if (cs != null && ce != null && (cs - ce).getDistance() > 4f) {
         findLinksIntersectingSegment(state, cs, ce).toSet()
     } else emptySet()
-    for (link in state.links) {
-        val origin = nodeById[link.originId] ?: continue
-        val target = nodeById[link.targetId] ?: continue
+
+    val hs = state.hoveredSlot
+    val hoveredLinkIds: Set<Int> = if (hs != null) {
+        state.links.mapNotNullTo(HashSet()) { link ->
+            val matches = if (hs.isInput) {
+                link.targetId == hs.nodeId && link.targetSlot == hs.slotIndex
+            } else {
+                link.originId == hs.nodeId && link.originSlot == hs.slotIndex
+            }
+            if (matches) link.id else null
+        }
+    } else emptySet()
+    val hasHoveredWire = hoveredLinkIds.isNotEmpty()
+
+    fun renderLink(link: ai.quirkyui.core.LiteGraphLink, isHighlighted: Boolean) {
+        val origin = nodeById[link.originId] ?: return
+        val target = nodeById[link.targetId] ?: return
         val p0 = state.worldToScreen(outputSlotWorldPos(origin, link.originSlot))
         val p1 = state.worldToScreen(inputSlotWorldPos(target, link.targetSlot))
         val isCutHit = link.id in cutHitIds
-        val color = if (isCutHit) Color(0xFFEF4444) else LiteGraphTheme.slotColor(link.type)
-        val alpha = if (isCutHit) 1f else if (origin.mode == 2 || target.mode == 2) 0.35f else 0.92f
-        drawWire(p0, p1, color.copy(alpha = alpha), if (isCutHit) wireWidth + 1.2f else wireWidth, style)
+        val baseColor = if (isCutHit) Color(0xFFEF4444) else LiteGraphTheme.slotColor(link.type)
+        val isMuted = origin.mode == 2 || target.mode == 2
+        val color = when {
+            isCutHit -> baseColor
+            isHighlighted -> lerp(baseColor, Color.White, 0.35f)
+            else -> baseColor
+        }
+        val alpha = when {
+            isCutHit -> 1f
+            isHighlighted -> 1f
+            hasHoveredWire -> if (isMuted) 0.18f else 0.40f
+            else -> if (isMuted) 0.35f else 0.92f
+        }
+        val width = when {
+            isCutHit -> wireWidth + 1.2f
+            isHighlighted -> wireWidth + 1.6f
+            else -> wireWidth
+        }
+        drawWire(
+            from = p0,
+            to = p1,
+            color = color.copy(alpha = alpha),
+            strokeWidth = width,
+            style = style,
+            glowColor = if (isHighlighted && !isCutHit) baseColor.copy(alpha = 0.42f) else null,
+        )
+    }
+
+    // Draw non-highlighted links first, then highlighted links on top so they stand out cleanly
+    for (link in state.links) {
+        if (link.id !in hoveredLinkIds) renderLink(link, isHighlighted = false)
+    }
+    if (hasHoveredWire) {
+        for (link in state.links) {
+            if (link.id in hoveredLinkIds) renderLink(link, isHighlighted = true)
+        }
     }
 }
 
@@ -897,6 +945,7 @@ private fun DrawScope.drawWire(
     color: Color,
     strokeWidth: Float,
     style: ai.quirkyui.core.LinkRenderStyle,
+    glowColor: Color? = null,
 ) {
     val path = Path().apply {
         moveTo(from.x, from.y)
@@ -935,6 +984,9 @@ private fun DrawScope.drawWire(
                 )
             }
         }
+    }
+    if (glowColor != null) {
+        drawPath(path, glowColor, style = Stroke(width = strokeWidth + 6.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
     // Classic LiteGraph dark outer halo for contrast over grid & nodes
     drawPath(path, Color(0xAA000000), style = Stroke(width = strokeWidth + 2.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
@@ -1474,6 +1526,7 @@ private fun LiteGraphNodeView(
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
                                     .onPointerEvent(PointerEventType.Enter) {
                                         slotHovered = true
+                                        state.hoveredSlot = GraphEditorState.HoveredSlotRef(node.id, row, isInput = true)
                                         val convertHint = if (inSlot.fromWidget) "Alt+click to convert to widget" else null
                                         val baseTip = when {
                                             inSlot.tooltip != null && isOptional -> "${inSlot.name} (optional): ${inSlot.tooltip}"
@@ -1494,9 +1547,15 @@ private fun LiteGraphNodeView(
                                     }
                                     .onPointerEvent(PointerEventType.Exit) {
                                         slotHovered = false
+                                        if (state.hoveredSlot == GraphEditorState.HoveredSlotRef(node.id, row, isInput = true)) {
+                                            state.hoveredSlot = null
+                                        }
                                         if (inSlot.tooltip != null || isOptional || inSlot.fromWidget) state.hoveredTooltipText = null
                                     }
                                     .onPointerEvent(PointerEventType.Press) { e ->
+                                        if (state.hoveredSlot == GraphEditorState.HoveredSlotRef(node.id, row, isInput = true)) {
+                                            state.hoveredSlot = null
+                                        }
                                         if (inSlot.fromWidget &&
                                             ((e.buttons.isPrimaryPressed && e.keyboardModifiers.isAltPressed) || e.buttons.isTertiaryPressed)
                                         ) {
@@ -1675,6 +1734,7 @@ private fun LiteGraphNodeView(
                                     .pointerHoverIcon(PointerIcon(Cursor(Cursor.HAND_CURSOR)))
                                     .onPointerEvent(PointerEventType.Enter) {
                                         slotHovered = true
+                                        state.hoveredSlot = GraphEditorState.HoveredSlotRef(node.id, row, isInput = false)
                                         outSlot.tooltip?.let { tip ->
                                             state.hoveredTooltipText = "${outSlot.name}: $tip"
                                             state.hoveredTooltipScreenPos = state.lastPointerScreenPos
@@ -1682,9 +1742,15 @@ private fun LiteGraphNodeView(
                                     }
                                     .onPointerEvent(PointerEventType.Exit) {
                                         slotHovered = false
+                                        if (state.hoveredSlot == GraphEditorState.HoveredSlotRef(node.id, row, isInput = false)) {
+                                            state.hoveredSlot = null
+                                        }
                                         if (outSlot.tooltip != null) state.hoveredTooltipText = null
                                     }
                                     .onPointerEvent(PointerEventType.Press) { e ->
+                                        if (state.hoveredSlot == GraphEditorState.HoveredSlotRef(node.id, row, isInput = false)) {
+                                            state.hoveredSlot = null
+                                        }
                                         if (e.buttons.isPrimaryPressed) {
                                             e.changes.forEach { it.consume() }
                                             startDraggingFromSlot(state, node, row, isInput = false)
@@ -2109,6 +2175,8 @@ private fun LiteGraphWidgetRow(
         widget.type == "STRING" && widget.multiline -> {
             val boxH = (90f + extraMultilineHeight).wDp()
             var textBeforeSnap by remember(widget) { mutableStateOf<GraphEditorState.GraphHistorySnapshot?>(null) }
+            val textScroll = rememberScrollState()
+            val showScrollbar = textScroll.maxValue > 0
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2116,30 +2184,57 @@ private fun LiteGraphWidgetRow(
                     .clip(RoundedCornerShape(5f.wDp()))
                     .background(LiteGraphTheme.WidgetBg)
                     .border(borderW, LiteGraphTheme.WidgetBorder, RoundedCornerShape(5f.wDp()))
-                    .padding(6f.wDp())
+                    .onPointerEvent(PointerEventType.Scroll) { e ->
+                        if (textScroll.maxValue > 0) {
+                            e.changes.forEach { it.consume() }
+                        }
+                    }
             ) {
-                BasicTextField(
-                    value = widget.value,
-                    onValueChange = { widget.value = it },
-                    textStyle = TextStyle(
-                        color = LiteGraphTheme.TextPrimary,
-                        fontSize = fontSp,
-                        lineHeight = fontSp * 1.25f,
-                        fontFamily = FontFamily.SansSerif,
-                    ),
-                    cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .onFocusChanged { fs ->
-                            state.isTextInputFocused = fs.isFocused
-                            if (fs.isFocused) {
-                                if (textBeforeSnap == null) textBeforeSnap = state.captureHistorySnapshot()
-                            } else {
-                                state.commitCapturedSnapshotIfChanged(textBeforeSnap, "Edit ${widget.name}")
-                                textBeforeSnap = null
-                            }
-                        },
-                )
+                        .verticalScroll(textScroll)
+                        .padding(
+                            start = 6f.wDp(),
+                            top = 6f.wDp(),
+                            bottom = 6f.wDp(),
+                            end = if (showScrollbar) 12f.wDp() else 6f.wDp(),
+                        )
+                ) {
+                    BasicTextField(
+                        value = widget.value,
+                        onValueChange = { widget.value = it },
+                        textStyle = TextStyle(
+                            color = LiteGraphTheme.TextPrimary,
+                            fontSize = fontSp,
+                            lineHeight = fontSp * 1.25f,
+                            fontFamily = FontFamily.SansSerif,
+                        ),
+                        cursorBrush = SolidColor(LiteGraphTheme.AccentBlue),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = (boxH - 12f.wDp()).coerceAtLeast(24.dp))
+                            .onFocusChanged { fs ->
+                                state.isTextInputFocused = fs.isFocused
+                                if (fs.isFocused) {
+                                    if (textBeforeSnap == null) textBeforeSnap = state.captureHistorySnapshot()
+                                } else {
+                                    state.commitCapturedSnapshotIfChanged(textBeforeSnap, "Edit ${widget.name}")
+                                    textBeforeSnap = null
+                                }
+                            },
+                    )
+                }
+                if (showScrollbar) {
+                    VerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(textScroll),
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .padding(vertical = 2f.wDp(), horizontal = 2f.wDp()),
+                        style = LiteGraphTheme.ScrollbarStyleDark,
+                    )
+                }
             }
         }
 

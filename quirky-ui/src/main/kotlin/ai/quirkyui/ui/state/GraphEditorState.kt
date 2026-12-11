@@ -313,6 +313,9 @@ class GraphEditorState(
     var cutLineEndWorld by mutableStateOf<Offset?>(null)
     var hoveredTooltipText by mutableStateOf<String?>(null)
     var hoveredTooltipScreenPos by mutableStateOf<Offset?>(null)
+
+    data class HoveredSlotRef(val nodeId: Int, val slotIndex: Int, val isInput: Boolean)
+    var hoveredSlot by mutableStateOf<HoveredSlotRef?>(null)
     var showSearchBox by mutableStateOf(false)
     var searchSpawnWorldPos by mutableStateOf(Offset(200f, 200f))
     var searchAnchorScreenPos by mutableStateOf(Offset(260f, 160f))
@@ -4062,14 +4065,16 @@ class GraphEditorState(
             virtualOmitTypes = frontendExtensions.virtualOmitTypes(),
             virtualPassthroughTypes = frontendExtensions.virtualPassthroughTypes(),
         ) { classType ->
-            schemas[classType]?.widgetInputs()?.map { wDef ->
-                WorkflowJson.WidgetSpecInfo(
-                    name = wDef.name,
-                    required = wDef.required,
-                    controlAfterGenerate = wDef.controlAfterGenerate,
-                    defaultJson = wDef.defaultValue ?: wDef.comboOptions.firstOrNull()?.let(::JsonPrimitive),
-                )
-            }
+            fun toSpecInfo(wDef: RemoteInputDef): WorkflowJson.WidgetSpecInfo = WorkflowJson.WidgetSpecInfo(
+                name = wDef.name,
+                required = wDef.required,
+                controlAfterGenerate = wDef.controlAfterGenerate,
+                defaultJson = wDef.defaultValue ?: wDef.comboOptions.firstOrNull()?.let(::JsonPrimitive),
+                dynamicOptions = wDef.dynamicComboOptions.mapValues { (_, subs) ->
+                    subs.filter { it.isWidget }.map(::toSpecInfo)
+                },
+            )
+            schemas[classType]?.widgetInputs()?.map(::toSpecInfo)
         }
         for (ext in frontendExtensions.loadedExtensions()) {
             prompt = runCatching { ext.beforeQueuePrompt(prompt, this) }.getOrDefault(prompt)
@@ -4687,5 +4692,201 @@ class GraphEditorState(
         clearUndoHistory()
         markActiveTabDirty(false)
         statusMessage = "Loaded Steudio Divide & Conquer Tiled Upscale template"
+    }
+
+    /**
+     * Official ComfyUI ACE Music v1 Flash workflow template (`audio_ace_music_flash.json`):
+     * Single-file checkpoint -> Caption / Lyrics / Duration / Seed -> Generate ABC ->
+     * Generate Music -> Empty Audio Latent + ConditioningZeroOut -> KSampler (`ab3`, `simple`, 15 steps, cfg 1.0) ->
+     * VAEDecodeAudio -> SaveAudioAdvanced (MP3 V0 / FLAC / Opus / WAV).
+     */
+    fun loadAceMusicFlashTemplate() = withoutUndoRecording {
+        subgraphStack.clear(); activeSubgraphId = null; subgraphs.clear()
+        nodes.clear(); links.clear(); groups.clear(); selectedNodeIds.clear()
+        selectedGroupId = null; editingGroupTitleId = null
+        nextNodeId = 1; nextLinkId = 1
+        currentWorkflowName = "audio_ace_music_flash.json"
+
+        val ckpts = schemas["CheckpointLoaderSimple"]?.widgetInputs()?.firstOrNull()?.comboOptions ?: emptyList()
+        val aceCkpt = ckpts.firstOrNull { it.contains("ace_music_v1_flash", true) || it.contains("ace_music", true) }
+            ?: "ace_music_v1_flash_int8_convrot.safetensors"
+
+        val ckpt = addNode("CheckpointLoaderSimple", 40f, 60f, mapOf("ckpt_name" to aceCkpt))
+        ckpt.color = "#222233"
+
+        val caption = addNode(
+            "PrimitiveStringMultiline", 40f, 260f,
+            mapOf(
+                "value" to (
+                    "A bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, 4/4, A major, Japanese-language vocals.\n" +
+                        "Lead is a youthful, clear female voice with a slight breathy edge, doubled in the choruses and joined by a small sing-along backing choir in the final chorus.\n" +
+                        "Instrumentation: driving twin electric guitars with palm-muted eighth-note chugs, punchy hybrid drums, bright piano octaves, arpeggiated FM synth, glockenspiel sparkles, a string swell in the pre-chorus and a round electric bass locked to the kick.\n" +
+                        "Production: glossy modern J-pop mix, wide guitars, tight low end, restrained vocal reverb, tasteful rock drive."
+                    ),
+            ),
+        )
+        caption.title = "Caption"
+
+        val lyrics = addNode(
+            "PrimitiveStringMultiline", 40f, 510f,
+            mapOf(
+                "value" to (
+                    "[Intro]\n(music box)\n\n" +
+                        "[Verse 1]\n夜のディスプレイ　カーソルが踊る\n四角いノードを　指でつないで\nプロンプトひとつ　書きかけては\n消して　また書く　魔法の呪文\n\n" +
+                        "[Chorus]\nつながって　ひらけ！　ノードの海\n線と線が　光になる\nレンダリングの向こう側\nわたしだけの　世界が生まれてく\n\n" +
+                        "[Outro]\nららら…"
+                    ),
+            ),
+        )
+        lyrics.title = "Lyrics"
+
+        val duration = addNode("PrimitiveFloat", 40f, 760f, mapOf("value" to "30.0"))
+        duration.title = "Maximum duration (seconds)"
+
+        val seed = addNode("SeedNode", 40f, 880f, mapOf("seed" to "42"))
+        seed.title = "Seed"
+
+        val genAbc = addNode(
+            "AceMusicFlashGenerateABC", 460f, 60f,
+            mapOf("duration" to "30.0", "seed" to "42", "plan_mode" to "generate"),
+        )
+        val abcCapSlot = convertWidgetToInput(genAbc.id, "caption")!!
+        val abcLyrSlot = convertWidgetToInput(genAbc.id, "lyrics")!!
+        val abcDurSlot = convertWidgetToInput(genAbc.id, "duration")!!
+        val abcSeedSlot = convertWidgetToInput(genAbc.id, "seed")!!
+
+        val genMusic = addNode(
+            "TextEncodeAceMusicFlash", 460f, 440f,
+            mapOf("duration" to "30.0", "seed" to "42", "plan_mode" to "use supplied plan", "use_abc" to "false"),
+        )
+        val musCapSlot = convertWidgetToInput(genMusic.id, "caption")!!
+        val musLyrSlot = convertWidgetToInput(genMusic.id, "lyrics")!!
+        val musDurSlot = convertWidgetToInput(genMusic.id, "duration")!!
+        val musSeedSlot = convertWidgetToInput(genMusic.id, "seed")!!
+        val musPlanSlot = convertWidgetToInput(genMusic.id, "plan")!!
+        val musAbcSlot = convertWidgetToInput(genMusic.id, "abc")!!
+
+        val emptyLatent = addNode("EmptyAceMusicFlashLatentAudio", 900f, 60f, mapOf("seconds" to "30.0", "batch_size" to "1"))
+        val emptySecSlot = convertWidgetToInput(emptyLatent.id, "seconds")!!
+
+        val zeroOut = addNode("ConditioningZeroOut", 900f, 220f)
+        zeroOut.collapsed = true
+
+        val sampler = addNode(
+            "KSampler", 900f, 340f,
+            mapOf("seed" to "42", "steps" to "15", "cfg" to "1.0", "sampler_name" to "ab3", "scheduler" to "simple", "denoise" to "1.0"),
+        )
+        val samplerSeedSlot = convertWidgetToInput(sampler.id, "seed")!!
+
+        val decode = addNode("VAEDecodeAudio", 1280f, 340f)
+        val save = addNode(
+            "SaveAudioAdvanced", 1280f, 490f,
+            mapOf("filename_prefix" to "audio/ace_music_flash", "format" to "mp3", "quality" to "V0"),
+        )
+
+        // Wire inputs -> Generate ABC
+        connect(ckpt.id, 1, genAbc.id, 0)
+        connect(caption.id, 0, genAbc.id, abcCapSlot)
+        connect(lyrics.id, 0, genAbc.id, abcLyrSlot)
+        connect(duration.id, 0, genAbc.id, abcDurSlot)
+        connect(seed.id, 0, genAbc.id, abcSeedSlot)
+
+        // Wire inputs + ABC/Plan -> Generate Music
+        connect(ckpt.id, 1, genMusic.id, 0)
+        connect(caption.id, 0, genMusic.id, musCapSlot)
+        connect(lyrics.id, 0, genMusic.id, musLyrSlot)
+        connect(duration.id, 0, genMusic.id, musDurSlot)
+        connect(seed.id, 0, genMusic.id, musSeedSlot)
+        connect(genAbc.id, 1, genMusic.id, musPlanSlot)
+        connect(genAbc.id, 0, genMusic.id, musAbcSlot)
+
+        // Wire Generate Music -> Empty Latent + ConditioningZeroOut + KSampler
+        connect(genMusic.id, 1, emptyLatent.id, emptySecSlot)
+        connect(genMusic.id, 0, zeroOut.id, 0)
+        connect(ckpt.id, 0, sampler.id, 0)
+        connect(genMusic.id, 0, sampler.id, 1)
+        connect(zeroOut.id, 0, sampler.id, 2)
+        connect(emptyLatent.id, 0, sampler.id, 3)
+        connect(seed.id, 0, sampler.id, samplerSeedSlot)
+
+        // Wire KSampler -> VAEDecodeAudio -> SaveAudioAdvanced
+        connect(sampler.id, 0, decode.id, 0)
+        connect(ckpt.id, 2, decode.id, 1)
+        connect(decode.id, 0, save.id, 0)
+
+        // Official ComfyUI usage & model documentation MarkdownNotes (omitted during execution)
+        val noteHowTo = addNode(
+            "MarkdownNote", -490f, 10f,
+            mapOf(
+                "text" to (
+                    "# ACE Music Flash v1 — how to use this graph\n" +
+                        "One song from one prompt: **<=600 s**, 48 kHz stereo, 30 languages or instrumental.\n\n" +
+                        "**Fill these four** (group 2 · User Inputs)\n" +
+                        "- **Caption** — the sound, not the words; must not be empty. Name the language if the lyrics aren't English.\n" +
+                        "- **Lyrics** — `[Verse]` / `[Chorus]` tags on their own lines; **empty = instrumental**.\n" +
+                        "- **Maximum duration** — a ceiling, max 600 s. The real length comes back on the encoder's `seconds`.\n" +
+                        "- **Seed** — plan + score + tokens (KSampler has its own seed for the waveform).\n\n" +
+                        "Caption + lyrics <= 4096 characters. Output (group 5) -> `output/audio/<prefix>_00001_.mp3` (mp3 / flac / opus / wav).\n\n" +
+                        "**Not supported here:** reference audio or timbre cover, prefix retake, section repaint, streaming, stems, voice clone."
+                    ),
+            ),
+        )
+        noteHowTo.title = "ACE Music Flash v1 — how to use this graph"
+        noteHowTo.width = 460f
+        noteHowTo.height = 420f
+        noteHowTo.color = "#262B31"
+
+        val noteDownload = addNode(
+            "MarkdownNote", -490f, 455f,
+            mapOf(
+                "text" to (
+                    "## Model Links\n" +
+                        "**Repo**\n" +
+                        "- [Hugging Face: Comfy-Org/ACE-Music-V1-Flash](https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash)\n\n" +
+                        "**checkpoints**\n" +
+                        "- [ace_music_v1_flash_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash/resolve/main/checkpoints/ace_music_v1_flash_int8_convrot.safetensors) (6.92 GB)\n\n" +
+                        "## Model Storage Location\n" +
+                        "```\n" +
+                        "ComfyUI/\n" +
+                        "└── models/\n" +
+                        "    └── checkpoints/\n" +
+                        "        └── ace_music_v1_flash_int8_convrot.safetensors\n" +
+                        "```"
+                    ),
+            ),
+        )
+        noteDownload.title = "Model download — ACE Music Flash"
+        noteDownload.width = 460f
+        noteDownload.height = 290f
+        noteDownload.color = "#262B31"
+
+        val noteNodes = addNode(
+            "MarkdownNote", 875f, 735f,
+            mapOf(
+                "text" to (
+                    "# ACE Music Flash Generate ABC — writes the score\n" +
+                        "caption + lyrics -> an ABC score (two voices + chord symbols) and a YAML plan (bpm / key / metre / language). **No audio.**\n\n" +
+                        "Its `abc` and `plan` outputs are wired into Generate Music so score and plan stay in sync. `seed` changes the tune; `plan_mode = use supplied plan` pins an exact bpm or language. To skip this node: select it, **Ctrl+B**.\n\n" +
+                        "# ACE Music Flash Generate Music — turns text into audio\n" +
+                        "caption + lyrics + score -> audio codes: `CONDITIONING` for KSampler and `seconds` for the empty latent. **`seconds` is the real length**; duration only caps it.\n\n" +
+                        "Keep `plan_mode = use supplied plan` while the plan wire is connected; `generate` would invent a new plan and ignore that wire."
+                    ),
+            ),
+        )
+        noteNodes.title = "The two big nodes — what they do, how to use them"
+        noteNodes.width = 420f
+        noteNodes.height = 380f
+        noteNodes.color = "#262B31"
+
+        // Organize with clean ComfyUI groups
+        groups.add(LiteGraphGroup(id = 1, title = "1 · Model", bounding = listOf(15f, 10f, 390f, 185f), color = "#444444"))
+        groups.add(LiteGraphGroup(id = 2, title = "2 · User Inputs", bounding = listOf(15f, 215f, 390f, 780f), color = "#3f789e"))
+        groups.add(LiteGraphGroup(id = 3, title = "3 · Music Tokens + Plan", bounding = listOf(435f, 10f, 415f, 985f), color = "#444444"))
+        groups.add(LiteGraphGroup(id = 4, title = "4 · Empty Latent & Sampling (AB3)", bounding = listOf(875f, 10f, 360f, 700f), color = "#444444"))
+        groups.add(LiteGraphGroup(id = 5, title = "5 · Audio Decode & Output", bounding = listOf(1255f, 290f, 370f, 420f), color = "#3f789e"))
+
+        clearUndoHistory()
+        markActiveTabDirty(false)
+        statusMessage = "Loaded ACE Music v1 Flash template"
     }
 }
