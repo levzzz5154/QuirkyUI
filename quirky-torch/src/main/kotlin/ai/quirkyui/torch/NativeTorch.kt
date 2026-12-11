@@ -424,6 +424,54 @@ object NativeTorch {
         beta: Long,
         chunkSize: Long,
     ): Long
+
+    // ---- ACE Music V1 Flash / Audio / Autoregressive Ops ----
+    @JvmStatic external fun flip(handle: Long, dims: LongArray): Long
+    @JvmStatic external fun sliceCopyInPlace(dstHandle: Long, dim: Long, start: Long, srcHandle: Long)
+    @JvmStatic external fun sliceAddInPlace(dstHandle: Long, dim: Long, start: Long, srcHandle: Long, alpha: Double)
+    @JvmStatic external fun istftRealImag(
+        realHandle: Long,
+        imagHandle: Long,
+        nFft: Long,
+        hopLength: Long,
+        length: Long,
+        padLastFreqBin: Boolean,
+    ): Long
+    @JvmStatic external fun chunkGatedDeltaRuleWithState(
+        q: Long,
+        k: Long,
+        v: Long,
+        g: Long,
+        beta: Long,
+        initialState: Long,
+        chunkSize: Long,
+    ): LongArray
+    @JvmStatic external fun deltanetDecodeStep(
+        qkvProj: Long,
+        z: Long,
+        a: Long,
+        b: Long,
+        convWeight: Long,
+        aLog: Long,
+        dtBias: Long,
+        normWeight: Long,
+        convState: Long,
+        recurrentState: Long,
+        numKeyHeads: Long,
+        numValueHeads: Long,
+        keyHeadDim: Long,
+        valueHeadDim: Long,
+        eps: Double,
+    ): Long
+    @JvmStatic external fun sampleLogitsTopKTopP(
+        logits: Long,
+        penaltyIndices: LongArray?,
+        penaltyScales: FloatArray?,
+        topK: Int,
+        topP: Double,
+        temperature: Double,
+        uniformSample: Double,
+    ): Long
 }
 
 object NativeAimdo {

@@ -153,6 +153,7 @@ object BuiltinNodes {
         registry.registerAll(ExtraBuiltinNodes.all())
         registry.registerAll(ParityBuiltinNodes.all())
         registry.registerAll(BoundingBoxNodes.all())
+        registry.registerAll(AceMusicAndAudioNodes.all())
     }
 
     fun allDefinitions(): List<NodeDefinition> = listOf(

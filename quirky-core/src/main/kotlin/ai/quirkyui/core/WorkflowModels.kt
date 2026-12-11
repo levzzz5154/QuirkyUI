@@ -224,7 +224,32 @@ object WorkflowJson {
         val required: Boolean = true,
         val controlAfterGenerate: Boolean = false,
         val defaultJson: JsonElement? = null,
+        val dynamicOptions: Map<String, List<WidgetSpecInfo>> = emptyMap(),
     )
+
+    private fun specToWidgetInfo(spec: InputSpec): WidgetSpecInfo {
+        val defaultVal: JsonElement? = when (spec) {
+            is InputSpec.IntInput -> JsonPrimitive(spec.default)
+            is InputSpec.FloatInput -> JsonPrimitive(spec.default)
+            is InputSpec.StringInput -> JsonPrimitive(spec.default)
+            is InputSpec.BoolInput -> JsonPrimitive(spec.default)
+            is InputSpec.ComboInput -> (spec.default ?: spec.options.firstOrNull())?.let(::JsonPrimitive)
+            is InputSpec.DynamicCombo -> (spec.default ?: spec.options.keys.firstOrNull())?.let(::JsonPrimitive)
+            is InputSpec.Link, is InputSpec.Autogrow -> null
+        }
+        val dynOpts = if (spec is InputSpec.DynamicCombo) {
+            spec.options.mapValues { (_, subs) ->
+                subs.filter { it !is InputSpec.Link && it !is InputSpec.Autogrow }.map(::specToWidgetInfo)
+            }
+        } else emptyMap()
+        return WidgetSpecInfo(
+            name = spec.name,
+            required = spec.required,
+            controlAfterGenerate = (spec is InputSpec.IntInput && spec.controlAfterGenerate),
+            defaultJson = defaultVal,
+            dynamicOptions = dynOpts,
+        )
+    }
 
     /**
      * Compiles a Nodes 1.0 LiteGraph workflow (including nested [SubgraphDefinition]s) into an
@@ -232,23 +257,7 @@ object WorkflowJson {
      */
     fun toPromptGraph(workflow: LiteGraphWorkflow, registry: NodeRegistry): PromptGraph {
         return toPromptGraph(workflow) { classType ->
-            registry[classType]?.widgetInputs()?.map { spec ->
-                val defaultVal: JsonElement? = when (spec) {
-                    is InputSpec.IntInput -> JsonPrimitive(spec.default)
-                    is InputSpec.FloatInput -> JsonPrimitive(spec.default)
-                    is InputSpec.StringInput -> JsonPrimitive(spec.default)
-                    is InputSpec.BoolInput -> JsonPrimitive(spec.default)
-                    is InputSpec.ComboInput -> (spec.default ?: spec.options.firstOrNull())?.let(::JsonPrimitive)
-                    is InputSpec.DynamicCombo -> (spec.default ?: spec.options.keys.firstOrNull())?.let(::JsonPrimitive)
-                    is InputSpec.Link, is InputSpec.Autogrow -> null
-                }
-                WidgetSpecInfo(
-                    name = spec.name,
-                    required = spec.required,
-                    controlAfterGenerate = (spec is InputSpec.IntInput && spec.controlAfterGenerate),
-                    defaultJson = defaultVal,
-                )
-            }
+            registry[classType]?.widgetInputs()?.map(::specToWidgetInfo)
         }
     }
 
@@ -402,25 +411,34 @@ object WorkflowJson {
                     }
                 }
 
-                // 2. Map widgets_values onto non-linked widget inputs in declaration order
+                // 2. Map widgets_values onto non-linked widget inputs in declaration order (recursing into DynamicCombo)
                 val rawWidgets = node.widgetsValues
                 if (widgetSpecs != null && rawWidgets is JsonArray) {
                     var wIdx = 0
-                    for (spec in widgetSpecs) {
-                        if (wIdx >= rawWidgets.size) break
-                        val value = rawWidgets[wIdx++]
-                        if (spec.name !in linkedNames) {
-                            inputsMap[spec.name] = value
-                        }
-                        if (spec.controlAfterGenerate && wIdx < rawWidgets.size) {
-                            val maybeCtrl = rawWidgets[wIdx]
-                            if (maybeCtrl is JsonPrimitive && maybeCtrl.isString &&
-                                maybeCtrl.content in setOf("fixed", "increment", "decrement", "randomize")
-                            ) {
-                                wIdx++
+                    fun consumeSpecs(specs: List<WidgetSpecInfo>) {
+                        for (spec in specs) {
+                            if (wIdx >= rawWidgets.size) break
+                            val value = rawWidgets[wIdx++]
+                            if (spec.name !in linkedNames) {
+                                inputsMap[spec.name] = value
+                            }
+                            if (spec.controlAfterGenerate && wIdx < rawWidgets.size) {
+                                val maybeCtrl = rawWidgets[wIdx]
+                                if (maybeCtrl is JsonPrimitive && maybeCtrl.isString &&
+                                    maybeCtrl.content in setOf("fixed", "increment", "decrement", "randomize")
+                                ) {
+                                    wIdx++
+                                }
+                            }
+                            if (spec.dynamicOptions.isNotEmpty()) {
+                                val choice = (value as? JsonPrimitive)?.contentOrNull
+                                val subSpecs = (choice?.let { spec.dynamicOptions[it] }
+                                    ?: spec.dynamicOptions.values.firstOrNull()).orEmpty()
+                                consumeSpecs(subSpecs)
                             }
                         }
                     }
+                    consumeSpecs(widgetSpecs)
                 } else if (rawWidgets is JsonObject) {
                     for ((k, v) in rawWidgets) {
                         if (k !in linkedNames) inputsMap[k] = v

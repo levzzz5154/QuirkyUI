@@ -366,6 +366,7 @@ private fun WorkflowsSidebarPanel(state: GraphEditorState, viewportSize: IntSize
                 Text("TEMPLATES", color = LiteGraphTheme.TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
             }
             val templates = listOf(
+                "ACE Music v1 Flash (Text-to-Music, 48kHz Stereo)" to { state.loadAceMusicFlashTemplate() },
                 "Flux 2 Klein (FP8/NVFP4 + Qwen3-8B)" to { state.loadFlux2KleinTemplate() },
                 "Qwen-Image 2.1 (INT8-ConvRot + Qwen3-VL-8B)" to { state.loadQwenImage21Template() },
                 "PiD 1.5 (4-Step Pixel Diffusion Upscale)" to { state.loadPidUpscaleTemplate() },

@@ -19,8 +19,11 @@ object SdxlLoader {
      * Weights stay on CPU mmap-backed until [VramCoordinator] stages each component on GPU!
      */
     fun loadCheckpoint(file: File): LoadedCheckpoint {
-        logger.info("Loading SDXL checkpoint: {}", file.name)
+        logger.info("Loading checkpoint: {}", file.name)
         SafetensorsFile(file).use { st ->
+            if (ai.quirkyui.models.acemusic.AceMusicFlashLoader.isAceMusicFlashCheckpoint(st.entries)) {
+                return ai.quirkyui.models.acemusic.AceMusicFlashLoader.loadCheckpoint(file, st)
+            }
             val isVPred = "v_pred" in st.keys
             val isZsnr = "ztsnr" in st.keys
             val sampleUnetDtype = st.entries["model.diffusion_model.input_blocks.0.0.weight"]?.dtype ?: DType.FLOAT16

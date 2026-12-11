@@ -48,6 +48,7 @@ object LiteGraphTheme {
         "CONDITIONING" -> Color(0xFFFFA931)
         "LATENT" -> Color(0xFFFF9CF9)
         "IMAGE" -> Color(0xFF64B5F6)
+        "AUDIO" -> Color(0xFF4ECDC4)
         "MASK" -> Color(0xFF81C784)
         "INT" -> Color(0xFF29B6F6)
         "FLOAT" -> Color(0xFF4DD0E1)

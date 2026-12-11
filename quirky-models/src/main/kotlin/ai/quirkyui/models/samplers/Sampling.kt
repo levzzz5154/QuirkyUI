@@ -609,7 +609,7 @@ object SamplerRegistry {
     init {
         val builtins = listOf(
             "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
-            "heun", "heunpp2", "dpm_2", "dpm_2_ancestral", "lms", "dpm_fast", "dpm_adaptive",
+            "heun", "heunpp2", "dpm_2", "dpm_2_ancestral", "lms", "ab3", "dpm_fast", "dpm_adaptive",
             "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp",
             "dpmpp_sde", "dpmpp_sde_gpu",
             "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun",
@@ -619,7 +619,11 @@ object SamplerRegistry {
             "er_sde", "sa_solver", "seeds_2", "seeds_3", "lcm",
         )
         for (name in builtins) {
-            registerBuiltin(name) { ctx -> runStandardLoop(ctx, name) }
+            if (name == "ab3") {
+                registerBuiltin(name) { ctx -> runAb3Loop(ctx) }
+            } else {
+                registerBuiltin(name) { ctx -> runStandardLoop(ctx, name) }
+            }
         }
     }
 
@@ -646,6 +650,94 @@ object SamplerRegistry {
         sampling is ModelSamplingDiscreteFlow || sampling is ModelSamplingFlux
 
     private fun erSdeNoiseScaler(x: Double): Double = x * (exp(x.pow(0.3)) + 10.0)
+
+    /**
+     * Exact integration of the Lagrange basis polynomial for non-uniform linear multistep (AB3/LMS).
+     * 3-point Gauss-Legendre quadrature is analytically exact for polynomials up to degree 5 (order <= 6).
+     */
+    internal fun linearMultistepCoeff(order: Int, t: DoubleArray, i: Int, j: Int): Double {
+        require(order - 1 <= i) { "Order $order too high for step $i" }
+        val a = t[i]
+        val b = t[i + 1]
+        val mid = 0.5 * (a + b)
+        val half = 0.5 * (b - a)
+        val glNodes = doubleArrayOf(-sqrt(3.0 / 5.0), 0.0, sqrt(3.0 / 5.0))
+        val glWeights = doubleArrayOf(5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0)
+        var integral = 0.0
+        for (m in 0 until 3) {
+            val tau = mid + half * glNodes[m]
+            var prod = 1.0
+            for (k in 0 until order) {
+                if (j == k) continue
+                prod *= (tau - t[i - k]) / (t[i - j] - t[i - k])
+            }
+            integral += glWeights[m] * prod
+        }
+        return integral * half
+    }
+
+    /**
+     * Exact Kotlin port of ComfyUI `sample_ab3`:
+     * Third-order Adams-Bashforth in sigma space with an explicit midpoint first step.
+     */
+    internal fun runAb3Loop(ctx: SamplerRunContext): Tensor {
+        val sigmas = ctx.sigmas
+        val totalSteps = (sigmas.size - 1).coerceAtLeast(0)
+        var x = ctx.x.clone()
+        val history = ArrayDeque<Tensor>() // newest first (index 0 = current d), max 3
+        val nodes = ArrayDeque<Double>()   // oldest first, max 3
+        var returned = false
+        try {
+            for (i in 0 until totalSteps) {
+                ctx.checkCancelled()
+                val t = sigmas[i].toDouble()
+                val end = sigmas[i + 1].toDouble()
+                if (t == end) continue
+
+                val denoised = ctx.predictDenoised(x, sigmas[i], i, totalSteps)
+                val d = untrackedScope { tensorScope { (x - denoised) / t } }
+                ctx.emitStep(i + 1, totalSteps, denoised)
+                denoised.close()
+
+                history.addFirst(d)
+                while (history.size > 3) history.removeLast().close()
+                nodes.addLast(t)
+                while (nodes.size > 3) nodes.removeFirst()
+
+                val nextX = tensorScope {
+                    if (nodes.size == 1) {
+                        val mid = (t + end) * 0.5
+                        val xMid = x + d * (mid - t)
+                        val denoisedMid = ctx.predictDenoised(xMid, mid.toFloat(), i, totalSteps)
+                        val dMid = (xMid - denoisedMid) / mid
+                        x + dMid * (end - t)
+                    } else {
+                        val order = nodes.size
+                        val grid = DoubleArray(order + 1)
+                        var idx = 0
+                        for (n in nodes) grid[idx++] = n
+                        grid[order] = end
+                        var acc = x.clone()
+                        for (j in 0 until order) {
+                            val w = linearMultistepCoeff(order, grid, order - 1, j)
+                            val updated = acc + history[j] * w
+                            acc = updated
+                        }
+                        acc
+                    }
+                }
+                val refinedNextX = ctx.applyPostStep(nextX, i, totalSteps, sigmas[i], sigmas[i + 1])
+                if (refinedNextX !== nextX && !nextX.isClosed) nextX.close()
+                x.close()
+                x = refinedNextX
+            }
+            returned = true
+            return x
+        } finally {
+            while (history.isNotEmpty()) history.removeFirst().close()
+            if (!returned && !x.isClosed) x.close()
+        }
+    }
 
     internal fun runStandardLoop(ctx: SamplerRunContext, samplerName: String): Tensor {
         val sampling = ctx.model.modelSampling
@@ -1352,10 +1444,11 @@ object KSamplerEngine {
                 } else {
                     val cfgPred = nd + (posDenoised - nd) * cfg.toDouble()
                     if (rescaleMult > 1e-5f) {
-                        val posMean = posDenoised.mean(longArrayOf(1, 2, 3), keepDim = true)
-                        val cfgMean = cfgPred.mean(longArrayOf(1, 2, 3), keepDim = true)
-                        val posStd = ((posDenoised - posMean).pow(2.0).mean(longArrayOf(1, 2, 3), keepDim = true) + 1e-8).sqrt()
-                        val cfgStd = ((cfgPred - cfgMean).pow(2.0).mean(longArrayOf(1, 2, 3), keepDim = true) + 1e-8).sqrt()
+                        val reduceDims = LongArray((posDenoised.ndim - 1).coerceAtLeast(1)) { (it + 1).toLong() }
+                        val posMean = posDenoised.mean(reduceDims, keepDim = true)
+                        val cfgMean = cfgPred.mean(reduceDims, keepDim = true)
+                        val posStd = ((posDenoised - posMean).pow(2.0).mean(reduceDims, keepDim = true) + 1e-8).sqrt()
+                        val cfgStd = ((cfgPred - cfgMean).pow(2.0).mean(reduceDims, keepDim = true) + 1e-8).sqrt()
                         val rescaled = cfgPred * (posStd / cfgStd)
                         rescaled * rescaleMult.toDouble() + cfgPred * (1.0 - rescaleMult.toDouble())
                     } else {

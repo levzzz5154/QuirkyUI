@@ -3138,4 +3138,325 @@ JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_ggufEmbedding(
     QUIRKY_CATCH(0)
 }
 
+// ===================== ACE Music V1 Flash / Audio / Autoregressive Ops =====================
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_flip(
+    JNIEnv* env, jclass, jlong handle, jlongArray dimsArr
+) {
+    QUIRKY_TRY
+    auto dims = toLongVec(env, dimsArr);
+    return boxTensor(at::flip(unboxTensor(handle), dims));
+    QUIRKY_CATCH(0)
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_sliceCopyInPlace(
+    JNIEnv* env, jclass, jlong dstH, jlong dim, jlong start, jlong srcH
+) {
+    QUIRKY_TRY
+    auto& dst = unboxTensor(dstH);
+    const auto& src = unboxTensor(srcH);
+    int64_t len = src.size(dim);
+    dst.slice(dim, start, start + len).copy_(src);
+    QUIRKY_CATCH_VOID
+}
+
+JNIEXPORT void JNICALL Java_ai_quirkyui_torch_NativeTorch_sliceAddInPlace(
+    JNIEnv* env, jclass, jlong dstH, jlong dim, jlong start, jlong srcH, jdouble alpha
+) {
+    QUIRKY_TRY
+    auto& dst = unboxTensor(dstH);
+    const auto& src = unboxTensor(srcH);
+    int64_t len = src.size(dim);
+    at::Tensor srcCast = (src.device() == dst.device() && src.scalar_type() == dst.scalar_type())
+        ? src : src.to(dst.options());
+    dst.slice(dim, start, start + len).add_(srcCast, alpha);
+    QUIRKY_CATCH_VOID
+}
+
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_istftRealImag(
+    JNIEnv* env, jclass,
+    jlong realH, jlong imagH,
+    jlong nFft, jlong hopLength, jlong length, jboolean padLastFreqBin
+) {
+    QUIRKY_TRY
+    const auto& rIn = unboxTensor(realH);
+    const auto& iIn = unboxTensor(imagH);
+    at::Tensor r32 = rIn.to(at::kFloat).contiguous();
+    at::Tensor i32 = iIn.to(at::kFloat).contiguous();
+    // [B, T_spec, F] -> [B, F, T_spec]
+    at::Tensor spec = at::complex(r32, i32).transpose(1, 2).contiguous();
+    if (padLastFreqBin == JNI_TRUE) {
+        spec = at::constant_pad_nd(spec, {0, 0, 0, 1}, 0.0);
+    }
+    auto winOpts = at::TensorOptions().device(r32.device()).dtype(at::kFloat);
+    at::Tensor window = at::hann_window(nFft, winOpts);
+    std::optional<int64_t> lenOpt = (length > 0) ? std::optional<int64_t>(length) : std::nullopt;
+    at::Tensor audio = at::istft(
+        spec,
+        nFft,
+        hopLength,
+        nFft,
+        window,
+        /*center=*/true,
+        /*normalized=*/false,
+        /*onesided=*/true,
+        lenOpt,
+        /*return_complex=*/false
+    );
+    return boxTensor(std::move(audio));
+    QUIRKY_CATCH(0)
+}
+
+// Exact C++ ATen port of Qwen3.5 torch_chunk_gated_delta_rule returning [coreOut, finalState]
+JNIEXPORT jlongArray JNICALL Java_ai_quirkyui_torch_NativeTorch_chunkGatedDeltaRuleWithState(
+    JNIEnv* env, jclass,
+    jlong qH, jlong kH, jlong vH, jlong gH, jlong betaH, jlong initialStateH, jlong chunkSize
+) {
+    QUIRKY_TRY
+    const auto& qIn = unboxTensor(qH);
+    const auto& kIn = unboxTensor(kH);
+    const auto& vIn = unboxTensor(vH);
+    const auto& gIn = unboxTensor(gH);
+    const auto& betaIn = unboxTensor(betaH);
+    c10::ScalarType initialDtype = qIn.scalar_type();
+
+    auto l2Norm = [](const at::Tensor& t) {
+        at::Tensor t32 = t.to(at::kFloat);
+        at::Tensor denom = at::linalg_vector_norm(t32, 2.0, std::vector<int64_t>{-1}, true).clamp_min(1e-12);
+        return t32 / denom;
+    };
+
+    at::Tensor query = l2Norm(qIn).transpose(1, 2).contiguous();
+    at::Tensor key = l2Norm(kIn).transpose(1, 2).contiguous();
+    at::Tensor value = vIn.transpose(1, 2).contiguous().to(at::kFloat);
+    at::Tensor beta = betaIn.transpose(1, 2).contiguous().to(at::kFloat);
+    at::Tensor g = gIn.transpose(1, 2).contiguous().to(at::kFloat);
+
+    int64_t B = key.size(0);
+    int64_t H = key.size(1);
+    int64_t L = key.size(2);
+    int64_t Dk = key.size(3);
+    int64_t Dv = value.size(3);
+    int64_t C = chunkSize;
+    int64_t padSize = (C - (L % C)) % C;
+
+    if (padSize > 0) {
+        query = at::constant_pad_nd(query, {0, 0, 0, padSize}, 0.0);
+        key = at::constant_pad_nd(key, {0, 0, 0, padSize}, 0.0);
+        value = at::constant_pad_nd(value, {0, 0, 0, padSize}, 0.0);
+        beta = at::constant_pad_nd(beta, {0, padSize}, 0.0);
+        g = at::constant_pad_nd(g, {0, padSize}, 0.0);
+    }
+
+    int64_t totalL = L + padSize;
+    int64_t numChunks = totalL / C;
+    query = query * (1.0 / std::sqrt(static_cast<double>(Dk)));
+
+    at::Tensor vBeta = value * beta.unsqueeze(-1);
+    at::Tensor kBeta = key * beta.unsqueeze(-1);
+
+    query = query.reshape({B, H, numChunks, C, Dk});
+    key = key.reshape({B, H, numChunks, C, Dk});
+    value = value.reshape({B, H, numChunks, C, Dv});
+    kBeta = kBeta.reshape({B, H, numChunks, C, Dk});
+    vBeta = vBeta.reshape({B, H, numChunks, C, Dv});
+    g = g.reshape({B, H, numChunks, C});
+
+    auto boolOpts = at::TensorOptions().dtype(at::kBool).device(query.device());
+    at::Tensor maskDiag0 = at::triu(at::ones({C, C}, boolOpts), 0);
+    at::Tensor maskDiag1 = at::triu(at::ones({C, C}, boolOpts), 1);
+
+    g = g.cumsum(-1);
+    at::Tensor decayMask = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril();
+    at::Tensor attn = -(at::matmul(kBeta, key.transpose(-1, -2)) * decayMask).masked_fill(maskDiag0, 0.0);
+
+    for (int64_t i = 1; i < C; ++i) {
+        at::Tensor row = attn.select(-2, i).slice(-1, 0, i).clone();
+        at::Tensor sub = attn.slice(-2, 0, i).slice(-1, 0, i).clone();
+        attn.select(-2, i).slice(-1, 0, i).copy_(row + (row.unsqueeze(-1) * sub).sum(-2));
+    }
+    attn = attn + at::eye(C, attn.options());
+
+    at::Tensor valProj = at::matmul(attn, vBeta);
+    at::Tensor kCumdecay = at::matmul(attn, kBeta * g.exp().unsqueeze(-1));
+
+    at::Tensor state = (initialStateH != 0)
+        ? unboxTensor(initialStateH).to(valProj.options()).clone()
+        : at::zeros({B, H, Dk, Dv}, valProj.options());
+    at::Tensor coreOut = at::zeros_like(valProj);
+
+    for (int64_t i = 0; i < numChunks; ++i) {
+        at::Tensor qi = query.select(2, i);
+        at::Tensor ki = key.select(2, i);
+        at::Tensor vi = valProj.select(2, i);
+        at::Tensor gi = g.select(2, i);
+        at::Tensor dmi = decayMask.select(2, i);
+
+        at::Tensor chunkAttn = (at::matmul(qi, ki.transpose(-1, -2)) * dmi).masked_fill(maskDiag1, 0.0);
+        at::Tensor vPrime = at::matmul(kCumdecay.select(2, i), state);
+        at::Tensor vNew = vi - vPrime;
+        at::Tensor attnInter = at::matmul(qi * gi.exp().unsqueeze(-1), state);
+        coreOut.select(2, i).copy_(attnInter + at::matmul(chunkAttn, vNew));
+
+        at::Tensor gLast = gi.select(-1, C - 1);
+        at::Tensor kScaled = ki * (gLast.unsqueeze(-1) - gi).exp().unsqueeze(-1);
+        state = state * gLast.exp().unsqueeze(-1).unsqueeze(-1) + at::matmul(kScaled.transpose(-1, -2), vNew);
+    }
+
+    coreOut = coreOut.reshape({B, H, totalL, Dv}).slice(2, 0, L).transpose(1, 2).contiguous().to(initialDtype);
+    jlong outHandles[2] = { boxTensor(std::move(coreOut)), boxTensor(std::move(state)) };
+    jlongArray arr = env->NewLongArray(2);
+    env->SetLongArrayRegion(arr, 0, 2, outHandles);
+    return arr;
+    QUIRKY_CATCH(nullptr)
+}
+
+// Single-step autoregressive GatedDeltaNet decode updating convState & recurrentState in-place.
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_deltanetDecodeStep(
+    JNIEnv* env, jclass,
+    jlong qkvProjH, jlong zH, jlong aH, jlong bH,
+    jlong convWeightH, jlong aLogH, jlong dtBiasH, jlong normWeightH,
+    jlong convStateH, jlong recurrentStateH,
+    jlong numKeyHeads, jlong numValueHeads, jlong keyHeadDim, jlong valueHeadDim, jdouble eps
+) {
+    QUIRKY_TRY
+    const auto& qkvProj = unboxTensor(qkvProjH);     // [B, 1, conv_dim]
+    const auto& z = unboxTensor(zH);                 // [B, 1, val_dim]
+    const auto& a = unboxTensor(aH);                 // [B, 1, Hv]
+    const auto& b = unboxTensor(bH);                 // [B, 1, Hv]
+    const auto& convWeight = unboxTensor(convWeightH); // [conv_dim, 1, K]
+    const auto& aLog = unboxTensor(aLogH);           // [Hv]
+    const auto& dtBias = unboxTensor(dtBiasH);       // [Hv]
+    const auto& normWeight = unboxTensor(normWeightH); // [Dv]
+    auto& convState = unboxTensor(convStateH);       // [B, conv_dim, K-1]
+    auto& recurrentState = unboxTensor(recurrentStateH); // [B, Hv, Dk, Dv] float32
+
+    const int64_t B = qkvProj.size(0);
+    const auto outDtype = qkvProj.scalar_type();
+    const int64_t K = convWeight.size(2);
+
+    // 1. Causal depthwise conv1d step + SiLU
+    at::Tensor p = qkvProj.transpose(1, 2); // [B, conv_dim, 1]
+    at::Tensor win = at::cat({convState, p}, -1); // [B, conv_dim, K]
+    convState.copy_(win.slice(-1, 1, K));
+    at::Tensor cw = (convWeight.device() == win.device() && convWeight.scalar_type() == win.scalar_type())
+        ? convWeight.squeeze(1) : convWeight.squeeze(1).to(win.options());
+    at::Tensor mixed = at::silu((win * cw.unsqueeze(0)).sum(-1)); // [B, conv_dim]
+
+    // 2. Split Q, K, V
+    const int64_t keyDim = numKeyHeads * keyHeadDim;
+    const int64_t valDim = numValueHeads * valueHeadDim;
+    at::Tensor q = mixed.slice(-1, 0, keyDim).reshape({B, numKeyHeads, keyHeadDim});
+    at::Tensor k = mixed.slice(-1, keyDim, keyDim * 2).reshape({B, numKeyHeads, keyHeadDim});
+    at::Tensor v = mixed.slice(-1, keyDim * 2, keyDim * 2 + valDim).reshape({B, numValueHeads, valueHeadDim}).to(at::kFloat);
+
+    if (numValueHeads != numKeyHeads) {
+        int64_t rep = numValueHeads / numKeyHeads;
+        q = q.repeat_interleave(rep, 1);
+        k = k.repeat_interleave(rep, 1);
+    }
+
+    auto l2Norm = [](const at::Tensor& t) {
+        at::Tensor t32 = t.to(at::kFloat);
+        return t32 / at::linalg_vector_norm(t32, 2.0, std::vector<int64_t>{-1}, true).clamp_min(1e-12);
+    };
+    at::Tensor q32 = l2Norm(q) * (1.0 / std::sqrt(static_cast<double>(keyHeadDim)));
+    at::Tensor k32 = l2Norm(k);
+
+    auto f32Opts = at::TensorOptions().device(q32.device()).dtype(at::kFloat);
+    at::Tensor gDecay = -aLog.to(f32Opts).exp();
+    at::Tensor dtB = dtBias.to(f32Opts);
+    at::Tensor g = gDecay * at::softplus(a.squeeze(1).to(at::kFloat) + dtB); // [B, Hv]
+    at::Tensor beta = at::sigmoid(b.squeeze(1).to(at::kFloat)); // [B, Hv]
+
+    // 3. Recurrent gated delta rule update (in-place on recurrentState)
+    recurrentState.mul_(g.exp().unsqueeze(-1).unsqueeze(-1));
+    at::Tensor kvMem = (recurrentState * k32.unsqueeze(-1)).sum(-2); // [B, Hv, Dv]
+    at::Tensor delta = (v - kvMem) * beta.unsqueeze(-1); // [B, Hv, Dv]
+    recurrentState.add_(k32.unsqueeze(-1) * delta.unsqueeze(-2));
+    at::Tensor coreOut = (recurrentState * q32.unsqueeze(-1)).sum(-2).to(outDtype); // [B, Hv, Dv]
+
+    // 4. RMSNormGated (standard RMSNorm without +1, * silu(z))
+    at::Tensor nw = (normWeight.device() == coreOut.device() && normWeight.scalar_type() == outDtype)
+        ? normWeight : normWeight.to(coreOut.options());
+    at::Tensor flat = coreOut.reshape({-1, valueHeadDim});
+    at::Tensor rms = at::rsqrt(flat.to(at::kFloat).pow(2).mean(-1, true) + eps).to(outDtype);
+    at::Tensor zFlat = (z.scalar_type() == outDtype) ? z.reshape({-1, valueHeadDim}) : z.reshape({-1, valueHeadDim}).to(outDtype);
+    at::Tensor normed = (flat * rms * nw) * at::silu(zFlat);
+    return boxTensor(normed.reshape({B, 1, valDim}));
+    QUIRKY_CATCH(0)
+}
+
+// Fast GPU-side repetition penalty + temperature + top-k + top-p sampling returning sampled row index [0..V-1]
+JNIEXPORT jlong JNICALL Java_ai_quirkyui_torch_NativeTorch_sampleLogitsTopKTopP(
+    JNIEnv* env, jclass,
+    jlong logitsH,
+    jlongArray penaltyIndicesArr,
+    jfloatArray penaltyScalesArr,
+    jint topK,
+    jdouble topP,
+    jdouble temperature,
+    jdouble uniformSample
+) {
+    QUIRKY_TRY
+    at::Tensor logits = unboxTensor(logitsH).reshape({-1}).to(at::kFloat);
+    const int64_t V = logits.size(0);
+
+    // Apply sparse repetition penalty on penalized indices if provided
+    if (penaltyIndicesArr != nullptr && penaltyScalesArr != nullptr) {
+        jsize nPen = env->GetArrayLength(penaltyIndicesArr);
+        if (nPen > 0) {
+            logits = logits.clone();
+            auto pIdxVec = toLongVec(env, penaltyIndicesArr);
+            std::vector<float> pScaleVec(nPen);
+            env->GetFloatArrayRegion(penaltyScalesArr, 0, nPen, pScaleVec.data());
+            at::Tensor idxT = at::from_blob(pIdxVec.data(), {nPen}, at::TensorOptions().dtype(at::kLong)).to(logits.device());
+            at::Tensor scT = at::from_blob(pScaleVec.data(), {nPen}, at::TensorOptions().dtype(at::kFloat)).to(logits.device());
+            at::Tensor sel = logits.index_select(0, idxT);
+            at::Tensor pen = at::where(sel < 0.0, sel * scT, sel / scT);
+            logits.index_copy_(0, idxT, pen);
+        }
+    }
+
+    if (temperature <= 0.0) {
+        return logits.argmax().item<int64_t>();
+    }
+
+    at::Tensor probs = at::softmax(logits / temperature, -1);
+    int64_t k = (topK > 0 && topK < V) ? static_cast<int64_t>(topK) : V;
+    auto [vals, indices] = at::topk(probs, k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+
+    // Copy only top-k floats & indices to CPU for exact top-p filtering + draw
+    at::Tensor valsCpu = vals.to(at::kCPU).contiguous();
+    at::Tensor idxCpu = indices.to(at::kCPU).contiguous();
+    const float* vPtr = valsCpu.data_ptr<float>();
+    const int64_t* iPtr = idxCpu.data_ptr<int64_t>();
+
+    // Keep tokens where (cumsum - val) < topP * 1.0 (matches ComfyUI: values.cumsum(0)[:k] - values[:k] < p * values.sum())
+    double cum = 0.0;
+    double keptSum = 0.0;
+    std::vector<double> kept(k, 0.0);
+    for (int64_t j = 0; j < k; ++j) {
+        double vj = static_cast<double>(vPtr[j]);
+        if (cum < topP || j == 0) {
+            kept[j] = vj;
+            keptSum += vj;
+        }
+        cum += vj;
+    }
+    if (keptSum <= 0.0) {
+        return iPtr[0];
+    }
+    double target = uniformSample * keptSum;
+    double acc = 0.0;
+    for (int64_t j = 0; j < k; ++j) {
+        acc += kept[j];
+        if (acc >= target) {
+            return iPtr[j];
+        }
+    }
+    return iPtr[0];
+    QUIRKY_CATCH(0)
+}
+
 } // extern "C"

@@ -107,6 +107,20 @@ class Tensor internal constructor(
         return this
     }
 
+    /** Copies [src] into `this.slice(dim, start, start + src.size(dim))` in-place. */
+    fun sliceCopyInPlace(dim: Long, start: Long, src: Tensor): Tensor {
+        NativeTorch.sliceCopyInPlace(handle, dim, start, src.handle)
+        return this
+    }
+
+    /** Adds `alpha * src` into `this.slice(dim, start, start + src.size(dim))` in-place. */
+    fun sliceAddInPlace(dim: Long, start: Long, src: Tensor, alpha: Double = 1.0): Tensor {
+        NativeTorch.sliceAddInPlace(handle, dim, start, src.handle, alpha)
+        return this
+    }
+
+    fun flip(vararg dims: Long): Tensor = Tensor(NativeTorch.flip(handle, dims))
+
     // ---- Shape & Indexing ----
 
     fun reshape(vararg dims: Long): Tensor = Tensor(NativeTorch.reshape(handle, dims)).also { out ->
@@ -622,6 +636,76 @@ class Tensor internal constructor(
             chunkSize: Int = 64,
         ): Tensor = Tensor(
             NativeTorch.chunkGatedDeltaRule(q.handle, k.handle, v.handle, g.handle, beta.handle, chunkSize.toLong())
+        )
+
+        /** Chunked GatedDeltaNet returning `(coreOut, finalRecurrentState)`. */
+        fun chunkGatedDeltaRuleWithState(
+            q: Tensor,
+            k: Tensor,
+            v: Tensor,
+            g: Tensor,
+            beta: Tensor,
+            initialState: Tensor? = null,
+            chunkSize: Int = 64,
+        ): Pair<Tensor, Tensor> {
+            val res = NativeTorch.chunkGatedDeltaRuleWithState(
+                q.handle, k.handle, v.handle, g.handle, beta.handle,
+                initialState?.handle ?: 0L, chunkSize.toLong(),
+            )
+            return Tensor(res[0]) to Tensor(res[1])
+        }
+
+        /** Single-step autoregressive GatedDeltaNet decode (updates [convState] and [recurrentState] in-place). */
+        fun deltanetDecodeStep(
+            qkvProj: Tensor,
+            z: Tensor,
+            a: Tensor,
+            b: Tensor,
+            convWeight: Tensor,
+            aLog: Tensor,
+            dtBias: Tensor,
+            normWeight: Tensor,
+            convState: Tensor,
+            recurrentState: Tensor,
+            numKeyHeads: Int,
+            numValueHeads: Int,
+            keyHeadDim: Int,
+            valueHeadDim: Int,
+            eps: Double = 1e-6,
+        ): Tensor = Tensor(
+            NativeTorch.deltanetDecodeStep(
+                qkvProj.handle, z.handle, a.handle, b.handle,
+                convWeight.handle, aLog.handle, dtBias.handle, normWeight.handle,
+                convState.handle, recurrentState.handle,
+                numKeyHeads.toLong(), numValueHeads.toLong(), keyHeadDim.toLong(), valueHeadDim.toLong(), eps,
+            )
+        )
+
+        /** Inverse STFT from real/imag spectrogram `[B, T_spec, F]` with Hann window. */
+        fun istftRealImag(
+            real: Tensor,
+            imag: Tensor,
+            nFft: Int,
+            hopLength: Int,
+            length: Int,
+            padLastFreqBin: Boolean = true,
+        ): Tensor = Tensor(
+            NativeTorch.istftRealImag(
+                real.handle, imag.handle, nFft.toLong(), hopLength.toLong(), length.toLong(), padLastFreqBin,
+            )
+        )
+
+        /** GPU-side repetition penalty + temperature + top-k + top-p sampling returning chosen row index. */
+        fun sampleLogitsTopKTopP(
+            logits: Tensor,
+            penaltyIndices: LongArray? = null,
+            penaltyScales: FloatArray? = null,
+            topK: Int = 0,
+            topP: Double = 1.0,
+            temperature: Double = 1.0,
+            uniformSample: Double = 0.5,
+        ): Long = NativeTorch.sampleLogitsTopKTopP(
+            logits.handle, penaltyIndices, penaltyScales, topK, topP, temperature, uniformSample,
         )
 
         fun sdpa(

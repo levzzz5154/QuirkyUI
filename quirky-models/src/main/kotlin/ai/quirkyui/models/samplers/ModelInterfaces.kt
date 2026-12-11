@@ -1,5 +1,6 @@
 package ai.quirkyui.models.samplers
 
+import ai.quirkyui.core.AudioData
 import ai.quirkyui.core.CacheableResource
 import ai.quirkyui.core.Conditioning
 import ai.quirkyui.core.ControlNetHint
@@ -1201,6 +1202,26 @@ abstract class LatentFormat {
             null
         }
     }
+
+    /** ACE Music v1 Flash 1D 128-channel audio latent format (`[B, 128, frames]`, 1920 samples/frame @ 48 kHz = 25 fps). */
+    data object AceMusicFlash : LatentFormat() {
+        override val latentChannels = 128
+        override val latentDimensions = 1
+        override val spatialDownscaleRatio = 1920
+
+        override fun processIn(latent: Tensor): Tensor = latent.clone()
+        override fun processOut(latent: Tensor): Tensor = latent.clone()
+
+        override fun fixEmptyLatent(latent: Tensor): Tensor {
+            if (latent.ndim == 3 && latent.size(1) == latentChannels.toLong()) {
+                return latent
+            }
+            val frames = latent.size(-1).coerceAtLeast(1L)
+            return Tensor.zeros(latent.size(0), latentChannels.toLong(), frames, dtype = latent.dtype, device = latent.device)
+        }
+
+        override fun toPreviewImage(latent: Tensor): BufferedImage? = null
+    }
 }
 
 interface TextEncoderModel : CacheableResource {
@@ -1243,12 +1264,22 @@ interface VaeModel : CacheableResource {
     val name: String
     val spatialDownscaleRatio: Int get() = 8
     val latentChannels: Int get() = 4
+    val audioSampleRate: Int get() = 44100
+    val isAudioVae: Boolean get() = false
     val weightStore: WeightStore? get() = null
     val isClosed: Boolean get() = weightStore?.isClosed == true
     override val isCacheValid: Boolean get() = !isClosed
     fun releaseWeights() { weightStore?.close() }
     fun decode(latent: Tensor): ImageBatch
     fun encode(image: ImageBatch): Tensor
+
+    /** Decodes audio latent `[B, C, T]` into [AudioData] (`waveform` `[B, channels, samples]`, `sampleRate`). */
+    fun decodeAudio(latent: Tensor): AudioData =
+        throw UnsupportedOperationException("VAE '$name' does not support audio decoding")
+
+    /** Encodes [AudioData] into a 1D audio latent `[B, C, T]`. */
+    fun encodeAudio(audio: AudioData): Tensor =
+        throw UnsupportedOperationException("VAE '$name' does not support audio encoding")
 
     /** Decodes latent to unclamped float32 `[B, H, W, C]` tensor (for HDR workflows). Defaults to `[0, 1]` `decode`. */
     fun decodeRaw(latent: Tensor): Tensor = decode(latent).tensor
@@ -1270,6 +1301,8 @@ private class WrappedVaeModel(
     override val name: String get() = delegate.name
     override val spatialDownscaleRatio: Int get() = delegate.spatialDownscaleRatio
     override val latentChannels: Int get() = delegate.latentChannels
+    override val audioSampleRate: Int get() = delegate.audioSampleRate
+    override val isAudioVae: Boolean get() = delegate.isAudioVae
     override val weightStore: WeightStore? get() = delegate.weightStore
     override val isClosed: Boolean get() = delegate.isClosed
     override val isCacheValid: Boolean get() = delegate.isCacheValid
@@ -1278,6 +1311,8 @@ private class WrappedVaeModel(
         decodeWrapper?.invoke(latent) { delegate.decode(it) } ?: delegate.decode(latent)
     override fun encode(image: ImageBatch): Tensor =
         encodeWrapper?.invoke(image) { delegate.encode(it) } ?: delegate.encode(image)
+    override fun decodeAudio(latent: Tensor): AudioData = delegate.decodeAudio(latent)
+    override fun encodeAudio(audio: AudioData): Tensor = delegate.encodeAudio(audio)
     override fun decodeRaw(latent: Tensor): Tensor =
         decodeWrapper?.invoke(latent) { delegate.decode(it) }?.tensor ?: delegate.decodeRaw(latent)
     override fun withWeightStore(newWeights: WeightStore, suffix: String): VaeModel? =
